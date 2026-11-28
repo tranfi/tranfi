@@ -1893,6 +1893,20 @@ def test_replace_regex_anchor(pattern, replacement, expected):
     assert result.output_text == f"x\n{expected}\n{expected}\n"
 
 
+@pytest.mark.parametrize("pattern,replacement,expected", [
+    ("a*", "_", "_é_中_🙂_"),
+    (".", "<&>", "<é><中><🙂>"),
+    ("[[:alpha:]]", "<&>", "<é><中>🙂"),
+])
+def test_replace_regex_utf8(pattern, replacement, expected):
+    result = tf.pipeline([
+        tf.codec.csv(batch_size=1),
+        tf.ops.replace("x", pattern, replacement, regex=True),
+        tf.codec.csv_encode(),
+    ]).run(input="x\né中🙂\n".encode())
+    assert result.output_text == f"x\n{expected}\n"
+
+
 def test_replace_audit_side_channel():
     p = tf.pipeline([
         tf.codec.csv(batch_size=2),

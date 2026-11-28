@@ -22,7 +22,7 @@
 #include <strings.h>
 #include <ctype.h>
 #include <stdio.h>
-#include <regex.h>
+#include "regex_utf8.h"
 #include <limits.h>
 
 #define TF_SELECTOR_MAX_DEPTH 256
@@ -240,11 +240,11 @@ static int type_matches(tf_type t, const char *name) {
 
 static int selector_matches_column(const char *func, const char *arg,
                                    const char *name, tf_type type,
-                                   regex_t *compiled) {
+                                   tf_utf8_regex *compiled) {
     if (strcasecmp(func, "starts_with") == 0) return starts_with_ci(name, arg);
     if (strcasecmp(func, "ends_with") == 0) return ends_with_ci(name, arg);
     if (strcasecmp(func, "contains") == 0) return contains_ci(name, arg);
-    if (strcasecmp(func, "matches") == 0) return regexec(compiled, name, 0, NULL, 0) == 0;
+    if (strcasecmp(func, "matches") == 0) return tf_utf8_regex_exec(compiled, name, 0, NULL, 0) == 0;
     if (strcasecmp(func, "where") == 0) return type_matches(type, arg);
     return 0;
 }
@@ -533,13 +533,13 @@ static int selector_resolve_atomic(const char *raw,
         return TF_ERROR;
     }
 
-    regex_t compiled;
+    tf_utf8_regex compiled = {0};
     int have_regex = 0;
     if (func && strcasecmp(func, "matches") == 0) {
-        int rc = regcomp(&compiled, arg, REG_EXTENDED | REG_NOSUB | REG_ICASE);
+        int rc = tf_utf8_regex_compile(&compiled, arg, REG_EXTENDED | REG_NOSUB | REG_ICASE);
         if (rc != 0) {
             char msg[128];
-            regerror(rc, &compiled, msg, sizeof(msg));
+            regerror(rc, &compiled.value, msg, sizeof(msg));
             free(func); free(arg); free(exact);
             selector_result_free(&base);
             selector_set_error(error, "invalid matches() regex", msg);
@@ -553,7 +553,7 @@ static int selector_resolve_atomic(const char *raw,
         if (exact_idx >= 0) {
             if (append_index(base.order, &base.n_order, base.n_cols, base.included, exact_idx) != TF_OK) {
                 free(func); free(arg); free(exact);
-                if (have_regex) regfree(&compiled);
+                if (have_regex) tf_utf8_regex_free(&compiled);
                 selector_result_free(&base);
                 selector_set_error(error, "selector index overflow", raw);
                 return TF_ERROR;
@@ -562,14 +562,14 @@ static int selector_resolve_atomic(const char *raw,
             if (selector_apply_range(exact, 0, names, n_cols, base.included,
                                      base.order, &base.n_order, error) != TF_OK) {
                 free(func); free(arg); free(exact);
-                if (have_regex) regfree(&compiled);
+                if (have_regex) tf_utf8_regex_free(&compiled);
                 selector_result_free(&base);
                 return TF_ERROR;
             }
         } else {
             char *missing = exact;
             free(func); free(arg);
-            if (have_regex) regfree(&compiled);
+            if (have_regex) tf_utf8_regex_free(&compiled);
             selector_result_free(&base);
             selector_set_error(error, "column not found", missing);
             free(missing);
@@ -581,7 +581,7 @@ static int selector_resolve_atomic(const char *raw,
             size_t n_items = 0;
             if (selector_parse_name_list(arg, &items, &n_items) != TF_OK) {
                 free(func); free(arg); free(exact);
-                if (have_regex) regfree(&compiled);
+                if (have_regex) tf_utf8_regex_free(&compiled);
                 selector_result_free(&base);
                 selector_set_error(error, "invalid selector name list", raw);
                 return TF_ERROR;
@@ -594,7 +594,7 @@ static int selector_resolve_atomic(const char *raw,
                         char *missing = strdup(items[i]);
                         selector_free_name_list(items, n_items);
                         free(func); free(arg); free(exact);
-                        if (have_regex) regfree(&compiled);
+                        if (have_regex) tf_utf8_regex_free(&compiled);
                         selector_result_free(&base);
                         selector_set_error(error, "all_of column not found", missing ? missing : "");
                         free(missing);
@@ -605,7 +605,7 @@ static int selector_resolve_atomic(const char *raw,
                 if (append_index(base.order, &base.n_order, base.n_cols, base.included, idx) != TF_OK) {
                     selector_free_name_list(items, n_items);
                     free(func); free(arg); free(exact);
-                    if (have_regex) regfree(&compiled);
+                    if (have_regex) tf_utf8_regex_free(&compiled);
                     selector_result_free(&base);
                     selector_set_error(error, "selector index overflow", raw);
                     return TF_ERROR;
@@ -617,7 +617,7 @@ static int selector_resolve_atomic(const char *raw,
                   strcasecmp(func, "contains") == 0 || strcasecmp(func, "matches") == 0 ||
                   strcasecmp(func, "where") == 0)) {
                 free(func); free(arg); free(exact);
-                if (have_regex) regfree(&compiled);
+                if (have_regex) tf_utf8_regex_free(&compiled);
                 selector_result_free(&base);
                 selector_set_error(error, "unknown selector helper", raw);
                 return TF_ERROR;
@@ -626,7 +626,7 @@ static int selector_resolve_atomic(const char *raw,
                 if (selector_matches_column(func, arg, names[i], types[i], &compiled)) {
                     if (append_index(base.order, &base.n_order, base.n_cols, base.included, (int)i) != TF_OK) {
                         free(func); free(arg); free(exact);
-                        if (have_regex) regfree(&compiled);
+                        if (have_regex) tf_utf8_regex_free(&compiled);
                         selector_result_free(&base);
                         selector_set_error(error, "selector index overflow", raw);
                         return TF_ERROR;
@@ -636,7 +636,7 @@ static int selector_resolve_atomic(const char *raw,
         }
     }
 
-    if (have_regex) regfree(&compiled);
+    if (have_regex) tf_utf8_regex_free(&compiled);
     free(func); free(arg); free(exact);
 
     if (neg) {
@@ -915,13 +915,13 @@ int tf_column_selectors_resolve(char **selectors, size_t n_selectors,
             return TF_ERROR;
         }
 
-        regex_t compiled;
+        tf_utf8_regex compiled = {0};
         int have_regex = 0;
         if (func && strcasecmp(func, "matches") == 0) {
-            int rc = regcomp(&compiled, arg, REG_EXTENDED | REG_NOSUB | REG_ICASE);
+            int rc = tf_utf8_regex_compile(&compiled, arg, REG_EXTENDED | REG_NOSUB | REG_ICASE);
             if (rc != 0) {
                 char msg[128];
-                regerror(rc, &compiled, msg, sizeof(msg));
+                regerror(rc, &compiled.value, msg, sizeof(msg));
                 free(func); free(arg); free(exact); free(included); free(order);
                 selector_set_error(error, "invalid matches() regex", msg);
                 return TF_ERROR;
@@ -935,7 +935,7 @@ int tf_column_selectors_resolve(char **selectors, size_t n_selectors,
                 if (neg) remove_index(order, n_order, included, exact_idx);
                 else if (append_index(order, &n_order, n_cols, included, exact_idx) != TF_OK) {
                     free(func); free(arg); free(exact);
-                    if (have_regex) regfree(&compiled);
+                    if (have_regex) tf_utf8_regex_free(&compiled);
                     free(included); free(order);
                     selector_set_error(error, "selector index overflow", selectors[si]);
                     return TF_ERROR;
@@ -943,14 +943,14 @@ int tf_column_selectors_resolve(char **selectors, size_t n_selectors,
             } else if (selector_has_range_syntax(exact)) {
                 if (selector_apply_range(exact, neg, names, n_cols, included, order, &n_order, error) != TF_OK) {
                     free(func); free(arg); free(exact);
-                    if (have_regex) regfree(&compiled);
+                    if (have_regex) tf_utf8_regex_free(&compiled);
                     free(included); free(order);
                     return TF_ERROR;
                 }
             } else {
                 char *missing = exact;
                 free(func); free(arg);
-                if (have_regex) regfree(&compiled);
+                if (have_regex) tf_utf8_regex_free(&compiled);
                 free(included); free(order);
                 selector_set_error(error, "column not found", missing);
                 free(missing);
@@ -962,7 +962,7 @@ int tf_column_selectors_resolve(char **selectors, size_t n_selectors,
                 size_t n_items = 0;
                 if (selector_parse_name_list(arg, &items, &n_items) != TF_OK) {
                     free(func); free(arg); free(exact);
-                    if (have_regex) regfree(&compiled);
+                    if (have_regex) tf_utf8_regex_free(&compiled);
                     free(included); free(order);
                     selector_set_error(error, "invalid selector name list", selectors[si]);
                     return TF_ERROR;
@@ -975,7 +975,7 @@ int tf_column_selectors_resolve(char **selectors, size_t n_selectors,
                             char *missing = strdup(items[i]);
                             selector_free_name_list(items, n_items);
                             free(func); free(arg); free(exact);
-                            if (have_regex) regfree(&compiled);
+                            if (have_regex) tf_utf8_regex_free(&compiled);
                             free(included); free(order);
                             selector_set_error(error, "all_of column not found", missing ? missing : "");
                             free(missing);
@@ -987,7 +987,7 @@ int tf_column_selectors_resolve(char **selectors, size_t n_selectors,
                     else if (append_index(order, &n_order, n_cols, included, idx) != TF_OK) {
                         selector_free_name_list(items, n_items);
                         free(func); free(arg); free(exact);
-                        if (have_regex) regfree(&compiled);
+                        if (have_regex) tf_utf8_regex_free(&compiled);
                         free(included); free(order);
                         selector_set_error(error, "selector index overflow", selectors[si]);
                         return TF_ERROR;
@@ -999,7 +999,7 @@ int tf_column_selectors_resolve(char **selectors, size_t n_selectors,
                       strcasecmp(func, "contains") == 0 || strcasecmp(func, "matches") == 0 ||
                       strcasecmp(func, "where") == 0)) {
                     free(func); free(arg); free(exact);
-                    if (have_regex) regfree(&compiled);
+                    if (have_regex) tf_utf8_regex_free(&compiled);
                     free(included); free(order);
                     selector_set_error(error, "unknown selector helper", selectors[si]);
                     return TF_ERROR;
@@ -1009,7 +1009,7 @@ int tf_column_selectors_resolve(char **selectors, size_t n_selectors,
                         if (neg) remove_index(order, n_order, included, (int)i);
                         else if (append_index(order, &n_order, n_cols, included, (int)i) != TF_OK) {
                             free(func); free(arg); free(exact);
-                            if (have_regex) regfree(&compiled);
+                            if (have_regex) tf_utf8_regex_free(&compiled);
                             free(included); free(order);
                             selector_set_error(error, "selector index overflow", selectors[si]);
                             return TF_ERROR;
@@ -1019,7 +1019,7 @@ int tf_column_selectors_resolve(char **selectors, size_t n_selectors,
             }
         }
 
-        if (have_regex) regfree(&compiled);
+        if (have_regex) tf_utf8_regex_free(&compiled);
         free(func); free(arg); free(exact);
     }
 

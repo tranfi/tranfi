@@ -511,6 +511,8 @@ value. `maxErrorBytes` bounds diagnostic previews, and `maxRecordBytes` caps the
 A missing target column is an error when its input schema is known. Regex mode
 uses POSIX extended expressions: `^` refers to the start of the original cell,
 so replacing `^1` with `a` turns `111` into `a11`. An empty replacement deletes matches.
+Regex matching treats UTF-8 characters as units, including `.` and empty matches.
+Native builds need an installed UTF-8 character locale; WASM includes one.
 
 The WASM regex backend does not correctly match alternatives containing only
 anchors, such as `^|$`.

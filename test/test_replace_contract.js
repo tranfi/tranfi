@@ -23,6 +23,31 @@ for (const engine of ['native', 'wasm']) {
     return output + decoder.decode()
   }
 
+  for (const [op, args, input, expected] of [
+    ['grep', { column: 'x', pattern: '^.$', regex: true },
+      'x\né\n中\n🙂\nab\n', 'x\né\n中\n🙂\n'],
+    ['schema', { regex: { x: '^.$' }, mode: 'filter' },
+      'x\né\n中\n🙂\nab\n', 'x\né\n中\n🙂\n'],
+    ['select', { columns: ['matches(^.$)'] },
+      'é,中,🙂,ab\n1,2,3,4\n', 'é,中,🙂\n1,2,3\n']
+  ]) test(`${engine}: UTF-8 ${op} matches whole characters`, async () => {
+    const tf = await get()
+    const steps = [{ op: 'codec.csv.decode' },
+      { op, args },
+      { op: 'codec.csv.encode' }]
+    let output = ''
+    if (engine === 'native') {
+      output = (await tf.pipeline(steps, { engine }).run({ input })).outputText
+    } else {
+      const decoder = new TextDecoder('utf-8', { fatal: true })
+      for await (const chunk of tf.stream({ steps }, [new TextEncoder().encode(input)])) {
+        if (chunk.channel === 'output') output += decoder.decode(chunk.data, { stream: true })
+      }
+      output += decoder.decode()
+    }
+    assert.equal(output, expected)
+  })
+
   for (const regex of [false, true]) {
     test(`${engine}: replace rejects an absent column (regex=${regex})`, async () => {
       const tf = await get()
@@ -43,6 +68,9 @@ for (const engine of ['native', 'wasm']) {
     ['start anchor', '^1', 'a', '111\n12\n', 'a11\na2\n'],
     ['anchored alternative', '^1|2', 'a', '1122\n211\n', 'a1aa\na11\n'],
     ['empty start match', '^', 'a', 'éé\n111\n', 'aéé\na111\n'],
+    ['UTF-8 empty matches', 'a*', '_', 'é中🙂\n', '_é_中_🙂_\n'],
+    ['UTF-8 whole matches', '.', '<&>', 'é中🙂\n', '<é><中><🙂>\n'],
+    ['UTF-8 character class', '[[:alpha:]]', '<&>', 'é中🙂\n', '<é><中>🙂\n'],
     ['end anchor', '1$', 'a', '111\n12\n', '11a\n12\n'],
     ['both empty anchors', '^|$', 'a', '111\n', 'a111a\n'],
     ['start or end alternative', '^1|$', 'a', '111\n', 'a11a\n'],

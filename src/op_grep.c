@@ -9,6 +9,7 @@
 
 #include "internal.h"
 #include "cJSON.h"
+#include "regex_utf8.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -19,7 +20,7 @@ typedef struct {
     char   *column;
     int     invert;
     int     use_regex;
-    regex_t compiled;
+    tf_utf8_regex compiled;
     size_t  rows_in;
     size_t  rows_out;
 } grep_state;
@@ -72,7 +73,13 @@ static int grep_process(tf_step *self, tf_batch *in, tf_batch **out,
         } else if (in->col_types[(size_t)col_idx] == TF_TYPE_STRING) {
             const char *val = tf_batch_get_string(in, r, (size_t)col_idx);
             if (st->use_regex) {
-                match = (regexec(&st->compiled, val, 0, NULL, 0) == 0) ? 1 : 0;
+                int status = tf_utf8_regex_exec(&st->compiled, val, 0, NULL, 0);
+                if (status != 0 && status != REG_NOMATCH) {
+                    tf_set_last_error("grep: regex execution failed");
+                    tf_batch_free(ob);
+                    return TF_ERROR;
+                }
+                match = status == 0;
             } else {
                 match = (strstr(val, st->pattern) != NULL) ? 1 : 0;
             }
@@ -128,7 +135,7 @@ static int grep_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
 static void grep_destroy(tf_step *self) {
     grep_state *st = self->state;
     if (st) {
-        if (st->use_regex) regfree(&st->compiled);
+        tf_utf8_regex_free(&st->compiled);
         free(st->pattern);
         free(st->column);
         free(st);
@@ -162,7 +169,7 @@ tf_step *tf_grep_create(const cJSON *args) {
     st->use_regex = (cJSON_IsBool(regex_json) && cJSON_IsTrue(regex_json)) ? 1 : 0;
 
     if (st->use_regex) {
-        int rc = regcomp(&st->compiled, st->pattern, REG_EXTENDED | REG_NOSUB);
+        int rc = tf_utf8_regex_compile(&st->compiled, st->pattern, REG_EXTENDED | REG_NOSUB);
         if (rc != 0) {
             free(st->pattern);
             free(st->column);
@@ -172,7 +179,10 @@ tf_step *tf_grep_create(const cJSON *args) {
     }
 
     tf_step *step = tf_callocarray_checked(1, sizeof(tf_step));
-    if (!step) { free(st->pattern); free(st->column); free(st); return NULL; }
+    if (!step) {
+        tf_utf8_regex_free(&st->compiled);
+        free(st->pattern); free(st->column); free(st); return NULL;
+    }
     step->process = grep_process;
     step->flush = grep_flush;
     step->destroy = grep_destroy;

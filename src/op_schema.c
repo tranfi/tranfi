@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <regex.h>
+#include "regex_utf8.h"
 #include <math.h>
 
 typedef enum {
@@ -56,7 +56,7 @@ typedef struct {
     double max_value;
     int has_regex;
     char *regex_pattern;
-    regex_t regex;
+    tf_utf8_regex regex;
     int compiled_regex;
     int col_idx;
 } schema_rule;
@@ -317,14 +317,14 @@ static int rule_set_regex_pattern(schema_state *st, schema_rule *r, const char *
     char *copy = strdup(pattern ? pattern : "");
     if (!copy) return TF_ERROR;
     if (r->compiled_regex) {
-        regfree(&r->regex);
+        tf_utf8_regex_free(&r->regex);
         r->compiled_regex = 0;
     }
     free(r->regex_pattern);
     r->regex_pattern = copy;
     r->has_regex = 1;
     if (compile_now) {
-        if (regcomp(&r->regex, r->regex_pattern, REG_EXTENDED | REG_NOSUB) != 0) return TF_ERROR;
+        if (tf_utf8_regex_compile(&r->regex, r->regex_pattern, REG_EXTENDED | REG_NOSUB) != 0) return TF_ERROR;
         r->compiled_regex = 1;
     }
     return TF_OK;
@@ -1002,7 +1002,7 @@ static int row_rule_ok(schema_state *st, schema_rule *r, const tf_batch *in, siz
             }
             return 0;
         }
-        if (!s || regexec(&r->regex, s, 0, NULL, 0) != 0) {
+        if (!s || tf_utf8_regex_exec(&r->regex, s, 0, NULL, 0) != 0) {
             *failed_rule = "regex";
             *failed_column = r->column;
             *expected = r->regex_pattern;
@@ -1202,7 +1202,7 @@ static void schema_state_free(schema_state *st) {
         for (size_t j = 0; j < r->n_values; j++) free(r->values[j]);
         free(r->values);
         free(r->values_seen);
-        if (r->compiled_regex) regfree(&r->regex);
+        if (r->compiled_regex) tf_utf8_regex_free(&r->regex);
         free(r->regex_pattern);
     }
     free(st->rules);
@@ -1321,7 +1321,7 @@ tf_step *tf_schema_create(const cJSON *args) {
     for (size_t i = 0; i < st->n_rules; i++) {
         schema_rule *r = &st->rules[i];
         if (r->has_regex) {
-            if (regcomp(&r->regex, r->regex_pattern, REG_EXTENDED | REG_NOSUB) != 0) {
+            if (tf_utf8_regex_compile(&r->regex, r->regex_pattern, REG_EXTENDED | REG_NOSUB) != 0) {
                 tf_set_last_error("schema: invalid regex");
                 schema_state_free(st);
                 return NULL;

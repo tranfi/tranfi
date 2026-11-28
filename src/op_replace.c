@@ -7,6 +7,8 @@
 
 #include "internal.h"
 #include "cJSON.h"
+#include "regex_utf8.h"
+#include "utf8.h"
 #include <stdlib.h>
 #include <string.h>
 #include <regex.h>
@@ -17,7 +19,7 @@ typedef struct {
     char   *pattern;
     char   *replacement;
     int     use_regex;
-    regex_t compiled;
+    tf_utf8_regex compiled;
     size_t  row_index;
     size_t  audit_limit;
     size_t  audit_emitted;
@@ -113,10 +115,13 @@ static int replace_build_regex(replace_state *st, const char *val,
     size_t buf_len = 0;
     char *buf = NULL;
     const char *p = val;
+    const char *end = val + strlen(val);
     regmatch_t match;
     /* Suffix scans must retain the original cell's beginning, including after
      * an empty match. Unanchored alternatives can still match later in it. */
-    while (regexec(&st->compiled, p, 1, &match, p == val ? 0 : REG_NOTBOL) == 0 && match.rm_so >= 0) {
+    int status;
+    while ((status = tf_utf8_regex_exec(&st->compiled, p, 1, &match,
+                p == val ? 0 : REG_NOTBOL)) == 0 && match.rm_so >= 0) {
         *out_replaced = 1;
         size_t prefix = (size_t)match.rm_so;
         size_t match_len = (size_t)(match.rm_eo - match.rm_so);
@@ -139,14 +144,29 @@ static int replace_build_regex(replace_state *st, const char *val,
         p += match.rm_eo;
         if (match_len == 0) {
             if (*p) {
-                if (replace_append_char(&buf, &buf_cap, &buf_len, *p++) != TF_OK) {
+                /* Advance one scalar after an empty match, never into a
+                 * multibyte character where the next insertion corrupts it. */
+                size_t width = tf_utf8_scalar_bytes(
+                    (const uint8_t *)p, (size_t)(end - p));
+                if (!width) {
+                    free(buf);
+                    tf_set_last_error("replace: invalid UTF-8 in regex input");
+                    return TF_ERROR;
+                }
+                if (replace_append_bytes(&buf, &buf_cap, &buf_len, p, width) != TF_OK) {
                     free(buf);
                     return TF_ERROR;
                 }
+                p += width;
             } else {
                 break;
             }
         }
+    }
+    if (status != 0 && status != REG_NOMATCH) {
+        free(buf);
+        tf_set_last_error("replace: regex execution failed");
+        return TF_ERROR;
     }
     if (*out_replaced) {
         if (replace_append_bytes(&buf, &buf_cap, &buf_len, p, strlen(p)) != TF_OK) {
@@ -292,7 +312,7 @@ static int replace_flush(tf_step *self, tf_batch **out, tf_side_channels *side) 
 
 static void replace_state_free(replace_state *st) {
     if (!st) return;
-    if (st->use_regex) regfree(&st->compiled);
+    tf_utf8_regex_free(&st->compiled);
     tf_audit_options_free(&st->audit_opts);
     free(st->column);
     free(st->pattern);
@@ -346,7 +366,7 @@ tf_step *tf_replace_create(const cJSON *args) {
     }
 
     if (st->use_regex) {
-        int rc = regcomp(&st->compiled, st->pattern, REG_EXTENDED);
+        int rc = tf_utf8_regex_compile(&st->compiled, st->pattern, REG_EXTENDED);
         if (rc != 0) {
             replace_state_free(st);
             return NULL;

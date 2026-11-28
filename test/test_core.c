@@ -18,6 +18,7 @@
 #include <assert.h>
 #include <math.h>
 #include <errno.h>
+#include <locale.h>
 #include <dirent.h>
 #include <fcntl.h>
 #ifndef _WIN32
@@ -3135,6 +3136,7 @@ static void test_pipeline_replace_regex(void) {
 }
 
 static void test_replace_schema_and_anchors(void) {
+    locale_t host_locale = uselocale((locale_t)0);
     const struct { const char *pattern, *replacement, *input, *expected; } cases[] = {
         {"^1", "a", "111", "a11"},
         {"^1|2", "a", "1122", "a1aa"},
@@ -3145,6 +3147,9 @@ static void test_replace_schema_and_anchors(void) {
         {"1$", "a", "111", "11a"},
         {"^1|2", "<&>", "1122", "<1>1<2><2>"},
         {"1", "a", "111", "aaa"},
+        {"a*", "_", "é中🙂", "_é_中_🙂_"},
+        {".", "<&>", "é中🙂", "<é><中><🙂>"},
+        {"[[:alpha:]]", "<&>", "é中🙂", "<é><中>🙂"},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         cJSON *args = cJSON_CreateObject();
@@ -3154,6 +3159,7 @@ static void test_replace_schema_and_anchors(void) {
         assert(cJSON_AddBoolToObject(args, "regex", 1));
         tf_step *step = tf_replace_create(args);
         assert(step);
+        assert(uselocale((locale_t)0) == host_locale);
         cJSON_Delete(args);
         tf_batch *in = tf_batch_create(1, 2), *out = NULL;
         assert(in);
@@ -3163,12 +3169,14 @@ static void test_replace_schema_and_anchors(void) {
         assert(tf_batch_set_null(in, 1, 0) == TF_OK);
         assert(tf_batch_expose_row(in, 1) == TF_OK);
         assert(step->process(step, in, &out, NULL) == TF_OK);
+        assert(uselocale((locale_t)0) == host_locale);
         assert(out && out->n_rows == 2);
         assert(strcmp(tf_batch_get_string(out, 0, 0), cases[i].expected) == 0);
         assert(tf_batch_is_null(out, 1, 0));
         tf_batch_free(out);
         tf_batch_free(in);
         step->destroy(step);
+        assert(uselocale((locale_t)0) == host_locale);
     }
     /* Resolve the column even for zero-row batches and without side channels. */
     for (int regex = 0; regex <= 1; regex++) for (size_t rows = 0; rows <= 1; rows++) {
