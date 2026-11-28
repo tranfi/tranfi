@@ -122,6 +122,30 @@ static int infer_schema_passthrough(const tf_ir_node *node,
     return tf_schema_copy_checked(out, in);
 }
 
+static int infer_schema_replace(const tf_ir_node *node,
+                                const tf_schema *in, tf_schema *out) {
+    if (in->known) {
+        const cJSON *column = cJSON_GetObjectItemCaseSensitive(node->args, "column");
+        int found = 0;
+        if (cJSON_IsString(column)) {
+            for (size_t i = 0; i < in->n_cols; i++) {
+                if (strcmp(in->col_names[i], column->valuestring) == 0) {
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "column '%s' not found",
+                     cJSON_IsString(column) ? column->valuestring : "");
+            registry_set_schema_error("replace", msg);
+            return TF_ERROR;
+        }
+    }
+    return infer_schema_passthrough(node, in, out);
+}
+
 /* select: output schema = subset of input columns */
 static int infer_schema_select(const tf_ir_node *node,
                                const tf_schema *in, tf_schema *out) {
@@ -794,6 +818,31 @@ static int infer_schema_append_source_column(const tf_ir_node *node,
     return TF_OK;
 }
 
+/* Diff preserves its source column and always appends float64, including
+ * integer input. Match op_diff rather than inheriting the source type. */
+static int infer_schema_diff(const tf_ir_node *node,
+                             const tf_schema *in, tf_schema *out) {
+    cJSON *col_j = cJSON_GetObjectItemCaseSensitive(node->args, "column");
+    const char *column = cJSON_IsString(col_j) ? col_j->valuestring : NULL;
+    if (!in->known || !column || schema_col_index(in, column) < 0) {
+        registry_schema_unknown(out);
+        return TF_OK;
+    }
+    cJSON *res_j = cJSON_GetObjectItemCaseSensitive(node->args, "result");
+    char *fallback = NULL;
+    const char *name = cJSON_IsString(res_j) ? res_j->valuestring : NULL;
+    if (!name) {
+        fallback = tf_string_append_suffix_checked(column, "_diff");
+        if (!fallback) return TF_ERROR;
+        name = fallback;
+    }
+    int rc = registry_schema_copy_input_plus(out, in, 1);
+    if (rc == TF_OK) rc = registry_schema_set_col(out, in->n_cols, name, TF_TYPE_FLOAT64);
+    free(fallback);
+    if (rc != TF_OK) tf_schema_free(out);
+    return rc;
+}
+
 static int infer_schema_lead(const tf_ir_node *node,
                              const tf_schema *in, tf_schema *out) {
     return infer_schema_append_source_column(node, in, out, "lead");
@@ -938,6 +987,7 @@ static int infer_schema_json_flatten(const tf_ir_node *node,
 /* group-agg: typed group columns + aggregate columns (float64) */
 static int infer_schema_group_agg(const tf_ir_node *node,
                                   const tf_schema *in, tf_schema *out) {
+    if (tf_group_agg_validate_args(node->args) != TF_OK) return TF_ERROR;
     cJSON *group_by = cJSON_GetObjectItemCaseSensitive(node->args, "group_by");
     cJSON *aggs = cJSON_GetObjectItemCaseSensitive(node->args, "aggs");
     int ng = group_by ? cJSON_GetArraySize(group_by) : 0;
@@ -950,6 +1000,13 @@ static int infer_schema_group_agg(const tf_ir_node *node,
         cJSON *item = cJSON_GetArrayItem(group_by, i);
         const char *name = cJSON_IsString(item) ? item->valuestring : "?";
         int input_idx = schema_col_index(in, name);
+        if (in->known && input_idx < 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "group-agg: unknown column '%s'", name);
+            tf_set_last_error(msg);
+            tf_schema_free(out);
+            return TF_ERROR;
+        }
         tf_type type = input_idx >= 0 ? in->col_types[input_idx] : TF_TYPE_STRING;
         if (registry_schema_set_col(out, (size_t)i, name, type) != TF_OK) {
             tf_schema_free(out);
@@ -959,8 +1016,23 @@ static int infer_schema_group_agg(const tf_ir_node *node,
     for (int i = 0; i < na; i++) {
         cJSON *item = cJSON_GetArrayItem(aggs, i);
         cJSON *name_j = cJSON_GetObjectItemCaseSensitive(item, "name");
-        const char *name = name_j && cJSON_IsString(name_j) ? name_j->valuestring : "?";
-        if (registry_schema_set_col(out, (size_t)ng + (size_t)i, name, TF_TYPE_FLOAT64) != TF_OK) {
+        cJSON *col = cJSON_GetObjectItemCaseSensitive(item, "column");
+        cJSON *func = cJSON_GetObjectItemCaseSensitive(item, "func");
+        const char *column = cJSON_IsString(col) ? col->valuestring : "";
+        const char *f = cJSON_IsString(func) ? func->valuestring : "count";
+        int row_count = strcmp(f, "count") == 0 && (!column[0] || strcmp(column, "*") == 0);
+        if (in->known && !row_count && schema_col_index(in, column) < 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "group-agg: unknown column '%s'", column);
+            tf_set_last_error(msg);
+            tf_schema_free(out);
+            return TF_ERROR;
+        }
+        char *fallback = cJSON_IsString(name_j) ? NULL : tf_group_agg_default_name(column, f);
+        const char *name = cJSON_IsString(name_j) ? name_j->valuestring : fallback;
+        int rc = name ? registry_schema_set_col(out, (size_t)ng + (size_t)i, name, TF_TYPE_FLOAT64) : TF_ERROR;
+        free(fallback);
+        if (rc != TF_OK) {
             tf_schema_free(out);
             return TF_ERROR;
         }
@@ -2186,7 +2258,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(batch_rows * columns)",
         .args = cast_args,
         .n_args = 9,
-        .infer_schema = infer_schema_passthrough,  /* type changes at runtime */
+        .infer_schema = infer_schema_unknown,  /* type changes at runtime */
         .create_native = (void *(*)(const cJSON *))tf_cast_create,
     },
     {
@@ -2214,7 +2286,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(batch_rows)",
         .args = replace_args,
         .n_args = 12,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_replace,
         .create_native = (void *(*)(const cJSON *))tf_replace_create,
     },
     {
@@ -2242,7 +2314,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(boundaries)",
         .args = bin_args,
         .n_args = 4,
-        .infer_schema = infer_schema_passthrough,  /* adds column at runtime */
+        .infer_schema = infer_schema_unknown,  /* adds column at runtime */
         .create_native = (void *(*)(const cJSON *))tf_bin_create,
     },
     /* ---- Stateful streaming ---- */
@@ -2271,7 +2343,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(1)",
         .args = step_args,
         .n_args = 3,
-        .infer_schema = infer_schema_passthrough,  /* adds column at runtime */
+        .infer_schema = infer_schema_unknown,  /* adds column at runtime */
         .create_native = (void *(*)(const cJSON *))tf_step_create,
     },
     {
@@ -2285,7 +2357,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(window_size)",
         .args = window_args,
         .n_args = 6,
-        .infer_schema = infer_schema_passthrough,  /* adds column at runtime */
+        .infer_schema = infer_schema_unknown,  /* adds column at runtime */
         .create_native = (void *(*)(const cJSON *))tf_window_create,
     },
     {
@@ -2299,7 +2371,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(window_size)",
         .args = rolling_args,
         .n_args = 5,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_rolling_sum_create,
     },
     {
@@ -2313,7 +2385,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(window_size)",
         .args = rolling_args,
         .n_args = 5,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_rolling_mean_create,
     },
     {
@@ -2327,7 +2399,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(window_size)",
         .args = rolling_args,
         .n_args = 5,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_rolling_min_create,
     },
     {
@@ -2341,7 +2413,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(window_size)",
         .args = rolling_args,
         .n_args = 5,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_rolling_max_create,
     },
     {
@@ -2355,7 +2427,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(window_size)",
         .args = rolling_bool_args,
         .n_args = 4,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_rolling_any_create,
     },
     {
@@ -2369,7 +2441,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(window_size)",
         .args = rolling_bool_args,
         .n_args = 4,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_rolling_all_create,
     },
     /* ---- Row-multiplying streaming ---- */
@@ -2398,7 +2470,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(batch_rows * output_columns)",
         .args = split_args,
         .n_args = 3,
-        .infer_schema = infer_schema_passthrough,  /* adds columns at runtime */
+        .infer_schema = infer_schema_unknown,  /* adds columns at runtime */
         .create_native = (void *(*)(const cJSON *))tf_split_create,
     },
     {
@@ -2412,7 +2484,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(batch_rows * unpivot_columns)",
         .args = unpivot_args,
         .n_args = 1,
-        .infer_schema = infer_schema_passthrough,  /* schema changes at runtime */
+        .infer_schema = infer_schema_unknown,  /* schema changes at runtime */
         .create_native = (void *(*)(const cJSON *))tf_unpivot_create,
     },
     /* ---- Buffering ---- */
@@ -2568,7 +2640,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(batch_rows)",
         .args = datetime_args,
         .n_args = 4,
-        .infer_schema = infer_schema_passthrough,  /* adds columns at runtime */
+        .infer_schema = infer_schema_unknown,  /* adds columns at runtime */
         .create_native = (void *(*)(const cJSON *))tf_datetime_create,
     },
     {
@@ -2638,7 +2710,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(batch_rows * fields)",
         .args = NULL,
         .n_args = 0,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = NULL,  /* passthrough — no-op at runtime */
     },
     /* ---- Pivot / Join ---- */
@@ -2667,7 +2739,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(current_lookup_run) sorted, O(lookup_rows + lookup_keys + output_batch) unsorted or capped by max_lookup_*/max_state_bytes/max_output_rows, or O(spill_run_rows * columns + max_matches_per_row) RAM with spill_dir",
         .args = join_args,
         .n_args = 14,
-        .infer_schema = infer_schema_passthrough,  /* schema depends on lookup file */
+        .infer_schema = infer_schema_unknown,  /* schema depends on lookup file */
         .create_native = (void *(*)(const cJSON *))tf_join_create,
     },
     {
@@ -2877,7 +2949,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(batch_rows)",
         .args = date_trunc_args,
         .n_args = 5,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_date_trunc_create,
     },
     {
@@ -2891,7 +2963,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(distinct_categories) or capped by max_categories/max_state_bytes",
         .args = onehot_args,
         .n_args = 6,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_onehot_create,
     },
     {
@@ -2905,7 +2977,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(distinct_categories) or capped by max_categories/max_state_bytes",
         .args = label_encode_args,
         .n_args = 6,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_label_encode_create,
     },
     {
@@ -2919,7 +2991,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(1)",
         .args = ewma_args,
         .n_args = 5,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_ewma_create,
     },
     {
@@ -2933,7 +3005,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(order)",
         .args = diff_args,
         .n_args = 3,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_diff,
         .create_native = (void *(*)(const cJSON *))tf_diff_create,
     },
     {
@@ -2947,7 +3019,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(1)",
         .args = anomaly_args,
         .n_args = 5,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_anomaly_create,
     },
     {
@@ -2961,7 +3033,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(1)",
         .args = split_data_args,
         .n_args = 3,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_split_data_create,
     },
     {
@@ -2975,7 +3047,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(input_rows)",
         .args = interpolate_args,
         .n_args = 4,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_interpolate_create,
     },
     {
@@ -2989,7 +3061,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(input_rows)",
         .args = normalize_args,
         .n_args = 12,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_normalize_create,
     },
     {
@@ -3003,7 +3075,7 @@ static tf_op_entry builtin_ops[] = {
         .state_estimate = "O(input_rows)",
         .args = acf_args,
         .n_args = 4,
-        .infer_schema = infer_schema_passthrough,
+        .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_acf_create,
     },
     {

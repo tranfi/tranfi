@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "transform_internal.h"
 
 #include <float.h>
@@ -206,7 +207,8 @@ static tf_transform_code checked_mul_size(
 static tf_transform_code validate_column_view(
     const tf_column_view_v1 *column, size_t rows, uint32_t dtype,
     size_t *input_bytes, tf_transform_error **error) {
-    size_t item_size = dtype == TF_VIEW_FLOAT32 ? sizeof(float) : sizeof(double);
+    size_t item_size = dtype == TF_VIEW_UTF8 ? sizeof(char *)
+        : dtype == TF_VIEW_FLOAT32 ? sizeof(float) : sizeof(double);
     size_t data_span = 0;
     size_t validity_span = 0;
     size_t last;
@@ -273,6 +275,14 @@ static tf_transform_code validate_column_view(
     return TF_TRANSFORM_OK;
 }
 
+static int column_value_is_valid(const tf_column_view_v1 *column, size_t row);
+
+static const char *read_text_value(const tf_column_view_v1 *column, size_t row) {
+    const char *value;
+    memcpy(&value, (const uint8_t *)column->data + row * column->stride_bytes, sizeof(value));
+    return value;
+}
+
 static tf_transform_code validate_table_view(
     const tf_transform_schema *schema, const tf_table_view_v1 *table,
     uint64_t row_limit, uint64_t byte_limit, size_t *input_bytes,
@@ -312,6 +322,27 @@ static tf_transform_code validate_table_view(
             &table->columns[i], table->row_count, schema->fields[i].dtype,
             &column_bytes, error);
         if (code != TF_TRANSFORM_OK) return code;
+        if (schema->fields[i].dtype == TF_VIEW_UTF8) {
+            for (size_t row = 0; row < table->row_count; ++row) {
+                if (row % TF_TRANSFORM_CANCEL_ROWS_V1 == 0) {
+                    code = tf_transform_poll_cancel(runtime, error);
+                    if (code != TF_TRANSFORM_OK) return code;
+                }
+                if (!column_value_is_valid(&table->columns[i], row)) continue;
+                const char *text = read_text_value(&table->columns[i], row);
+                if (!text) return tf_transform_set_error(error, TF_TRANSFORM_INVALID_ARGUMENT,
+                    "valid UTF-8 cell must not be null");
+                size_t length = strnlen(text, (size_t)runtime->limits.max_string_bytes + 1);
+                if (length > runtime->limits.max_string_bytes || length >= byte_limit
+                    || column_bytes > byte_limit - length - 1)
+                    return tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT,
+                        "UTF-8 column bytes exceed input or string limits");
+                if (!tf_transform_valid_utf8((const uint8_t *)text, length))
+                    return tf_transform_set_error(error, TF_TRANSFORM_INVALID_ARGUMENT,
+                        "category is not valid UTF-8");
+                column_bytes += length + 1;
+            }
+        }
         if (column_bytes > SIZE_MAX - total)
             return tf_transform_set_error(
                 error, TF_TRANSFORM_RESOURCE_LIMIT, "table input byte count overflows");
@@ -398,6 +429,14 @@ static tf_transform_code schema_owned_metrics(
                     "schema source ID bytes overflow");
             resident += (uint64_t)schema->fields[i].source_id_len + 1;
         }
+        if (schema->fields[i].category_text) {
+            uint64_t bytes = (uint64_t)strlen(schema->fields[i].category_text) + 1;
+            if (bytes > UINT64_MAX - resident || allocations == UINT64_MAX)
+                return tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT,
+                    "schema category bytes overflow");
+            resident += bytes;
+            allocations++;
+        }
         if (allocations > UINT64_MAX - 2
             - (schema->fields[i].source_id ? 1u : 0u))
             return tf_transform_set_error(
@@ -425,6 +464,13 @@ static tf_transform_code session_check_totals(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
             "prepared-transform session resource limit exceeded");
     return tf_transform_poll_cancel(runtime, error);
+}
+
+/* Robust normalization reuses the exact-median store and its resource ledger. */
+static int needs_order_statistics(const tf_transform_recipe_column *column) {
+    return column->impute == TF_TRANSFORM_IMPUTE_MEDIAN
+        || column->normalize == TF_TRANSFORM_NORMALIZE_ROBUST
+        || column->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH;
 }
 
 static void median_store_clear(tf_transform_median_store *store) {
@@ -752,6 +798,14 @@ tf_transform_code tf_transform_analyzer_create(
             goto fail;
         }
         fixed_categories += (uint64_t)column->categorical_fixed_count;
+        if (schema.fields[i].dtype == TF_VIEW_UTF8
+            && (column->kind != TF_TRANSFORM_KIND_CATEGORICAL
+                || column->categorical_encode == TF_TRANSFORM_ENCODE_NONE)) {
+            code = tf_transform_set_error(error, TF_TRANSFORM_INVALID_RECIPE,
+                "UTF-8 columns require categorical label or one-hot encoding");
+            goto fail;
+        }
+
         if (column->kind == TF_TRANSFORM_KIND_INFER
             && (column->infer_max_categories
                     > runtime_copy.limits.max_categories_per_column
@@ -765,7 +819,7 @@ tf_transform_code tf_transform_analyzer_create(
         if (column->kind != TF_TRANSFORM_KIND_NUMERIC)
             uses_categorical = 1;
         if (column->kind != TF_TRANSFORM_KIND_CATEGORICAL
-            && column->impute == TF_TRANSFORM_IMPUTE_MEDIAN)
+            && needs_order_statistics(column))
             uses_median = 1;
     }
     code = checked_mul_size(
@@ -887,7 +941,7 @@ tf_transform_code tf_transform_analyzer_create(
                 code = tf_transform_poll_cancel(&runtime_copy, error);
                 if (code != TF_TRANSFORM_OK) goto fail;
             }
-            if (recipe->columns[i].impute == TF_TRANSFORM_IMPUTE_MEDIAN)
+            if (needs_order_statistics(&recipe->columns[i]))
                 created->median_stores[i].values_per_block
                     = median_values_per_block;
         }
@@ -1009,8 +1063,7 @@ tf_transform_code tf_transform_analyzer_push(
                 code = poll_and_recheck(&analyzer->runtime, error);
                 if (code != TF_TRANSFORM_OK) goto guarded_failed;
             }
-            if (analyzer->recipe->columns[i].impute
-                    == TF_TRANSFORM_IMPUTE_MEDIAN
+            if (needs_order_statistics(&analyzer->recipe->columns[i])
                 && !(analyzer->recipe->columns[i].kind
                         == TF_TRANSFORM_KIND_INFER
                     && analyzer->stats[i].numeric_domain_failed)
@@ -1068,6 +1121,17 @@ tf_transform_code tf_transform_analyzer_push(
                     goto guarded_failed;
                 }
                 ++stats->missing;
+                continue;
+            }
+            if (analyzer->input_schema.fields[column_index].dtype == TF_VIEW_UTF8) {
+                code = tf_transform_category_observe_text(analyzer, column_index,
+                    read_text_value(column, row), error);
+                if (code != TF_TRANSFORM_OK) goto guarded_failed;
+                if (stats->observed == UINT64_MAX) {
+                    code = tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT, "observed count overflows");
+                    goto guarded_failed;
+                }
+                ++stats->observed;
                 continue;
             }
             value = read_numeric_value(
@@ -1169,8 +1233,7 @@ tf_transform_code tf_transform_analyzer_push(
                     "numeric analyzer state became nonfinite");
                 goto guarded_failed;
             }
-            if (analyzer->recipe->columns[column_index].impute
-                    == TF_TRANSFORM_IMPUTE_MEDIAN) {
+            if (needs_order_statistics(&analyzer->recipe->columns[column_index])) {
                 code = median_store_append(
                     analyzer, &analyzer->median_stores[column_index],
                     value, error);
@@ -1215,10 +1278,33 @@ static tf_transform_code finite_or_domain(
     return TF_TRANSFORM_OK;
 }
 
+static double logical_order_value(const tf_transform_median_store *store,
+    uint64_t index, uint64_t insertion, uint64_t missing, double impute) {
+    if (index < insertion) return median_store_get(store, index);
+    if (index - insertion < missing) return impute;
+    return median_store_get(store, index - missing);
+}
+
+static double logical_quantile(const tf_transform_median_store *store,
+    uint64_t count, unsigned quarter, uint64_t insertion,
+    uint64_t missing, double impute) {
+    /* Type-7 quantile, matching NumPy's default linear interpolation. Integer
+     * ranks avoid rounding (count-1)*q before choosing the two observations. */
+    uint64_t rank = ((count - 1) / 4) * quarter;
+    unsigned remainder = (unsigned)((count - 1) % 4) * quarter;
+    rank += remainder / 4;
+    double fraction = (double)(remainder % 4) / 4.0;
+    double lower = logical_order_value(store, rank, insertion, missing, impute);
+    if (fraction == 0.0) return lower;
+    double upper = logical_order_value(store, rank + 1, insertion, missing, impute);
+    return lower * (1.0 - fraction) + upper * fraction;
+}
+
 static tf_transform_code finalize_numeric_column(
     const tf_transform_recipe_column *recipe,
     const tf_transform_running_stats *stats,
     double median_value, int has_median_value,
+    const tf_transform_median_store *store,
     tf_transform_numeric_state *state, tf_transform_error **error) {
     uint64_t logical_count = stats->observed;
     double mean = stats->mean;
@@ -1329,6 +1415,27 @@ static tf_transform_code finalize_numeric_column(
         return tf_transform_set_error(
             error, TF_TRANSFORM_INSUFFICIENT_DATA,
             "normalization has no logical values");
+    if (recipe->normalize == TF_TRANSFORM_NORMALIZE_ROBUST
+        || recipe->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH) {
+        uint64_t missing = has_impute ? stats->missing : 0;
+        uint64_t low = 0, high = stats->observed;
+        while (low < high) {
+            uint64_t mid = low + (high - low) / 2;
+            if (median_store_get(store, mid) < impute_value) low = mid + 1;
+            else high = mid;
+        }
+        double q1 = logical_quantile(store, logical_count, 1, low, missing, impute_value);
+        double q3 = logical_quantile(store, logical_count, 3, low, missing, impute_value);
+        double scale = q3 - q1;
+        state->location = logical_quantile(store, logical_count, 2, low, missing, impute_value);
+        if (scale == 0.0) scale = maximum / 2.0 - minimum / 2.0;
+        if (!tf_transform_double_is_finite(scale) || scale < 0.0)
+            return tf_transform_set_error(error, TF_TRANSFORM_NUMERIC_DOMAIN,
+                "robust scale became nonfinite");
+        /* Zero is a frozen constant column, including on unseen inputs. */
+        state->scale = scale == 0.0 ? 0.0 : scale + 1e-30;
+        return TF_TRANSFORM_OK;
+    }
     if (recipe->normalize == TF_TRANSFORM_NORMALIZE_MINMAX) {
         double range = maximum - minimum;
         code = finite_or_domain(
@@ -1402,7 +1509,7 @@ static tf_transform_code finalize_plan_states(
                 error, TF_TRANSFORM_NUMERIC_DOMAIN,
                 "deferred numeric analyzer state is invalid");
         plan->states[i].kind = TF_TRANSFORM_KIND_NUMERIC;
-        if (plan->recipe->columns[i].impute == TF_TRANSFORM_IMPUTE_MEDIAN
+        if (needs_order_statistics(&plan->recipe->columns[i])
             && analyzer->stats[i].observed != 0) {
             tf_transform_median_store *store = analyzer->median_stores
                 ? &analyzer->median_stores[i] : NULL;
@@ -1418,6 +1525,7 @@ static tf_transform_code finalize_plan_states(
         code = finalize_numeric_column(
             &plan->recipe->columns[i], &analyzer->stats[i],
             median_value, has_median_value,
+            analyzer->median_stores ? &analyzer->median_stores[i] : NULL,
             &plan->states[i].value.numeric, error);
         if (code != TF_TRANSFORM_OK) return code;
     }
@@ -1491,16 +1599,14 @@ tf_transform_code tf_transform_analyzer_finalize(
         if (code != TF_TRANSFORM_OK) goto guarded_failed;
         if (resolved_kind != TF_TRANSFORM_KIND_CATEGORICAL)
             continue;
-        if (analyzer->recipe->columns[i].categorical_encode
-                == TF_TRANSFORM_ENCODE_ONEHOT)
+        if (tf_transform_is_onehot(analyzer->recipe->columns[i].categorical_encode))
             has_onehot = 1;
         code = tf_transform_category_check_observed(
             analyzer, i, analyzer->stats[i].observed, error);
         if (code != TF_TRANSFORM_OK) goto guarded_failed;
         code = tf_transform_category_plan_requirements(
-            analyzer, i, &resident, &allocations, error);
+            analyzer, i, &resident, &allocations, &count, error);
         if (code != TF_TRANSFORM_OK) goto guarded_failed;
-        count = resident / sizeof(tf_transform_category_value);
         if (category_plan_resident > UINT64_MAX - resident
             || category_plan_allocations > UINT64_MAX - allocations
             || total_plan_categories > UINT64_MAX - count) {
@@ -1656,10 +1762,46 @@ void tf_transform_apply_destroy(tf_transform_apply **apply) {
     *apply = NULL;
 }
 
-tf_transform_code tf_transform_apply_run(
+static tf_transform_code allocate_apply_output(
+    tf_transform_apply *apply, size_t bytes, void **out,
+    tf_transform_error **error) {
+    *out = NULL;
+    if ((uint64_t)bytes > apply->runtime.limits.max_allocation_bytes)
+        return tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT,
+                                      "output allocation exceeds limit");
+    if (!bytes) return TF_TRANSFORM_OK;
+    if (apply->allocation_count >= apply->runtime.limits.max_allocations_per_session)
+        return tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT,
+                                      "apply session allocation count exceeds limit");
+    tf_transform_code code = poll_and_recheck(&apply->runtime, error);
+    if (code != TF_TRANSFORM_OK) return code;
+    *out = malloc(bytes);
+    if (!*out)
+        return tf_transform_set_error(error, TF_TRANSFORM_ALLOCATION,
+                                      "transform output allocation failed");
+    ++apply->allocation_count;
+    return TF_TRANSFORM_OK;
+}
+
+static void emit_apply_value(tf_owned_dense_v1 *dense, tf_owned_csr_v1 *csr,
+                             size_t row, size_t column, double value) {
+    if (!csr) {
+        ((double *)dense->data)[row * dense->columns + column] = value;
+    } else if (tf_transform_double_bits(value) != 0) {
+        /* Each source column emits at most one nonzero, in output-column order.
+         * Capacity is rows * input_columns, independent of one-hot width. Keep
+         * NaN and signed zero explicit so expansion is bit-identical to dense. */
+        csr->data[csr->nnz] = value;
+        csr->indices[csr->nnz++] = (int32_t)column;
+    }
+}
+
+static tf_transform_code apply_run_output(
     tf_transform_apply *apply, const tf_table_view_v1 *table,
-    tf_owned_dense_v1 *out, tf_transform_error **error) {
+    tf_owned_dense_v1 *out, tf_owned_csr_v1 *csr, tf_transform_error **error) {
     tf_owned_dense_v1 pending;
+    tf_owned_csr_v1 sparse_pending = {0};
+    tf_owned_csr_v1 *sparse = csr ? &sparse_pending : NULL;
     tf_transform_fp_guard guard;
     tf_transform_code code;
     size_t input_bytes = 0;
@@ -1669,6 +1811,7 @@ tf_transform_code tf_transform_apply_run(
     uint64_t new_input_bytes = 0;
 
     if (out) memset(out, 0, sizeof(*out));
+    if (csr) memset(csr, 0, sizeof(*csr));
     memset(&pending, 0, sizeof(pending));
     tf_transform_clear_error(error);
     if (!apply)
@@ -1677,7 +1820,7 @@ tf_transform_code tf_transform_apply_run(
     if (apply->state != TF_APPLY_READY)
         return tf_transform_set_error(
             error, TF_TRANSFORM_INVALID_STATE, "apply session is not ready");
-    if (!table || !out) {
+    if (!table || (!out && !csr)) {
         apply->state = TF_APPLY_FAILED;
         return tf_transform_set_error(
             error, TF_TRANSFORM_INVALID_ARGUMENT, "apply table or output is null");
@@ -1719,48 +1862,67 @@ tf_transform_code tf_transform_apply_run(
             error, TF_TRANSFORM_RESOURCE_LIMIT, "output element count exceeds limits");
         goto guarded_failed;
     }
-    code = checked_mul_size(
-        elements, sizeof(double), &data_bytes,
-        error, "output byte count overflows");
-    if (code != TF_TRANSFORM_OK) goto guarded_failed;
-    if ((uint64_t)data_bytes > apply->runtime.limits.max_allocation_bytes) {
-        code = tf_transform_set_error(
-            error, TF_TRANSFORM_RESOURCE_LIMIT, "output allocation exceeds limit");
-        goto guarded_failed;
-    }
     pending.abi_version = 1;
     pending.struct_size = (uint32_t)sizeof(pending);
     pending.dtype = TF_VIEW_FLOAT64;
     pending.rows = table->row_count;
     pending.columns = apply->plan->output_schema.field_count;
-    pending.data_bytes = data_bytes;
-    if (data_bytes != 0) {
-        if (apply->allocation_count
-            >= apply->runtime.limits.max_allocations_per_session) {
-            code = tf_transform_set_error(
-                error, TF_TRANSFORM_RESOURCE_LIMIT,
-                "apply session allocation count exceeds limit");
+    if (csr) {
+        size_t capacity = 0;
+        void *buffer = NULL;
+        if (pending.rows > INT32_MAX || pending.columns > INT32_MAX) {
+            code = tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT,
+                                          "CSR shape exceeds int32 capacity");
             goto guarded_failed;
         }
-        code = poll_and_recheck(&apply->runtime, error);
+        code = checked_mul_size(table->row_count,
+            apply->plan->input_schema.field_count, &capacity, error,
+            "CSR capacity overflows");
         if (code != TF_TRANSFORM_OK) goto guarded_failed;
-        pending.data = malloc(data_bytes);
-        if (!pending.data) {
-            code = tf_transform_set_error(
-                error, TF_TRANSFORM_ALLOCATION, "dense output allocation failed");
+        if (capacity > INT32_MAX) {
+            code = tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT,
+                                          "CSR entries exceed int32 capacity");
             goto guarded_failed;
         }
-        ++apply->allocation_count;
-    }
-    if (table->row_count != 0 && !pending.data) {
-        code = tf_transform_set_error(
-            error, TF_TRANSFORM_INTERNAL, "nonempty output has no allocation");
-        goto guarded_failed;
+        sparse->abi_version = 1;
+        sparse->struct_size = (uint32_t)sizeof(*sparse);
+        sparse->dtype = TF_VIEW_FLOAT64;
+        sparse->rows = pending.rows;
+        sparse->columns = pending.columns;
+        code = checked_mul_size(capacity, sizeof(double), &data_bytes, error,
+                                "CSR value bytes overflow");
+        if (code != TF_TRANSFORM_OK) goto guarded_failed;
+        code = allocate_apply_output(apply, data_bytes,
+                                     &buffer, error);
+        sparse->data = buffer;
+        if (code != TF_TRANSFORM_OK) goto guarded_failed;
+        code = checked_mul_size(capacity, sizeof(int32_t), &data_bytes, error,
+                                "CSR index bytes overflow");
+        if (code != TF_TRANSFORM_OK) goto guarded_failed;
+        code = allocate_apply_output(apply, data_bytes,
+                                     &buffer, error);
+        sparse->indices = buffer;
+        if (code != TF_TRANSFORM_OK) goto guarded_failed;
+        code = checked_mul_size(pending.rows + 1, sizeof(int32_t),
+                                &sparse->indptr_bytes, error,
+                                "CSR row pointer bytes overflow");
+        if (code != TF_TRANSFORM_OK) goto guarded_failed;
+        code = allocate_apply_output(apply, sparse->indptr_bytes,
+                                     &buffer, error);
+        sparse->indptr = buffer;
+        if (code != TF_TRANSFORM_OK) goto guarded_failed;
+    } else {
+        code = checked_mul_size(elements, sizeof(double), &pending.data_bytes,
+                                error, "output byte count overflows");
+        if (code != TF_TRANSFORM_OK) goto guarded_failed;
+        code = allocate_apply_output(apply, pending.data_bytes, &pending.data, error);
+        if (code != TF_TRANSFORM_OK) goto guarded_failed;
     }
     code = poll_and_recheck(&apply->runtime, error);
     if (code != TF_TRANSFORM_OK) goto guarded_failed;
     for (size_t row = 0; row < table->row_count; ++row) {
         size_t output_column = 0;
+        if (sparse) sparse->indptr[row] = (int32_t)sparse->nnz;
         size_t element_poll_rows = TF_TRANSFORM_CANCEL_ELEMENTS_V1
             / apply->plan->output_schema.field_count;
         if (element_poll_rows == 0) element_poll_rows = 1;
@@ -1775,10 +1937,9 @@ tf_transform_code tf_transform_apply_run(
             const tf_transform_column_state *column_state
                 = &apply->plan->states[column_index];
             const tf_transform_numeric_state *state;
-            double value;
+            double value = 0;
             double centered;
             double transformed;
-            size_t output_index = row * pending.columns + output_column;
             int missing = !column_value_is_valid(column, row);
             if (output_column >= pending.columns) {
                 code = tf_transform_set_error(
@@ -1791,7 +1952,7 @@ tf_transform_code tf_transform_apply_run(
                 code = poll_and_recheck(&apply->runtime, error);
                 if (code != TF_TRANSFORM_OK) goto guarded_failed;
             }
-            if (!missing) {
+            if (!missing && apply->plan->input_schema.fields[column_index].dtype != TF_VIEW_UTF8) {
                 value = read_numeric_value(
                     column, row, apply->plan->input_schema.fields[column_index].dtype);
                 missing = tf_transform_double_is_nan(value);
@@ -1806,12 +1967,13 @@ tf_transform_code tf_transform_apply_run(
                 const tf_transform_categorical_state *categorical
                     = &column_state->value.categorical;
                 size_t output_width = 1;
-                uint64_t bits;
+                uint64_t bits = 0;
+                const char *text = NULL;
                 size_t ordinal = 0;
                 int known = 0;
-                if (categorical->encode == TF_TRANSFORM_ENCODE_ONEHOT) {
-                    output_width = categorical->category_count
-                        + (categorical->has_other_ordinal ? 1u : 0u);
+                if (tf_transform_is_onehot(categorical->encode)) {
+                    output_width = (size_t)tf_transform_encoded_width(categorical->encode,
+                        categorical->category_count, categorical->has_other_ordinal);
                     if (output_width == 0
                         || output_column > pending.columns
                         || output_width > pending.columns - output_column) {
@@ -1820,25 +1982,26 @@ tf_transform_code tf_transform_apply_run(
                             "one-hot output width is inconsistent");
                         goto guarded_failed;
                     }
-                    for (size_t emitted = 0; emitted < output_width; ++emitted) {
+                    for (size_t emitted = 0; !sparse && emitted < output_width; ++emitted) {
                         if (emitted != 0
                             && emitted % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
                             code = poll_and_recheck(&apply->runtime, error);
                             if (code != TF_TRANSFORM_OK) goto guarded_failed;
                         }
-                        ((double *)pending.data)[output_index + emitted] = 0.0;
+                        emit_apply_value(&pending, NULL, row, output_column + emitted, 0.0);
                     }
                 }
                 if (categorical->impute == TF_TRANSFORM_CATEGORICAL_IMPUTE_NONE
                     && categorical->encode == TF_TRANSFORM_ENCODE_NONE) {
-                    ((double *)pending.data)[output_index] = missing
-                        ? tf_transform_double_from_bits(
-                            UINT64_C(0x7ff8000000000000))
-                        : value;
+                    emit_apply_value(&pending, sparse, row, output_column, missing
+                        ? tf_transform_double_from_bits(UINT64_C(0x7ff8000000000000))
+                        : value);
                     ++output_column;
                     continue;
                 }
-                if (missing) {
+                if (categorical->source_dtype == TF_VIEW_UTF8) {
+                    text = missing ? categorical->impute_text : read_text_value(column, row);
+                } else if (missing) {
                     if (categorical->has_impute_value) {
                         bits = categorical->impute_bits;
                         value = tf_transform_category_decode(
@@ -1852,12 +2015,12 @@ tf_transform_code tf_transform_apply_run(
                     if (code != TF_TRANSFORM_OK) goto guarded_failed;
                 }
                 if (!missing || categorical->has_impute_value) {
-                    code = tf_transform_category_lookup(
-                        categorical, bits, &apply->runtime,
-                        &ordinal, &known, error);
+                    code = categorical->source_dtype == TF_VIEW_UTF8
+                        ? tf_transform_category_lookup_text(categorical, text, &apply->runtime, &ordinal, &known, error)
+                        : tf_transform_category_lookup(categorical, bits, &apply->runtime, &ordinal, &known, error);
                     if (code != TF_TRANSFORM_OK) goto guarded_failed;
                 }
-                if (categorical->encode == TF_TRANSFORM_ENCODE_ONEHOT) {
+                if (tf_transform_is_onehot(categorical->encode)) {
                     if (known) {
                         if (ordinal >= categorical->category_count) {
                             code = tf_transform_set_error(
@@ -1865,7 +2028,10 @@ tf_transform_code tf_transform_apply_run(
                                 "one-hot category ordinal is inconsistent");
                             goto guarded_failed;
                         }
-                        ((double *)pending.data)[output_index + ordinal] = 1.0;
+                        if (categorical->encode == TF_TRANSFORM_ENCODE_ONEHOT_BINARY
+                            && output_width == 1 && categorical->category_count == 2) {
+                            emit_apply_value(&pending, sparse, row, output_column, ordinal == 0 ? 1.0 : -1.0);
+                        } else emit_apply_value(&pending, sparse, row, output_column + ordinal, 1.0);
                     } else if (categorical->unknown
                                == TF_TRANSFORM_UNKNOWN_ALL_ZERO) {
                         /* The output block is already canonical +0. */
@@ -1874,9 +2040,8 @@ tf_transform_code tf_transform_apply_run(
                                && categorical->has_other_ordinal
                                && categorical->other_ordinal
                                    < (uint64_t)output_width) {
-                        ((double *)pending.data)[
-                            output_index + (size_t)categorical->other_ordinal]
-                            = 1.0;
+                        emit_apply_value(&pending, sparse, row,
+                            output_column + (size_t)categorical->other_ordinal, 1.0);
                     } else {
                         code = tf_transform_set_error(
                             error, TF_TRANSFORM_UNKNOWN_CATEGORY,
@@ -1887,7 +2052,7 @@ tf_transform_code tf_transform_apply_run(
                     continue;
                 }
                 if (known && categorical->encode == TF_TRANSFORM_ENCODE_LABEL) {
-                    ((double *)pending.data)[output_index] = (double)ordinal;
+                    emit_apply_value(&pending, sparse, row, output_column, (double)ordinal);
                     ++output_column;
                     continue;
                 }
@@ -1895,16 +2060,16 @@ tf_transform_code tf_transform_apply_run(
                     if (categorical->encode == TF_TRANSFORM_ENCODE_LABEL
                         && categorical->unknown == TF_TRANSFORM_UNKNOWN_SENTINEL
                         && categorical->has_sentinel_label) {
-                        ((double *)pending.data)[output_index]
-                            = (double)categorical->sentinel_label;
+                        emit_apply_value(&pending, sparse, row, output_column,
+                            (double)categorical->sentinel_label);
                         ++output_column;
                         continue;
                     }
                     if (categorical->encode == TF_TRANSFORM_ENCODE_LABEL
                         && categorical->unknown == TF_TRANSFORM_UNKNOWN_OTHER
                         && categorical->has_other_ordinal) {
-                        ((double *)pending.data)[output_index]
-                            = (double)categorical->other_ordinal;
+                        emit_apply_value(&pending, sparse, row, output_column,
+                            (double)categorical->other_ordinal);
                         ++output_column;
                         continue;
                     }
@@ -1919,20 +2084,20 @@ tf_transform_code tf_transform_apply_run(
                         "categorical encoding state is unsupported");
                     goto guarded_failed;
                 }
-                ((double *)pending.data)[output_index] = value;
+                emit_apply_value(&pending, sparse, row, output_column, value);
                 ++output_column;
                 continue;
             }
             state = &column_state->value.numeric;
             if (missing && !state->has_impute_value) {
-                ((double *)pending.data)[output_index] =
-                    tf_transform_double_from_bits(UINT64_C(0x7ff8000000000000));
+                emit_apply_value(&pending, sparse, row, output_column,
+                    tf_transform_double_from_bits(UINT64_C(0x7ff8000000000000)));
                 ++output_column;
                 continue;
             }
             if (missing) value = state->impute_value;
-            centered = value - state->location;
-            transformed = centered / state->scale;
+            centered = state->scale == 0.0 ? 0.0 : value - state->location;
+            transformed = state->scale == 0.0 ? 0.0 : centered / state->scale;
             if (!tf_transform_double_is_finite(centered)
                 || !tf_transform_double_is_finite(transformed)) {
                 code = tf_transform_set_error(
@@ -1940,7 +2105,18 @@ tf_transform_code tf_transform_apply_run(
                     "numeric transform output became nonfinite");
                 goto guarded_failed;
             }
-            ((double *)pending.data)[output_index] = transformed;
+            if (state->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH) {
+                /* Equivalent to z/sqrt(1+(z/3)^2), without squaring a huge z. */
+                if (fabs(transformed) > 3.0) {
+                    double ratio = 3.0 / transformed;
+                    transformed = copysign(3.0 / tf_transform_sqrt_f64_rne(
+                        1.0 + ratio * ratio), transformed);
+                } else {
+                    double ratio = transformed / 3.0;
+                    transformed /= tf_transform_sqrt_f64_rne(1.0 + ratio * ratio);
+                }
+            }
+            emit_apply_value(&pending, sparse, row, output_column, transformed);
             ++output_column;
         }
         if (output_column != pending.columns) {
@@ -1954,13 +2130,31 @@ tf_transform_code tf_transform_apply_run(
     tf_transform_fp_end(&guard);
     apply->total_rows = new_rows;
     apply->total_input_bytes = new_input_bytes;
-    *out = pending;
+    if (csr) {
+        sparse->indptr[pending.rows] = (int32_t)sparse->nnz;
+        sparse->data_bytes = sparse->nnz * sizeof(double);
+        sparse->indices_bytes = sparse->nnz * sizeof(int32_t);
+        *csr = sparse_pending;
+    } else *out = pending;
     return TF_TRANSFORM_OK;
 guarded_failed:
     apply->runtime.fp_guard_active = 0;
     tf_transform_fp_end(&guard);
 failed:
     free(pending.data);
+    tf_owned_csr_free(&sparse_pending);
     apply->state = TF_APPLY_FAILED;
     return code;
+}
+
+tf_transform_code tf_transform_apply_run(
+    tf_transform_apply *apply, const tf_table_view_v1 *table,
+    tf_owned_dense_v1 *out, tf_transform_error **error) {
+    return apply_run_output(apply, table, out, NULL, error);
+}
+
+tf_transform_code tf_transform_apply_run_csr(
+    tf_transform_apply *apply, const tf_table_view_v1 *table,
+    tf_owned_csr_v1 *out, tf_transform_error **error) {
+    return apply_run_output(apply, table, NULL, out, error);
 }

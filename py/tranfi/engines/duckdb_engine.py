@@ -30,7 +30,24 @@ def _format_float(value):
     numeric = float(value)
     if not math.isfinite(numeric):
         return str(numeric)
-    return format(numeric, '.17g')
+    if numeric == 0:
+        return '-0' if math.copysign(1, numeric) < 0 else '0'
+    sign = '-' if numeric < 0 else ''
+    # repr supplies shortest roundtrip digits; only notation is changed here.
+    mantissa, _, scale = repr(abs(numeric)).partition('e')
+    whole, _, fraction = mantissa.partition('.')
+    digits = (whole + fraction).lstrip('0')
+    exponent = int(scale or 0) - len(fraction) + len(digits) - 1
+    digits = digits.rstrip('0')
+    if -4 <= exponent < 16:
+        point = exponent + 1
+        if point <= 0:
+            return sign + '0.' + '0' * -point + digits
+        if point >= len(digits):
+            return sign + digits + '0' * (point - len(digits))
+        return sign + digits[:point] + '.' + digits[point:]
+    mantissa = digits[0] + ('.' + digits[1:] if len(digits) > 1 else '')
+    return sign + mantissa + f'e{exponent:+03d}'
 
 
 def _normalize_duckdb_dataframe(df, description):
@@ -105,21 +122,33 @@ class DuckDBEngine:
         sql = compile_to_sql(dsl)
         conn = duckdb.connect(':memory:')
 
-        memory_limit = memory_for_engine(memory)
-        if memory_limit:
-            conn.execute(f"SET memory_limit = '{_sql_string(memory_limit)}'")
-        if spill_dir:
-            conn.execute(f"SET temp_directory = '{_sql_string(spill_dir)}'")
-
         tmp_path = None
         try:
+            memory_limit = memory_for_engine(memory)
+            if memory_limit:
+                conn.execute(f"SET memory_limit = '{_sql_string(memory_limit)}'")
+            if spill_dir:
+                conn.execute(f"SET temp_directory = '{_sql_string(spill_dir)}'")
+
+            # Casts must run after CSV decoding: pushing TRY_CAST into the
+            # reader can turn on_error=null into a fatal conversion error.
+            # Older DuckDB versions have neither this optimizer nor its catalog.
+            has_catalog = conn.execute(
+                "SELECT count(*) FROM duckdb_functions() "
+                "WHERE function_name = 'duckdb_optimizers'"
+            ).fetchone()[0]
+            if has_catalog and conn.execute(
+                "SELECT count(*) FROM duckdb_optimizers() WHERE name = 'type_pushdown'"
+            ).fetchone()[0]:
+                conn.execute("SET disabled_optimizers = 'type_pushdown'")
+
             if input_file:
-                sql = sql.replace('input_data', f"read_csv('{_sql_string(input_file)}')")
+                sql = sql.replace('input_data', f"read_csv('{_sql_string(input_file)}', auto_detect=true, header=true)")
             elif input is not None:
                 fd, tmp_path = tempfile.mkstemp(suffix='.csv')
                 os.write(fd, input)
                 os.close(fd)
-                sql = sql.replace('input_data', f"read_csv('{_sql_string(tmp_path)}')")
+                sql = sql.replace('input_data', f"read_csv('{_sql_string(tmp_path)}', auto_detect=true, header=true)")
             else:
                 raise ValueError("Either input or input_file must be provided")
 

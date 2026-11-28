@@ -1362,22 +1362,29 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
     sb_init(&expr);
     sb_append(&expr, "CASE");
     int n = cJSON_GetArraySize(boundaries);
+    char previous[32] = "", current[32];
     for (int i = 0; i < n; i++) {
       cJSON *b = cJSON_GetArrayItem(boundaries, i);
       double val = b->valuedouble;
+      /* SQL bin labels must match the native engine's textual categories. */
+      if (tf_format_float64(current, sizeof(current), val) != TF_OK) {
+        sb_free(&qcol); sb_free(&expr);
+        *error = strdup("bin: cannot format boundary");
+        return -1;
+      }
       if (i == 0) {
-        sb_appendf(&expr, " WHEN %s < " TF_FLOAT64_ROUNDTRIP_FORMAT " THEN '<" TF_FLOAT64_ROUNDTRIP_FORMAT "'", qcol.data, val, val);
+        sb_appendf(&expr, " WHEN %s < " TF_FLOAT64_ROUNDTRIP_FORMAT " THEN '<%s'", qcol.data, val, current);
       }
       if (i > 0) {
         cJSON *prev_b = cJSON_GetArrayItem(boundaries, i - 1);
-        sb_appendf(&expr, " WHEN %s >= " TF_FLOAT64_ROUNDTRIP_FORMAT " AND %s < " TF_FLOAT64_ROUNDTRIP_FORMAT " THEN '" TF_FLOAT64_ROUNDTRIP_FORMAT "-" TF_FLOAT64_ROUNDTRIP_FORMAT "'",
-                   qcol.data, prev_b->valuedouble, qcol.data, val,
-                   prev_b->valuedouble, val);
+        sb_appendf(&expr, " WHEN %s >= " TF_FLOAT64_ROUNDTRIP_FORMAT " AND %s < " TF_FLOAT64_ROUNDTRIP_FORMAT " THEN '%s-%s'",
+                   qcol.data, prev_b->valuedouble, qcol.data, val, previous, current);
       }
+      memcpy(previous, current, strlen(current) + 1);
     }
     if (n > 0) {
       cJSON *last = cJSON_GetArrayItem(boundaries, n - 1);
-      sb_appendf(&expr, " WHEN %s >= " TF_FLOAT64_ROUNDTRIP_FORMAT " THEN '" TF_FLOAT64_ROUNDTRIP_FORMAT "+'", qcol.data, last->valuedouble, last->valuedouble);
+      sb_appendf(&expr, " WHEN %s >= " TF_FLOAT64_ROUNDTRIP_FORMAT " THEN '%s+'", qcol.data, last->valuedouble, previous);
     }
     sb_append(&expr, " END");
     strbuf bin_col;

@@ -6,6 +6,7 @@ const { TranfiTransformError } = require('../src/transform_error.js')
 
 const VIEW_FLOAT32 = 0x0101
 const VIEW_FLOAT64 = 0x0102
+const VIEW_UTF8 = 0x0201
 const SCHEMA_INPUT = 1
 const SCHEMA_OUTPUT = 2
 const NO_HOST_CANCEL = 0xffffffff
@@ -375,7 +376,7 @@ function createTransformAPI(wasm) {
       assertWellFormedUnicode(
         name, 'schema field ' + index + ' name', cancelToken, true
       )
-      if (field.dtype !== 'float32' && field.dtype !== 'float64') {
+      if (field.dtype !== 'float32' && field.dtype !== 'float64' && field.dtype !== 'utf8') {
         throw new TypeError('schema field ' + index + ' dtype must be float32 or float64')
       }
       normalized.push({ id: id, name: name, dtype: field.dtype })
@@ -448,7 +449,7 @@ function createTransformAPI(wasm) {
         var offset = fieldOwner.pointer + index * 32
         writeU32(offset, 1)
         writeU32(offset + 4, 32)
-        writeU32(offset + 8, field.dtype === 'float32' ? VIEW_FLOAT32 : VIEW_FLOAT64)
+        writeU32(offset + 8, field.dtype === 'utf8' ? VIEW_UTF8 : field.dtype === 'float32' ? VIEW_FLOAT32 : VIEW_FLOAT64)
         writeU32(offset + 12, 0)
         writeU32(offset + 16, idOwner.pointer)
         writeU32(offset + 20, idOwner.size)
@@ -502,15 +503,16 @@ function createTransformAPI(wasm) {
     var prepared = columns.map(function(value, index) {
       if (index % 4096 === 0) throwIfCancelled(cancelToken)
       var config = ArrayBuffer.isView(value) ? { data: value } : value
-      if (!config || typeof config !== 'object' || !ArrayBuffer.isView(config.data)) {
+      if (!config || typeof config !== 'object' || !ArrayBuffer.isView(config.data) && !Array.isArray(config.data)) {
         throw new TypeError('table column ' + index + ' data must be a typed array')
       }
       var expected = dtypes[index]
       var ArrayType = expected === 'float32' ? Float32Array : Float64Array
-      if (!(config.data instanceof ArrayType)) {
+      var isText = expected === 'utf8'
+      if (isText ? !Array.isArray(config.data) || config.data.length !== rows : !(config.data instanceof ArrayType)) {
         throw new TypeError('table column ' + index + ' dtype mismatches schema')
       }
-      if (rows === 0 && (config.data.byteLength !== 0
+      if (rows === 0 && ((isText ? config.data.length : config.data.byteLength) !== 0
           || config.validity !== undefined && config.validity !== null
           || config.validityBitOffset !== undefined
           || config.validityBitStride !== undefined)) {
@@ -518,15 +520,16 @@ function createTransformAPI(wasm) {
           100, 'zero-row column must carry empty data and no validity span'
         )
       }
-      var itemSize = expected === 'float32' ? 4 : 8
+      var itemSize = isText || expected === 'float32' ? 4 : 8
       var stride = config.strideBytes === undefined ? itemSize : config.strideBytes
       if (!Number.isInteger(stride) || stride <= 0 || stride > 0xffffffff) {
         throw new TypeError('table column ' + index + ' strideBytes must be positive')
       }
+      if (isText && stride !== itemSize) throw new TypeError('UTF-8 arrays must be contiguous')
       var requiredData = rows === 0
         ? 0n
         : BigInt(rows - 1) * BigInt(stride) + BigInt(itemSize)
-      if (requiredData > BigInt(config.data.byteLength)) {
+      if (requiredData > BigInt(isText ? rows * 4 : config.data.byteLength)) {
         throw new TypeError('table column ' + index + ' data buffer is too small')
       }
       if (requiredData > 0xffffffffn
@@ -562,12 +565,33 @@ function createTransformAPI(wasm) {
                  || config.validityBitStride !== undefined) {
         throw new TypeError('validity bit metadata requires a validity bitmap')
       }
+      var textLengths = null
+      if (isText) {
+        textLengths = config.data.map(function(cell, row) {
+          if (row % 4096 === 0) throwIfCancelled(cancelToken)
+          if (cell === null) return null
+          var length
+          try {
+            if (typeof cell !== 'string') throw new TypeError('UTF-8 cells must be strings')
+            length = utf8ByteLength(cell, 'UTF-8 cell', cancelToken, true,
+              Math.min(limits.maxStringBytes, limits.maxAllocationBytes - 1))
+          } catch (error) {
+            // Preserve resource/cancellation codes; only malformed cells are arguments.
+            if (error instanceof TypeError) throw new TranfiTransformError(100, error.message, error)
+            throw error
+          }
+          totalInputBytes += BigInt(length + 1)
+          if (totalInputBytes > BigInt(maxInputBytes)) throw resourceLimit('UTF-8 input byte limit exceeded')
+          return length
+        })
+      }
       totalInputBytes += requiredData + requiredValidity
       if (totalInputBytes > BigInt(maxInputBytes)) {
         throw resourceLimit('prepared-transform input byte limit exceeded')
       }
       return {
         config: config,
+        textLengths: textLengths,
         itemSize: itemSize,
         stride: stride,
         dataBytes: Number(requiredData),
@@ -587,12 +611,26 @@ function createTransformAPI(wasm) {
       prepared.forEach(function(input, index) {
         if (index % 4096 === 0) throwIfCancelled(cancelToken)
         var config = input.config
-        var bytes = new Uint8Array(
-          config.data.buffer, config.data.byteOffset, input.dataBytes
-        )
-        var dataOwner = bytes.byteLength
-          ? allocBytes(bytes, input.itemSize, cancelToken) : null
-        if (dataOwner) allocations.push(dataOwner)
+        var dataOwner = null
+        if (input.textLengths) {
+          if (input.dataBytes) {
+            dataOwner = alloc(input.dataBytes, 4)
+            allocations.push(dataOwner)
+          }
+          input.textLengths.forEach(function(length, row) {
+            if (length === null) { writeU32(dataOwner.pointer + row * 4, 0); return }
+            var bytes = encodeUtf8(config.data[row], 'UTF-8 cell', cancelToken, limits.maxStringBytes, length)
+            var textOwner = alloc(length + 1, 1)
+            allocations.push(textOwner)
+            wasm.HEAPU8.set(bytes, textOwner.pointer)
+            wasm.HEAPU8[textOwner.pointer + length] = 0
+            writeU32(dataOwner.pointer + row * 4, textOwner.pointer)
+          })
+        } else {
+          var bytes = new Uint8Array(config.data.buffer, config.data.byteOffset, input.dataBytes)
+          dataOwner = bytes.byteLength ? allocBytes(bytes, input.itemSize, cancelToken) : null
+          if (dataOwner) allocations.push(dataOwner)
+        }
         var validityOwner = null
         if (input.validityBytes) {
           validityOwner = input.validityBytes
@@ -682,6 +720,50 @@ function createTransformAPI(wasm) {
       }
       throwIfCancelled(cancelToken)
       return { rows: rows, columns: columns, data: result }
+    } finally {
+      free(dataOwner)
+      free(infoOwner)
+      destroyHandle(handle)
+    }
+  }
+
+  function csrFromHandle(handle, cancelToken) {
+    var infoOwner = null
+    var dataOwner = null
+    try {
+      infoOwner = alloc(40, 4)
+      var code = raw('tf_wasm_transform_owned_csr_info', [handle, infoOwner.pointer])
+      if (code !== 0) throw new TranfiTransformError(code, ERROR_NAMES[code])
+      var dtype = readU32(infoOwner.pointer + 8)
+      var rows = readU32(infoOwner.pointer + 16)
+      var columns = readU32(infoOwner.pointer + 20)
+      var nnz = readU32(infoOwner.pointer + 24)
+      var lengths = [nnz, nnz, rows + 1]
+      var names = ['data', 'indices', 'indptr']
+      var result = { rows: rows, columns: columns }
+      for (var kind = 0; kind < 3; kind++) {
+        var width = kind === 0 ? 8 : 4
+        var bytes = readU32(infoOwner.pointer + 28 + 4 * kind)
+        if (dtype !== VIEW_FLOAT64 || bytes !== lengths[kind] * width) {
+          throw new TranfiTransformError(199, 'invalid CSR output from WASM')
+        }
+        throwIfCancelled(cancelToken)
+        dataOwner = alloc(bytes, width)
+        code = raw('tf_wasm_transform_owned_csr_copy', [handle, kind, dataOwner.pointer, bytes])
+        if (code !== 0) throw new TranfiTransformError(code, ERROR_NAMES[code])
+        var array = kind === 0 ? new Float64Array(lengths[kind]) : new Int32Array(lengths[kind])
+        var view = dataView()
+        for (var i = 0; i < array.length; i++) {
+          if (i % 8192 === 0) throwIfCancelled(cancelToken)
+          array[i] = kind === 0 ? view.getFloat64(dataOwner.pointer + i * width, true)
+            : view.getInt32(dataOwner.pointer + i * width, true)
+        }
+        result[names[kind]] = array
+        free(dataOwner)
+        dataOwner = null
+      }
+      throwIfCancelled(cancelToken)
+      return result
     } finally {
       free(dataOwner)
       free(infoOwner)
@@ -1095,7 +1177,11 @@ function createTransformAPI(wasm) {
       this._limits = limits
     }
 
-    run(table) {
+    run(table) { return this._run(table, false) }
+
+    runCSR(table) { return this._run(table, true) }
+
+    _run(table, csr) {
       try {
         throwIfCancelled(this._token)
       } catch (error) {
@@ -1120,7 +1206,7 @@ function createTransformAPI(wasm) {
         }
         var denseHandle
         try {
-          denseHandle = callForHandle('tf_wasm_transform_apply_run', [
+          denseHandle = callForHandle(csr ? 'tf_wasm_transform_apply_run_csr' : 'tf_wasm_transform_apply_run', [
             this._requireOpen(), tableAllocation.pointer
           ])
         } catch (error) {
@@ -1128,7 +1214,7 @@ function createTransformAPI(wasm) {
           throw error
         }
         try {
-          return denseFromHandle(denseHandle, this._token)
+          return (csr ? csrFromHandle : denseFromHandle)(denseHandle, this._token)
         } catch (error) {
           try {
             this.close()

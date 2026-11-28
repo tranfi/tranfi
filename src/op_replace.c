@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <regex.h>
+#include <stdio.h>
 
 typedef struct {
     char   *column;
@@ -113,7 +114,9 @@ static int replace_build_regex(replace_state *st, const char *val,
     char *buf = NULL;
     const char *p = val;
     regmatch_t match;
-    while (regexec(&st->compiled, p, 1, &match, 0) == 0 && match.rm_so >= 0) {
+    /* Suffix scans must retain the original cell's beginning, including after
+     * an empty match. Unanchored alternatives can still match later in it. */
+    while (regexec(&st->compiled, p, 1, &match, p == val ? 0 : REG_NOTBOL) == 0 && match.rm_so >= 0) {
         *out_replaced = 1;
         size_t prefix = (size_t)match.rm_so;
         size_t match_len = (size_t)(match.rm_eo - match.rm_so);
@@ -192,6 +195,16 @@ static int replace_process(tf_step *self, tf_batch *in, tf_batch **out,
     *out = NULL;
     size_t row_base = st->row_index;
 
+    /* Validate the schema before allocating or iterating: empty batches must
+     * reject misspelled targets just as populated batches do. */
+    int ci = tf_batch_col_index(in, st->column);
+    if (ci < 0) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "replace: column '%s' not found", st->column);
+        tf_set_last_error(msg);
+        return TF_ERROR;
+    }
+
     tf_batch *ob = tf_batch_create(in->n_cols, in->n_rows);
     if (!ob) return TF_ERROR;
     if (tf_batch_clone_schema(ob, in) != TF_OK) {
@@ -199,8 +212,7 @@ static int replace_process(tf_step *self, tf_batch *in, tf_batch **out,
         return TF_ERROR;
     }
 
-    int ci = tf_batch_col_index(in, st->column);
-    int can_replace = ci >= 0 && in->col_types[ci] == TF_TYPE_STRING;
+    int can_replace = in->col_types[ci] == TF_TYPE_STRING;
     for (size_t r = 0; r < in->n_rows; r++) {
         char *buf = NULL;
         char *before_copy = NULL;

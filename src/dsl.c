@@ -2866,7 +2866,7 @@ static cJSON *build_group_agg_args(const token_list *tokens, char **error) {
         char *tok = strdup(tokens->items[i]);
         if (!tok) goto oom;
         char *colon1 = strchr(tok, ':');
-        if (!colon1) { free(tok); continue; }
+        if (!colon1) { free(tok); set_error(error, "group-agg: expected column:function (use *:count for row counts)"); goto fail; }
         *colon1 = '\0';
         char *second = colon1 + 1;
         char *colon2 = strchr(second, ':');
@@ -2878,6 +2878,12 @@ static cJSON *build_group_agg_args(const token_list *tokens, char **error) {
         if (is_agg_func(tok) && *second) {
             func = tok;
             column = second;
+        }
+
+        if (!*column || !is_agg_func(func) || (name && (!*name || strchr(name, ':')))) {
+            free(tok);
+            set_error(error, "group-agg: invalid aggregation; expected column:function[:name]");
+            goto fail;
         }
 
         cJSON *agg = cJSON_CreateObject();
@@ -5115,7 +5121,7 @@ static void rewrite_sort_head_to_bounded_topk(tf_ir_plan *plan) {
     }
 }
 
-tf_ir_plan *tf_dsl_parse(const char *text, size_t len, char **error) {
+static tf_ir_plan *dsl_parse(const char *text, size_t len, char **error, int optimize) {
     if (error) *error = NULL;
 
     if (!text || len == 0) {
@@ -5406,12 +5412,239 @@ tf_ir_plan *tf_dsl_parse(const char *text, size_t len, char **error) {
         tl_free(&tokens);
     }
 
-    rewrite_sort_head_to_bounded_topk(plan);
+    if (optimize) rewrite_sort_head_to_bounded_topk(plan);
     tl_free(&stages);
     return plan;
 
 fail:
     tf_ir_plan_free(plan);
     tl_free(&stages);
+    return NULL;
+}
+
+tf_ir_plan *tf_dsl_parse(const char *text, size_t len, char **error) {
+    return dsl_parse(text, len, error, 1);
+}
+
+char *tf_parse_dsl(const char *text, size_t len, char **error) {
+    /* Editing must preserve authored boundaries; execution still optimizes the
+     * same syntax through tf_dsl_parse. Parsing does not open files or run steps. */
+    if (error) *error = NULL;
+    if (text && memchr(text, '\0', len)) { set_error(error, "DSL cannot contain NUL"); return NULL; }
+    int quotes = 0;
+    for (size_t i = 0; text && i < len; i++) if (text[i] == '"') quotes ^= 1;
+    if (quotes) { set_error(error, "unclosed DSL quote"); return NULL; }
+    tf_ir_plan *plan = dsl_parse(text, len, error, 0);
+    if (!plan) return NULL;
+    char *json = tf_ir_to_json(plan);
+    tf_ir_plan_free(plan);
+    if (!json) set_error(error, "out of memory serializing DSL");
+    return json;
+}
+
+/* Formatting targets the existing grammar. A final parse-and-compare is the
+ * contract: unsupported keys/values must fail, never silently become defaults. */
+static int format_key(const char *key) {
+    return key && *key && strspn(key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") == strlen(key);
+}
+
+static int format_value(tf_buffer *out, const cJSON *value) {
+    if (cJSON_IsString(value)) {
+        if (strchr(value->valuestring, '"')) return TF_ERROR;
+        if (tf_buffer_write_str(out, "\"") != TF_OK ||
+            tf_buffer_write_str(out, value->valuestring) != TF_OK) return TF_ERROR;
+        return tf_buffer_write_str(out, "\"");
+    }
+    if (!cJSON_IsNumber(value) && !cJSON_IsBool(value)) return TF_ERROR;
+    char *text = cJSON_PrintUnformatted(value);
+    if (!text) return TF_ERROR;
+    int rc = tf_buffer_write_str(out, text);
+    free(text);
+    return rc;
+}
+
+static int format_list(tf_buffer *out, const cJSON *list) {
+    if (!cJSON_IsArray(list) || !list->child) return TF_ERROR;
+    for (const cJSON *item = list->child; item; item = item->next) {
+        if (item != list->child && tf_buffer_write_str(out, ",") != TF_OK) return TF_ERROR;
+        if (cJSON_IsString(item)) {
+            if (!format_key(item->valuestring) || tf_buffer_write_str(out, item->valuestring) != TF_OK) return TF_ERROR;
+        } else if (format_value(out, item) != TF_OK) return TF_ERROR;
+    }
+    return TF_OK;
+}
+
+static int format_take(tf_buffer *out, cJSON *args, const char *key) {
+    cJSON *value = cJSON_GetObjectItemCaseSensitive(args, key);
+    if (!value) return TF_OK;
+    if (tf_buffer_write_str(out, " ") != TF_OK ||
+        (cJSON_IsArray(value) ? format_list(out, value) : format_value(out, value)) != TF_OK) return TF_ERROR;
+    cJSON_DeleteItemFromObjectCaseSensitive(args, key);
+    return TF_OK;
+}
+
+static int format_special(tf_buffer *out, const char *op, cJSON *args) {
+    if (!strcmp(op, "rename") || !strcmp(op, "cast") || !strcmp(op, "fill-null")) {
+        cJSON *mapping = cJSON_GetObjectItemCaseSensitive(args, "mapping");
+        if (!cJSON_IsObject(mapping)) return TF_ERROR;
+        for (cJSON *item = mapping->child; item; item = item->next) {
+            if (!format_key(item->string) || tf_buffer_write_str(out, " ") != TF_OK ||
+                tf_buffer_write_str(out, item->string) != TF_OK || tf_buffer_write_str(out, "=") != TF_OK ||
+                format_value(out, item) != TF_OK) return TF_ERROR;
+        }
+        cJSON_DeleteItemFromObjectCaseSensitive(args, "mapping");
+    } else if (!strcmp(op, "derive")) {
+        cJSON *columns = cJSON_GetObjectItemCaseSensitive(args, "columns");
+        if (!cJSON_IsArray(columns)) return TF_ERROR;
+        for (cJSON *item = columns->child; item; item = item->next) {
+            cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "name");
+            if (!cJSON_IsString(name) || !format_key(name->valuestring) || tf_buffer_write_str(out, " ") != TF_OK ||
+                tf_buffer_write_str(out, name->valuestring) != TF_OK || tf_buffer_write_str(out, "=") != TF_OK ||
+                format_value(out, cJSON_GetObjectItemCaseSensitive(item, "expr")) != TF_OK) return TF_ERROR;
+        }
+        cJSON_DeleteItemFromObjectCaseSensitive(args, "columns");
+    } else if (!strcmp(op, "sort")) {
+        cJSON *columns = cJSON_GetObjectItemCaseSensitive(args, "columns");
+        if (!cJSON_IsArray(columns)) return TF_ERROR;
+        for (cJSON *item = columns->child; item; item = item->next) {
+            cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "name");
+            if (!cJSON_IsString(name) || !format_key(name->valuestring) || tf_buffer_write_str(out, " ") != TF_OK ||
+                (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "desc")) && tf_buffer_write_str(out, "-") != TF_OK) ||
+                tf_buffer_write_str(out, name->valuestring) != TF_OK) return TF_ERROR;
+        }
+        cJSON_DeleteItemFromObjectCaseSensitive(args, "columns");
+    } else if (!strcmp(op, "group-agg")) {
+        if (format_take(out, args, "group_by") != TF_OK) return TF_ERROR;
+        cJSON *aggs = cJSON_GetObjectItemCaseSensitive(args, "aggs");
+        if (aggs && !cJSON_IsArray(aggs)) return TF_ERROR;
+        for (cJSON *item = aggs ? aggs->child : NULL; item; item = item->next) {
+            cJSON *column = cJSON_GetObjectItemCaseSensitive(item, "column"), *func = cJSON_GetObjectItemCaseSensitive(item, "func");
+            if (!cJSON_IsString(column) || !cJSON_IsString(func) || !format_key(column->valuestring) || !format_key(func->valuestring) ||
+                tf_buffer_write_str(out, " ") != TF_OK || tf_buffer_write_str(out, column->valuestring) != TF_OK ||
+                tf_buffer_write_str(out, ":") != TF_OK || tf_buffer_write_str(out, func->valuestring) != TF_OK) return TF_ERROR;
+        }
+        cJSON_DeleteItemFromObjectCaseSensitive(args, "aggs");
+    }
+    return TF_OK;
+}
+
+static int format_stage(tf_buffer *out, const tf_ir_node *node, size_t index, size_t count) {
+    const char *op = node->op, *printed = op;
+    if (!format_key(op)) return TF_ERROR;
+    const char *codecs[] = { "csv", "jsonl", "text" };
+    char name[40];
+    for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
+        snprintf(name, sizeof(name), "codec.%s.%s", codecs[i], index == 0 ? "decode" : "encode");
+        if ((index == 0 || index + 1 == count) && !strcmp(op, name)) printed = codecs[i];
+    }
+    cJSON *args = node->args ? cJSON_Duplicate(node->args, 1) : cJSON_CreateObject();
+    if (!args) return TF_ERROR;
+    int rc = TF_ERROR;
+    if (tf_buffer_write_str(out, printed) != TF_OK || format_special(out, op, args) != TF_OK) goto done;
+    static const struct { const char *op, *keys; } positional[] = {
+        {"filter", "expr"}, {"validate", "expr"}, {"head", "n"}, {"skip", "n"}, {"tail", "n"},
+        {"sample", "n"}, {"top", "n column"}, {"bottom-k", "n column"},
+        {"select", "columns"}, {"reorder", "columns"}, {"dedup", "columns"}, {"unique", "columns"},
+        {"trim", "columns"}, {"fill-down", "columns"}, {"hash", "columns algorithm"}, {"stats", "stats"},
+        {"frequency", "columns"}, {"unpivot", "columns"}, {"clip", "column min max"}, {"bin", "column boundaries"},
+        {"replace", "column pattern replacement"}, {"datetime", "column extract"}, {"explode", "column delimiter"},
+        {"split", "column delimiter names"}, {"flatten", "separator"}, {"window", "column size func result"},
+        {"step", "column func result"}, {"onehot", "column"}, {"label-encode", "column result"},
+        {"ewma", "column alpha result"}, {"diff", "column order result"}, {"anomaly", "column threshold result"},
+        {"split-data", "ratio"}, {"interpolate", "column method"}, {"normalize", "columns method"},
+        {"acf", "column lags"}, {"grep", "pattern column"}
+    };
+    for (size_t i = 0; i < sizeof(positional) / sizeof(positional[0]); i++) if (!strcmp(op, positional[i].op)) {
+        char keys[80];
+        snprintf(keys, sizeof(keys), "%s", positional[i].keys);
+        char *save = NULL;
+        for (char *key = strtok_r(keys, " ", &save); key; key = strtok_r(NULL, " ", &save)) {
+            if (format_take(out, args, key) != TF_OK) goto done;
+        }
+        break;
+    }
+    for (cJSON *item = args->child; item; item = item->next) {
+        if (!format_key(item->string) || tf_buffer_write_str(out, " ") != TF_OK) goto done;
+        if (!strcmp(op, "onehot") && !strcmp(item->string, "drop") && cJSON_IsTrue(item)) {
+            if (tf_buffer_write_str(out, "--drop") != TF_OK) goto done;
+        } else if (!strcmp(op, "split-data") && !strcmp(item->string, "seed")) {
+            if (tf_buffer_write_str(out, "--seed ") != TF_OK || format_value(out, item) != TF_OK) goto done;
+        } else {
+            if (tf_buffer_write_str(out, item->string) != TF_OK || tf_buffer_write_str(out, "=") != TF_OK ||
+                (cJSON_IsArray(item) ? format_list(out, item) : format_value(out, item)) != TF_OK) goto done;
+        }
+    }
+    rc = TF_OK;
+done:
+    cJSON_Delete(args);
+    return rc;
+}
+
+/* A formatter must also reject metadata it cannot retain. The known compiler
+ * annotations describe a plan, not its computation; everything else is refused. */
+static int format_document(const cJSON *root) {
+    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != 1) return TF_ERROR;
+    const cJSON *steps = cJSON_GetObjectItemCaseSensitive(root, "steps");
+    if (!cJSON_IsArray(steps) || !steps->child) return TF_ERROR;
+    for (const cJSON *step = steps->child; step; step = step->next) {
+        if (!cJSON_IsObject(step)) return TF_ERROR;
+        for (const cJSON *field = step->child; field; field = field->next) {
+            const char *allowed[] = { "op", "args", "memory_class", "emit_class", "schema_class", "state_estimate", "state_bytes_estimate", "state_bytes_reason" };
+            int known = 0;
+            for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) if (!strcmp(field->string, allowed[i])) known = 1;
+            if (!known || (!strcmp(field->string, "args") && !cJSON_IsObject(field))) return TF_ERROR;
+        }
+    }
+    return TF_OK;
+}
+
+char *tf_format_dsl(const char *json, size_t len, char **error) {
+    if (error) *error = NULL;
+    if (!json) { set_error(error, "unsupported plan; cannot format DSL losslessly"); return NULL; }
+    /* cJSON uses NUL-terminated strings. Reject a JSON NUL escape before it can
+     * truncate a key/value. A literal escaped backslash is skipped as a pair. */
+    for (size_t i = 0; i < len; i++) {
+        if (json[i] == '\0' || (json[i] == '\\' && i + 5 < len && !memcmp(json + i + 1, "u0000", 5))) {
+            set_error(error, "unsupported NUL; cannot format DSL losslessly");
+            return NULL;
+        }
+        if (json[i] == '\\' && i + 1 < len) i++;
+    }
+    const char *end = NULL;
+    cJSON *root = json ? cJSON_ParseWithLengthOpts(json, len, &end, 0) : NULL;
+    while (end && end < json + len && isspace((unsigned char)*end)) end++;
+    if (!root || end != json + len || format_document(root) != TF_OK) {
+        cJSON_Delete(root);
+        set_error(error, "unsupported plan fields; cannot format DSL losslessly");
+        return NULL;
+    }
+    cJSON_Delete(root);
+    tf_ir_plan *plan = tf_ir_from_json(json, len, error);
+    if (!plan) return NULL;
+    tf_buffer out;
+    tf_buffer_init(&out);
+    size_t index = 0;
+    for (; index < plan->n_nodes; index++) {
+        if ((index && tf_buffer_write_str(&out, " | ") != TF_OK) ||
+            format_stage(&out, &plan->nodes[index], index, plan->n_nodes) != TF_OK) goto fail;
+    }
+    if (tf_buffer_write(&out, (const uint8_t *)"", 1) != TF_OK) goto fail;
+    char *parse_error = NULL;
+    tf_ir_plan *parsed = dsl_parse((const char *)out.data, out.len - 1, &parse_error, 0);
+    free(parse_error);
+    int equal = parsed && parsed->n_nodes == plan->n_nodes;
+    if (equal) for (index = 0; index < plan->n_nodes; index++) {
+        if (strcmp(plan->nodes[index].op, parsed->nodes[index].op) ||
+            !cJSON_Compare(plan->nodes[index].args, parsed->nodes[index].args, 1)) { equal = 0; break; }
+    }
+    tf_ir_plan_free(parsed);
+    if (!equal) goto fail;
+    tf_ir_plan_free(plan);
+    return (char *)out.data;
+fail:
+    set_errorf(error, "cannot format DSL losslessly at step %zu (%s): unsupported arguments or syntax",
+               index + 1, index < plan->n_nodes ? plan->nodes[index].op : "pipeline");
+    tf_ir_plan_free(plan);
+    tf_buffer_free(&out);
     return NULL;
 }

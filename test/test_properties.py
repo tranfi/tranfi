@@ -296,26 +296,26 @@ def jsonl_flat_rows(draw):
 
 
 dsl_base_valid_fragments = [
-    ['head 0'],
-    ['head 5'],
-    ['skip 0'],
-    ['tail 3'],
-    ['slice_head n=4'],
-    ['slice-tail 2'],
-    ['filter "col(score) >= 0"'],
-    ["filter \"contains(col(city),'N')\""],
-    ['mutate doubled=col(score)*2'],
-    ["derive band=case_when(col(score)<10,'low','high')"],
-    ['select id,city,score'],
-    ['rename city=town'],
-    ['distinct city max_keys=16'],
-    ['frequency city max_values=16'],
-    ['rowid city result=city_row max_keys=16'],
-    ['arrange -score', 'head 5'],
-    ['sort score', 'head 4'],
-    ['top-k 5 score'],
-    ['bottom-k 5 score'],
-    ['summarise city count:*:rows'],
+    (set(), ['head 0']),
+    (set(), ['head 5']),
+    (set(), ['skip 0']),
+    (set(), ['tail 3']),
+    (set(), ['slice_head n=4']),
+    (set(), ['slice-tail 2']),
+    ({'score'}, ['filter "col(score) >= 0"']),
+    ({'city'}, ["filter \"contains(col(city),'N')\""]),
+    ({'score'}, ['mutate doubled=col(score)*2']),
+    ({'score'}, ["derive band=case_when(col(score)<10,'low','high')"]),
+    ({'id', 'city', 'score'}, ['select id,city,score']),
+    ({'city'}, ['rename city=town']),
+    ({'city'}, ['distinct city max_keys=16']),
+    ({'city'}, ['frequency city max_values=16']),
+    ({'city'}, ['rowid city result=city_row max_keys=16']),
+    ({'score'}, ['arrange -score', 'head 5']),
+    ({'score'}, ['sort score', 'head 4']),
+    ({'score'}, ['top-k 5 score']),
+    ({'score'}, ['bottom-k 5 score']),
+    ({'city'}, ['summarise city count:*:rows']),
 ]
 
 
@@ -342,7 +342,8 @@ def _dsl_schema_after_fragment(schema, fragment):
 
 
 def _dsl_valid_fragment_options(schema):
-    options = list(dsl_base_valid_fragments)
+    options = [fragment for required, fragment in dsl_base_valid_fragments
+               if schema is None or required <= set(schema)]
     if schema is None or any(name.startswith('score') for name in schema):
         options.append(['select starts_with(score)'])
     if schema is None or ('score' in schema and 'city' in schema):
@@ -360,7 +361,9 @@ def dsl_valid_pipeline(draw):
     ]))
     n_fragments = draw(st.integers(min_value=1, max_value=6))
     stages = [first]
-    schema = None
+    # A valid program must not reference columns removed by a previous stage.
+    # Syntax-only fuzzing is covered separately by parse_dsl authoring tests.
+    schema = ['id', 'city', 'score']
     for _ in range(n_fragments):
         fragment = draw(st.sampled_from(_dsl_valid_fragment_options(schema)))
         stages.extend(fragment)
@@ -991,27 +994,17 @@ def test_csv_quoted_field_fuzz_chunk_boundaries(table):
 
 
 def test_csv_invalid_utf8_payload_chunk_boundaries():
-    """Invalid UTF-8 bytes are payload bytes; chunking must not alter record state."""
-    data = (
-        b'a,b\n'
-        b'alpha,\xff\xfe\n'
-        b'"quo,ted",x\xffy\n'
-        b'last,"line\n\xfe"\n'
-    )
-    outputs = []
-    stats = []
-    for chunk_size in chunk_parity_sizes(data):
-        result = tf.pipeline('csv batch_size=1 trim_ws=false | csv').run(
-            input=data,
-            chunk_size=chunk_size,
-        )
-        outputs.append(result.output)
-        stats.append(normalized_step_stats(result.stats_text))
-    assert all(output == outputs[0] for output in outputs)
-    assert all(stat == stats[0] for stat in stats)
-    assert b'\xff\xfe' in outputs[0]
-    assert b'x\xffy' in outputs[0]
-    assert b'line\n\xfe' in outputs[0]
+    """CSV text is UTF-8; byte cuts must neither hide errors nor move diagnostics."""
+    for field, offset in [(b'\xff\xfe', 1), (b'x\xffy', 2),
+                          (b'"line\n\xfe"', 6), (b'\xc3(', 1)]:
+        data = b'a,b\nvalid,ok\nlast,' + field + b'\n'
+        expected = f'csv invalid UTF-8 at data row 2, column 2 (b), field byte {offset}'
+        for chunk_size in chunk_parity_sizes(data):
+            with pytest.raises(RuntimeError) as error:
+                tf.pipeline('csv batch_size=1 trim_ws=false | csv').run(
+                    input=data, chunk_size=chunk_size,
+                )
+            assert str(error.value).endswith(expected)
 
 
 def test_csv_max_record_bytes_rejects_oversized_record_across_chunks():
@@ -1158,6 +1151,13 @@ def test_dsl_parser_valid_pipeline_fuzz(dsl):
         assert step['emit_class'] in {'per_batch', 'on_flush', 'side_only', 'mixed'}
         assert step['schema_class'] in {'stable', 'parametric', 'data_dependent'}
         assert isinstance(step['state_estimate'], str) and step['state_estimate']
+
+
+def test_dsl_grouping_rejects_a_column_removed_by_frequency():
+    with pytest.raises(RuntimeError, match="group-agg: unknown column 'city'"):
+        tf.compile_dsl('csv | frequency city max_values=16 | summarise city count:*:rows | csv')
+    plan = compile_dsl_plan('csv | frequency city max_values=16 | group-agg value count:*:rows | csv')
+    assert plan['steps'][-2]['op'] == 'group-agg'
 
 
 @given(dsl=dsl_alias_pipeline())

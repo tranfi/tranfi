@@ -863,6 +863,7 @@ typedef struct {
     char  **key_prefixes;
     size_t *key_prefix_lens;
     size_t  n_cols;
+    int safe_integers;
 } jsonl_encoder_state;
 
 static int jsonl_write_hex_escape(tf_buffer *out, unsigned char ch) {
@@ -1017,7 +1018,13 @@ static int jsonl_encode(tf_encoder *self, tf_batch *in, tf_buffer *out) {
                 case TF_TYPE_INT64:
                     snprintf(numbuf, sizeof(numbuf), "%lld",
                              (long long)tf_batch_get_int64(in, r, c));
-                    JSONL_WRITE(tf_buffer_write_str(out, numbuf));
+                    /* JS consumers cannot represent every int64 as a Number.
+                     * Preserve wide values as decimal strings only when requested. */
+                    if (st->safe_integers &&
+                        (tf_batch_get_int64(in, r, c) > 9007199254740991LL ||
+                         tf_batch_get_int64(in, r, c) < -9007199254740991LL))
+                        JSONL_WRITE(jsonl_write_escaped_string(out, numbuf));
+                    else JSONL_WRITE(tf_buffer_write_str(out, numbuf));
                     break;
                 case TF_TYPE_FLOAT64:
                     if (!isfinite(tf_batch_get_float64(in, r, c))) {
@@ -1070,9 +1077,13 @@ static void jsonl_encoder_destroy(tf_encoder *self) {
 }
 
 tf_encoder *tf_jsonl_encoder_create(const cJSON *args) {
-    (void)args;
     jsonl_encoder_state *st = calloc(1, sizeof(jsonl_encoder_state));
     if (!st) return NULL;
+    cJSON *safe = cJSON_GetObjectItemCaseSensitive(args, "safe_integers");
+    if (safe && !cJSON_IsBool(safe)) {
+        tf_set_last_error("jsonl: safe_integers must be boolean"); free(st); return NULL;
+    }
+    st->safe_integers = cJSON_IsTrue(safe);
     tf_encoder *enc = malloc(sizeof(tf_encoder));
     if (!enc) {
         free(st);

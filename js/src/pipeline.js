@@ -116,20 +116,9 @@ async function getBackend() {
 
   _backend = {
     isWasm: true,
-    compileDsl(dsl) {
-      const len = wasm.lengthBytesUTF8(dsl)
-      const ptr = wasm._malloc(len + 1)
-      wasm.stringToUTF8(dsl, ptr, len + 1)
-      const resultPtr = wasm.ccall('wasm_compile_dsl', 'number', ['number', 'number'], [ptr, len])
-      wasm._free(ptr)
-      if (!resultPtr) {
-        const err = wasm.ccall('wasm_pipeline_error', 'string', ['number'], [-1])
-        throw new Error(`DSL parse failed: ${err || 'unknown error'}`)
-      }
-      const json = wasm.UTF8ToString(resultPtr)
-      wasm._free(resultPtr)
-      return json
-    },
+    ...require('../wasm/batches.js')(wasm),
+    inferSchema: require('../wasm/schema.js')(wasm).inferSchema,
+    ...require('../wasm/dsl.js')(wasm),
     createPipeline(planJson, options = {}) {
       const len = wasm.lengthBytesUTF8(planJson)
       const ptr = wasm._malloc(len + 1)
@@ -657,9 +646,39 @@ class Pipeline {
   }
 }
 
+async function formatDsl(plan) {
+  return (await getBackend()).formatDsl(typeof plan === 'string' ? plan : JSON.stringify(plan))
+}
+
+async function parseDsl(dsl) {
+  return (await getBackend()).parseDsl(dsl)
+}
+
 async function compileDsl(dsl) {
   const backend = await getBackend()
   return backend.compileDsl(dsl)
+}
+
+async function readColumns(input, options) {
+  return require('./table.js').readColumns(await getBackend(), input, options)
+}
+
+async function scan(input, options, onBatch) {
+  return require('./table.js').scan(await getBackend(), input, options, onBatch)
+}
+
+async function describe(input, options) {
+  return require('./table.js').describe(await getBackend(), input, options)
+}
+
+async function sample(input, options) {
+  return require('./table.js').sampleCSV(await getBackend(), input, options)
+}
+
+async function inferSchema(plan, columns) {
+  const backend = await getBackend()
+  return JSON.parse(backend.inferSchema(typeof plan === 'string' ? plan : JSON.stringify(plan),
+    columns == null ? null : JSON.stringify(columns)))
 }
 
 async function compileToSql(dsl, options) {
@@ -702,7 +721,14 @@ module.exports = {
   Pipeline,
   PipelineResult,
   compileDsl,
+  parseDsl,
+  formatDsl,
   compileToSql,
+  inferSchema,
+  readColumns,
+  scan,
+  describe,
+  sample,
   loadRecipe,
   saveRecipe,
   recipes

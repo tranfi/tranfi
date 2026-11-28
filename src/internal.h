@@ -484,6 +484,8 @@ tf_step *tf_slice_min_create(const cJSON *args);
 tf_step *tf_slice_max_create(const cJSON *args);
 tf_step *tf_sample_create(const cJSON *args);
 tf_step *tf_group_agg_create(const cJSON *args);
+int tf_group_agg_validate_args(const cJSON *args);
+char *tf_group_agg_default_name(const char *column, const char *func);
 tf_step *tf_frequency_create(const cJSON *args);
 tf_step *tf_datetime_create(const cJSON *args);
 tf_step *tf_grep_create(const cJSON *args);

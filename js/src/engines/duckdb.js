@@ -45,13 +45,23 @@ class DuckDBEngine {
       if (memoryLimit) await runSql(conn, `SET memory_limit = '${sqlString(memoryLimit)}'`)
       if (spillDir) await runSql(conn, `SET temp_directory = '${sqlString(spillDir)}'`)
 
+      // Keep TRY_CAST outside the CSV reader so on_error=null remains nullable.
+      // Older DuckDB versions expose neither this optimizer nor its catalog.
+      const catalogs = await queryAll(conn,
+        "SELECT function_name FROM duckdb_functions() WHERE function_name = 'duckdb_optimizers'")
+      if (catalogs.length) {
+        const optimizers = await queryAll(conn,
+          "SELECT name FROM duckdb_optimizers() WHERE name = 'type_pushdown'")
+        if (optimizers.length) await runSql(conn, "SET disabled_optimizers = 'type_pushdown'")
+      }
+
       if (inputFile) {
-        sql = sql.replaceAll('input_data', `read_csv('${sqlString(inputFile)}')`)
+        sql = sql.replaceAll('input_data', `read_csv('${sqlString(inputFile)}', auto_detect=true, header=true)`)
       } else if (input) {
         const buf = typeof input === 'string' ? Buffer.from(input, 'utf-8') : input
         tmpPath = join(tmpdir(), `tranfi_${randomBytes(8).toString('hex')}.csv`)
         await writeFile(tmpPath, buf)
-        sql = sql.replaceAll('input_data', `read_csv('${sqlString(tmpPath)}')`)
+        sql = sql.replaceAll('input_data', `read_csv('${sqlString(tmpPath)}', auto_detect=true, header=true)`)
       } else {
         throw new Error('Either input or inputFile must be provided')
       }
@@ -119,14 +129,21 @@ function rowsToCsv(rows) {
 function formatDuckValue(value) {
   if (typeof value !== 'number') return String(value)
   if (!Number.isFinite(value)) return String(value)
-  if (Number.isInteger(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER) {
-    return String(value)
+  if (Object.is(value, -0)) return '-0'
+  if (value === 0) return '0'
+  const sign = value < 0 ? '-' : ''
+  // Omitting fractionDigits requests shortest roundtrip digits, not a precision.
+  const [mantissa, scale] = Math.abs(value).toExponential().split('e')
+  const digits = mantissa.replace('.', '')
+  const exponent = Number(scale)
+  if (exponent >= -4 && exponent < 16) {
+    const point = exponent + 1
+    if (point <= 0) return sign + '0.' + '0'.repeat(-point) + digits
+    if (point >= digits.length) return sign + digits + '0'.repeat(point - digits.length)
+    return sign + digits.slice(0, point) + '.' + digits.slice(point)
   }
-  let text = value.toPrecision(17)
-  if (!/[eE]/.test(text) && text.includes('.')) {
-    text = text.replace(/0+$/, '').replace(/\.$/, '')
-  }
-  return text
+  return sign + mantissa + 'e' + (exponent < 0 ? '-' : '+') +
+    String(Math.abs(exponent)).padStart(2, '0')
 }
 
 let _engine = null

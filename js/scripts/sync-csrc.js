@@ -16,8 +16,17 @@ if (!fs.existsSync(srcDir)) {
 fs.rmSync(outDir, { recursive: true, force: true })
 fs.mkdirSync(outDir, { recursive: true })
 
-for (const name of fs.readdirSync(srcDir)) {
-  if (name.endsWith('.c') || name.endsWith('.h')) {
-    fs.copyFileSync(path.join(srcDir, name), path.join(outDir, name))
+function copySources(source, target) {
+  for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
+    const from = path.join(source, entry.name)
+    const to = path.join(target, entry.name)
+    if (entry.isDirectory()) {
+      fs.mkdirSync(to, { recursive: true })
+      copySources(from, to)
+    } else if (/\.(c|h)$/.test(entry.name) || entry.name.startsWith('LICENSE-')) {
+      fs.copyFileSync(from, to)
+    }
   }
 }
+
+copySources(srcDir, outDir)

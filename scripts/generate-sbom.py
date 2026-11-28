@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import hashlib
 import re
 from pathlib import Path
 
@@ -101,6 +102,30 @@ def make_sbom(root: Path, provenance: dict) -> dict:
     }
 
 
+
+def add_ryu(root: Path, sbom: dict) -> None:
+    provenance = json.loads((root / 'third_party/ryu.json').read_text())
+    for name, digest in provenance['vendored_files'].items():
+        path = root / name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise SystemExit(f'Ryu source differs from pinned upstream: {name}')
+    sbom['packages'].append({
+        'name': provenance['name'],
+        'SPDXID': 'SPDXRef-Package-Ryu',
+        'versionInfo': provenance['commit'],
+        'downloadLocation': provenance['source'] + '/tree/' + provenance['commit'],
+        'filesAnalyzed': False,
+        'licenseDeclared': provenance['license'],
+        'licenseConcluded': provenance['selected_license'],
+        'copyrightText': 'Copyright 2018 Ulf Adams and contributors',
+    })
+    sbom['relationships'].append({
+        'spdxElementId': 'SPDXRef-Package-tranfi',
+        'relationshipType': 'CONTAINS',
+        'relatedSpdxElement': 'SPDXRef-Package-Ryu',
+    })
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', default='build/tranfi-sbom.spdx.json')
@@ -110,6 +135,7 @@ def main() -> int:
     provenance = json.loads((root / 'third_party/cjson.json').read_text(encoding='utf-8'))
     validate(root, provenance)
     sbom = make_sbom(root, provenance)
+    add_ryu(root, sbom)
     out = root / args.out
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(sbom, indent=2) + '\n', encoding='utf-8')

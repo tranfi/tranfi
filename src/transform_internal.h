@@ -31,8 +31,21 @@ typedef enum tf_transform_categorical_impute_op {
 typedef enum tf_transform_encode_op {
     TF_TRANSFORM_ENCODE_NONE = 0,
     TF_TRANSFORM_ENCODE_LABEL,
-    TF_TRANSFORM_ENCODE_ONEHOT
+    TF_TRANSFORM_ENCODE_ONEHOT,
+    TF_TRANSFORM_ENCODE_ONEHOT_BINARY
 } tf_transform_encode_op;
+
+static inline int tf_transform_is_onehot(tf_transform_encode_op op) {
+    return op == TF_TRANSFORM_ENCODE_ONEHOT || op == TF_TRANSFORM_ENCODE_ONEHOT_BINARY;
+}
+
+/* Signed binary encoding collapses only two known categories; an explicit
+ * unknown-category column still requires the ordinary one-hot representation. */
+static inline uint64_t tf_transform_encoded_width(tf_transform_encode_op op,
+    uint64_t categories, int has_other) {
+    return op == TF_TRANSFORM_ENCODE_ONEHOT_BINARY && categories == 2 && !has_other
+        ? 1 : categories + (has_other ? 1u : 0u);
+}
 
 typedef enum tf_transform_unknown_policy {
     TF_TRANSFORM_UNKNOWN_NONE = 0,
@@ -45,7 +58,8 @@ typedef enum tf_transform_unknown_policy {
 typedef enum tf_transform_output_role {
     TF_TRANSFORM_ROLE_VALUE = 0,
     TF_TRANSFORM_ROLE_LABEL,
-    TF_TRANSFORM_ROLE_ONEHOT
+    TF_TRANSFORM_ROLE_ONEHOT,
+    TF_TRANSFORM_ROLE_BINARY
 } tf_transform_output_role;
 
 typedef enum tf_transform_schema_category_kind {
@@ -57,7 +71,9 @@ typedef enum tf_transform_schema_category_kind {
 typedef enum tf_transform_normalize_op {
     TF_TRANSFORM_NORMALIZE_NONE = 0,
     TF_TRANSFORM_NORMALIZE_STANDARD,
-    TF_TRANSFORM_NORMALIZE_MINMAX
+    TF_TRANSFORM_NORMALIZE_MINMAX,
+    TF_TRANSFORM_NORMALIZE_ROBUST,
+    TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH
 } tf_transform_normalize_op;
 
 typedef enum tf_transform_all_missing {
@@ -68,6 +84,7 @@ typedef enum tf_transform_all_missing {
 
 typedef struct tf_transform_category_value {
     uint64_t bits;
+    char *text;
 } tf_transform_category_value;
 
 typedef struct tf_transform_recipe_column {
@@ -113,6 +130,7 @@ typedef struct tf_transform_schema_field_owned {
     tf_transform_schema_category_kind category_kind;
     uint32_t category_dtype;
     uint64_t category_bits;
+    char *category_text;
 } tf_transform_schema_field_owned;
 
 struct tf_transform_schema {
@@ -140,6 +158,8 @@ typedef struct tf_transform_categorical_state {
     tf_transform_category_value *categories;
     size_t category_count;
     uint64_t impute_bits;
+    /* Borrows an entry in categories; the plan owns that dictionary. */
+    const char *impute_text;
     int has_impute_value;
     tf_transform_unknown_policy unknown;
     int64_t sentinel_label;
@@ -317,6 +337,13 @@ void tf_transform_category_stores_clear(tf_transform_analyzer *analyzer);
 tf_transform_code tf_transform_category_observe(
     tf_transform_analyzer *analyzer, size_t column_index,
     double value, uint32_t dtype, tf_transform_error **error);
+tf_transform_code tf_transform_category_observe_text(
+    tf_transform_analyzer *analyzer, size_t column_index,
+    const char *text, tf_transform_error **error);
+tf_transform_code tf_transform_category_lookup_text(
+    const tf_transform_categorical_state *state, const char *text,
+    const tf_transform_runtime_copy *runtime, size_t *ordinal, int *found,
+    tf_transform_error **error);
 tf_transform_code tf_transform_category_infer_observe(
     tf_transform_analyzer *analyzer, size_t column_index,
     double value, uint32_t dtype, int is_integer, uint64_t max_categories,
@@ -329,7 +356,7 @@ tf_transform_code tf_transform_category_check_observed(
     uint64_t observed, tf_transform_error **error);
 tf_transform_code tf_transform_category_plan_requirements(
     const tf_transform_analyzer *analyzer, size_t column_index,
-    uint64_t *resident_bytes, uint64_t *allocation_count,
+    uint64_t *resident_bytes, uint64_t *allocation_count, uint64_t *category_count,
     tf_transform_error **error);
 tf_transform_code tf_transform_category_finalize(
     const tf_transform_analyzer *analyzer, size_t column_index,

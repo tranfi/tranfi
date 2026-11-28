@@ -46,7 +46,8 @@ const NATIVE_PREPARED_METHODS = [
   'transformSafeLimits', 'transformDispose', 'transformRecipeFromJson',
   'transformAnalyzerCreate', 'transformAnalyzerPush', 'transformAnalyzerFinalize',
   'transformPlanImport', 'transformPlanExport', 'transformPlanSchemaJson',
-  'transformPlanRecipeSha256', 'transformApplyCreate', 'transformApplyRun'
+  'transformPlanRecipeSha256', 'transformApplyCreate', 'transformApplyRun',
+  'transformApplyRunCSR'
 ]
 
 function hasNativePreparedTransforms() {
@@ -248,8 +249,8 @@ function normalizeSchema(schema, runtime, limits) {
     if (typeof name !== 'string' || name.length === 0) {
       throw new TypeError(`schema field ${index} name must be a nonempty string`)
     }
-    if (dtype !== 'float32' && dtype !== 'float64') {
-      throw new TypeError(`schema field ${index} dtype must be float32 or float64`)
+    if (dtype !== 'float32' && dtype !== 'float64' && dtype !== 'utf8') {
+      throw new TypeError(`schema field ${index} dtype must be float32, float64 or utf8`)
     }
     const maxEncodedBytes = Math.min(
       limits.maxStringBytes, limits.maxAllocationBytes - 1
@@ -300,9 +301,30 @@ function normalizeRecipeJSON(recipe, limits) {
   return stringifyRecipe(recipe, limits)
 }
 
+function validateTextTable(table, { schema, runtime, limits }) {
+  for (let index = 0; index < schema.length; index++) {
+    if (schema[index].dtype !== 'utf8') continue
+    const data = table?.columns?.[index]?.data
+    if (!Array.isArray(data) || data.length !== table.rows) throw new TypeError('UTF-8 column data must be an array with table.rows entries')
+    for (let row = 0; row < data.length; row++) {
+      if (data[row] === null) continue // The C API requires a masked validity bit.
+      try {
+        if (typeof data[row] !== 'string') throw new TypeError('UTF-8 cells must be strings')
+        utf8ByteLength(data[row], 'UTF-8 cell', runtime, true, limits.maxStringBytes)
+      } catch (error) {
+        // Host text validation must use the same data-error code as the C API.
+        if (error instanceof TypeError) throw new TranfiTransformError(100, error.message, error)
+        throw error
+      }
+    }
+  }
+  return table
+}
+
 class OwnedTransform {
-  constructor(handle) {
+  constructor(handle, context) {
     this._handle = handle
+    this._context = context
   }
 
   _requireOpen() {
@@ -343,13 +365,13 @@ class TransformRecipe extends OwnedTransform {
     throwIfCancelled(runtime)
     return new TransformAnalyzer(callNative(
       'transformAnalyzerCreate', recipeHandle, normalizedSchema, runtime
-    ))
+    ), { schema: normalizedSchema.fields, runtime, limits: effectiveLimits })
   }
 }
 
 class TransformAnalyzer extends OwnedTransform {
   push(table) {
-    callNative('transformAnalyzerPush', this._requireOpen(), table)
+    callNative('transformAnalyzerPush', this._requireOpen(), validateTextTable(table, this._context))
     return this
   }
 
@@ -397,13 +419,17 @@ class TransformPlan extends OwnedTransform {
     throwIfCancelled(runtime)
     return new TransformApply(callNative(
       'transformApplyCreate', planHandle, normalizedSchema, runtime
-    ))
+    ), { schema: normalizedSchema.fields, runtime, limits: effectiveLimits })
   }
 }
 
 class TransformApply extends OwnedTransform {
+  runCSR(table) {
+    return callNative('transformApplyRunCSR', this._requireOpen(), validateTextTable(table, this._context))
+  }
+
   run(table) {
-    return callNative('transformApplyRun', this._requireOpen(), table)
+    return callNative('transformApplyRun', this._requireOpen(), validateTextTable(table, this._context))
   }
 }
 

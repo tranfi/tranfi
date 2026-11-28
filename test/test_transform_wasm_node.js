@@ -151,6 +151,7 @@ function testObjectRecipePreflight(tf) {
 async function main() {
   const wasm = await createTranfi()
   assert.deepEqual(require("./fixed_transform").check(wasm), require("./fixed_transform").check(native))
+  assert.deepEqual(require('./robust_transform').check(wasm), require('./robust_transform').check(native))
   testObjectRecipePreflight(wasm)
   function assertAllocationFailureClean(failAt, action) {
     const raw = wasm._wasm

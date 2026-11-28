@@ -16,9 +16,10 @@ MIRRORS = {
 
 def c_files(directory: Path) -> dict[str, Path]:
     return {
-        path.name: path
-        for path in directory.iterdir()
-        if path.is_file() and path.suffix in SOURCE_SUFFIXES
+        path.relative_to(directory).as_posix(): path
+        for path in directory.rglob('*')
+        if path.is_file() and (path.suffix in SOURCE_SUFFIXES
+                              or path.name.startswith('LICENSE-'))
     }
 
 

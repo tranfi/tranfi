@@ -61,6 +61,7 @@ def work(tmp_path):
     }))
     with gzip.open(tmp_path / 'events.jsonl.gz', 'wb') as stream:
         stream.write(b'{"name":"Alice","age":30}\n')
+    (tmp_path / 'observations.csv').write_text('x,label\n1,001\nNA,002\n')
     (tmp_path / 'spill').mkdir(mode=0o700)
     (tmp_path / 'node_modules').mkdir()
     (tmp_path / 'node_modules/tranfi').symlink_to(ROOT / 'js', target_is_directory=True)

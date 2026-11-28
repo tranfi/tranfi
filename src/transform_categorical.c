@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "transform_internal.h"
 
 #include <stdint.h>
@@ -6,6 +7,7 @@
 
 typedef struct tf_transform_category_slot {
     uint64_t bits;
+    char *text;
     uint64_t count;
     int occupied;
 } tf_transform_category_slot;
@@ -124,6 +126,7 @@ tf_transform_code tf_transform_category_stores_requirements(
 
 static void category_store_clear(tf_transform_category_store *store) {
     if (!store) return;
+    for (size_t i = 0; i < store->capacity; ++i) free(store->slots[i].text);
     free(store->slots);
     memset(store, 0, sizeof(*store));
 }
@@ -188,8 +191,21 @@ static tf_transform_code category_slots_zero(
     return category_poll(runtime, error);
 }
 
+static uint64_t text_hash(const char *text) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
+        hash = (hash ^ *p) * UINT64_C(1099511628211);
+    return hash;
+}
+
+static int value_compare(uint64_t a, const char *at, uint64_t b,
+                         const char *bt, uint32_t dtype) {
+    return dtype == TF_VIEW_UTF8 ? (at && bt ? strcmp(at, bt) : (at != NULL) - (bt != NULL))
+        : tf_transform_category_compare(a, b, dtype);
+}
+
 static tf_transform_code category_find_slot(
-    const tf_transform_category_store *store, uint64_t bits,
+    const tf_transform_category_store *store, uint64_t bits, const char *text,
     const tf_transform_runtime_copy *runtime,
     size_t *slot_index, int *found, tf_transform_error **error) {
     size_t mask;
@@ -203,7 +219,7 @@ static tf_transform_code category_find_slot(
             error, TF_TRANSFORM_INTERNAL,
             "categorical hash table is invalid");
     mask = store->capacity - 1;
-    index = (size_t)(category_hash(bits) & (uint64_t)mask);
+    index = (size_t)((store->dtype == TF_VIEW_UTF8 ? text_hash(text) : category_hash(bits)) & (uint64_t)mask);
     for (size_t probe = 0; probe < store->capacity; ++probe) {
         const tf_transform_category_slot *slot;
         if (probe % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
@@ -216,7 +232,7 @@ static tf_transform_code category_find_slot(
             *found = 0;
             return TF_TRANSFORM_OK;
         }
-        if (slot->bits == bits) {
+        if (value_compare(slot->bits, slot->text, bits, text, store->dtype) == 0) {
             *slot_index = index;
             *found = 1;
             return TF_TRANSFORM_OK;
@@ -271,7 +287,7 @@ static tf_transform_code category_store_resize(
         }
         if (!previous[i].occupied) continue;
         code = category_find_slot(
-            store, previous[i].bits, &analyzer->runtime,
+            store, previous[i].bits, previous[i].text, &analyzer->runtime,
             &target, &found, error);
         if (code != TF_TRANSFORM_OK || found) {
             if (code == TF_TRANSFORM_OK)
@@ -293,9 +309,9 @@ failed:
     return code;
 }
 
-tf_transform_code tf_transform_category_observe(
+static tf_transform_code category_observe(
     tf_transform_analyzer *analyzer, size_t column_index,
-    double value, uint32_t dtype, tf_transform_error **error) {
+    double value, const char *text, uint32_t dtype, tf_transform_error **error) {
     tf_transform_category_store *store;
     uint64_t bits = 0;
     size_t slot_index = 0;
@@ -316,8 +332,10 @@ tf_transform_code tf_transform_category_observe(
         return tf_transform_set_error(
             error, TF_TRANSFORM_INTERNAL,
             "categorical analyzer hash state is inconsistent");
-    code = tf_transform_category_key(value, dtype, &bits, error);
-    if (code != TF_TRANSFORM_OK) return code;
+    if (dtype != TF_VIEW_UTF8) {
+        code = tf_transform_category_key(value, dtype, &bits, error);
+        if (code != TF_TRANSFORM_OK) return code;
+    }
     const tf_transform_recipe_column *recipe = &analyzer->recipe->columns[column_index];
     if (recipe->categorical_fixed_count) {
         int known = 0;
@@ -346,7 +364,7 @@ tf_transform_code tf_transform_category_observe(
     }
     if (store->slots) {
         code = category_find_slot(
-            store, bits, &analyzer->runtime,
+            store, bits, text, &analyzer->runtime,
             &slot_index, &found, error);
         if (code != TF_TRANSFORM_OK) return code;
         if (found) {
@@ -384,7 +402,7 @@ tf_transform_code tf_transform_category_observe(
             error, TF_TRANSFORM_INTERNAL,
             "categorical analyzer hash storage is unavailable");
     code = category_find_slot(
-        store, bits, &analyzer->runtime, &slot_index, &found, error);
+        store, bits, text, &analyzer->runtime, &slot_index, &found, error);
     if (code != TF_TRANSFORM_OK) return code;
     if (found)
         return tf_transform_set_error(
@@ -394,6 +412,14 @@ tf_transform_code tf_transform_category_observe(
         return tf_transform_set_error(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
             "categorical observed count overflows");
+    if (dtype == TF_VIEW_UTF8) {
+        size_t bytes = strlen(text) + 1;
+        void *copy = NULL;
+        code = tf_transform_analyzer_allocate_retained(analyzer, bytes, &copy, error);
+        if (code != TF_TRANSFORM_OK) return code;
+        memcpy(copy, text, bytes);
+        store->slots[slot_index].text = copy;
+    }
     store->slots[slot_index].bits = bits;
     store->slots[slot_index].count = 1;
     store->slots[slot_index].occupied = 1;
@@ -401,6 +427,18 @@ tf_transform_code tf_transform_category_observe(
     ++store->observed;
     ++analyzer->total_categories;
     return TF_TRANSFORM_OK;
+}
+
+tf_transform_code tf_transform_category_observe(
+    tf_transform_analyzer *analyzer, size_t index,
+    double value, uint32_t dtype, tf_transform_error **error) {
+    return category_observe(analyzer, index, value, NULL, dtype, error);
+}
+
+tf_transform_code tf_transform_category_observe_text(
+    tf_transform_analyzer *analyzer, size_t index,
+    const char *text, tf_transform_error **error) {
+    return category_observe(analyzer, index, 0, text, TF_VIEW_UTF8, error);
 }
 
 static tf_transform_code category_inference_resolve_numeric(
@@ -469,7 +507,7 @@ tf_transform_code tf_transform_category_infer_observe(
     if (code != TF_TRANSFORM_OK) return code;
     if (store->slots) {
         code = category_find_slot(
-            store, bits, &analyzer->runtime, &slot_index, &found, error);
+            store, bits, NULL, &analyzer->runtime, &slot_index, &found, error);
         if (code != TF_TRANSFORM_OK) return code;
     }
     if (found) {
@@ -556,7 +594,7 @@ tf_transform_code tf_transform_category_check_observed(
 
 tf_transform_code tf_transform_category_plan_requirements(
     const tf_transform_analyzer *analyzer, size_t column_index,
-    uint64_t *resident_bytes, uint64_t *allocation_count,
+    uint64_t *resident_bytes, uint64_t *allocation_count, uint64_t *category_count,
     tf_transform_error **error) {
     const tf_transform_category_store *store;
     const tf_transform_recipe_column *recipe;
@@ -574,6 +612,7 @@ tf_transform_code tf_transform_category_plan_requirements(
         && recipe->categorical_encode == TF_TRANSFORM_ENCODE_NONE) {
         *resident_bytes = 0;
         *allocation_count = 0;
+        *category_count = 0;
         return TF_TRANSFORM_OK;
     }
     if (analyzer->total_rows == 0
@@ -598,7 +637,7 @@ tf_transform_code tf_transform_category_plan_requirements(
         count = 1;
     }
     if (recipe->categorical_encode == TF_TRANSFORM_ENCODE_LABEL
-        || recipe->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT) {
+        || tf_transform_is_onehot(recipe->categorical_encode)) {
         if (count > (uint64_t)TF_TRANSFORM_MAX_SAFE_INTEGER_V1)
             return tf_transform_set_error(
                 error, TF_TRANSFORM_RESOURCE_LIMIT,
@@ -619,8 +658,23 @@ tf_transform_code tf_transform_category_plan_requirements(
         return tf_transform_set_error(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
             "categorical plan state exceeds limits");
+    *category_count = count;
     *resident_bytes = count * sizeof(tf_transform_category_value);
     *allocation_count = 1;
+    if (store->dtype == TF_VIEW_UTF8) {
+        uint64_t bytes = store->category_count == 0 ? 1 : 0;
+        for (size_t i = 0; i < store->capacity; ++i) {
+            if (!store->slots[i].occupied) continue;
+            uint64_t length = strlen(store->slots[i].text) + 1;
+            if (bytes > UINT64_MAX - length) return tf_transform_set_error(
+                error, TF_TRANSFORM_RESOURCE_LIMIT, "category string bytes overflow");
+            bytes += length;
+        }
+        if (*resident_bytes > UINT64_MAX - bytes) return tf_transform_set_error(
+            error, TF_TRANSFORM_RESOURCE_LIMIT, "category resident bytes overflow");
+        *resident_bytes += bytes;
+        *allocation_count += count;
+    }
     return TF_TRANSFORM_OK;
 }
 
@@ -643,14 +697,14 @@ static tf_transform_code category_sift_down(
         size_t candidate = root;
         tf_transform_code code = category_sort_tick(runtime, ticks, error);
         if (code != TF_TRANSFORM_OK) return code;
-        if (tf_transform_category_compare(
-                values[candidate].bits, values[child].bits, dtype) < 0)
+        if (value_compare(
+                values[candidate].bits, values[candidate].text, values[child].bits, values[child].text, dtype) < 0)
             candidate = child;
         if (child < end) {
             code = category_sort_tick(runtime, ticks, error);
             if (code != TF_TRANSFORM_OK) return code;
-            if (tf_transform_category_compare(
-                    values[candidate].bits, values[child + 1].bits, dtype) < 0)
+            if (value_compare(
+                    values[candidate].bits, values[candidate].text, values[child + 1].bits, values[child + 1].text, dtype) < 0)
                 candidate = child + 1;
         }
         if (candidate == root) return TF_TRANSFORM_OK;
@@ -697,14 +751,14 @@ static tf_transform_code category_finalize_encoding(
     out->sentinel_label = recipe->categorical_sentinel_label;
     out->has_sentinel_label = recipe->categorical_has_sentinel_label;
     if (out->encode != TF_TRANSFORM_ENCODE_LABEL
-        && out->encode != TF_TRANSFORM_ENCODE_ONEHOT)
+        && !tf_transform_is_onehot(out->encode))
         return TF_TRANSFORM_OK;
     if ((uint64_t)out->category_count
             > (uint64_t)TF_TRANSFORM_MAX_SAFE_INTEGER_V1)
         return tf_transform_set_error(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
             "categorical encoding count exceeds the safe-integer domain");
-    if (out->encode == TF_TRANSFORM_ENCODE_ONEHOT) {
+    if (tf_transform_is_onehot(out->encode)) {
         out->sentinel_label = 0;
         out->has_sentinel_label = 0;
         if (out->unknown == TF_TRANSFORM_UNKNOWN_OTHER) {
@@ -742,7 +796,9 @@ tf_transform_code tf_transform_category_finalize(
     const tf_transform_recipe_column *recipe;
     uint64_t resident = 0;
     uint64_t allocations = 0;
+    uint64_t count = 0;
     uint64_t best_bits = 0;
+    const char *best_text = NULL;
     uint64_t best_count = 0;
     size_t output_index = 0;
     tf_transform_code code;
@@ -752,7 +808,7 @@ tf_transform_code tf_transform_category_finalize(
             "categorical plan output is null");
     memset(out, 0, sizeof(*out));
     code = tf_transform_category_plan_requirements(
-        analyzer, column_index, &resident, &allocations, error);
+        analyzer, column_index, &resident, &allocations, &count, error);
     if (code != TF_TRANSFORM_OK) return code;
     (void)allocations;
     store = &analyzer->category_stores[column_index];
@@ -761,11 +817,7 @@ tf_transform_code tf_transform_category_finalize(
     out->all_missing = recipe->categorical_all_missing;
     out->encode = recipe->categorical_encode;
     out->source_dtype = analyzer->input_schema.fields[column_index].dtype;
-    out->category_count = (size_t)(resident / sizeof(*out->categories));
-    if (resident % sizeof(*out->categories) != 0)
-        return tf_transform_set_error(
-            error, TF_TRANSFORM_INTERNAL,
-            "categorical plan requirement count is invalid");
+    out->category_count = (size_t)count;
     if (out->category_count == 0) {
         if (recipe->kind != TF_TRANSFORM_KIND_CATEGORICAL
             || recipe->categorical_impute != TF_TRANSFORM_CATEGORICAL_IMPUTE_NONE
@@ -797,8 +849,8 @@ tf_transform_code tf_transform_category_finalize(
             }
             const tf_transform_category_slot *slot = &store->slots[i];
             if (slot->occupied && (slot->count > best_count
-                || (slot->count == best_count && tf_transform_category_compare(
-                    slot->bits, best_bits, store->dtype) < 0))) {
+                || (slot->count == best_count && value_compare(
+                    slot->bits, slot->text, best_bits, best_text, store->dtype) < 0))) {
                 best_count = slot->count;
                 best_bits = slot->bits;
             }
@@ -823,6 +875,14 @@ tf_transform_code tf_transform_category_finalize(
         return category_poll(&analyzer->runtime, error);
     }
     if (store->category_count == 0) {
+        if (store->dtype == TF_VIEW_UTF8) {
+            out->categories[0].text = strdup("");
+            if (!out->categories[0].text) {
+                code = tf_transform_set_error(error, TF_TRANSFORM_ALLOCATION, "empty category allocation failed");
+                goto failed;
+            }
+            out->impute_text = out->categories[0].text;
+        }
         out->categories[0].bits = 0;
         out->impute_bits = 0;
         out->has_impute_value = 1;
@@ -844,13 +904,22 @@ tf_transform_code tf_transform_category_finalize(
                 "categorical plan category count drifted");
             goto failed;
         }
-        out->categories[output_index++].bits = slot->bits;
+        out->categories[output_index].bits = slot->bits;
+        if (slot->text) {
+            out->categories[output_index].text = strdup(slot->text);
+            if (!out->categories[output_index].text) {
+                code = tf_transform_set_error(error, TF_TRANSFORM_ALLOCATION, "category string allocation failed");
+                goto failed;
+            }
+        }
+        ++output_index;
         if (slot->count > best_count
             || (slot->count == best_count
-                && tf_transform_category_compare(
-                    slot->bits, best_bits, store->dtype) < 0)) {
+                && value_compare(
+                    slot->bits, slot->text, best_bits, best_text, store->dtype) < 0)) {
             best_count = slot->count;
             best_bits = slot->bits;
+            best_text = out->categories[output_index - 1].text;
         }
     }
     if (output_index != out->category_count
@@ -866,6 +935,7 @@ tf_transform_code tf_transform_category_finalize(
         &analyzer->runtime, error);
     if (code != TF_TRANSFORM_OK) goto failed;
     if (recipe->categorical_impute == TF_TRANSFORM_CATEGORICAL_IMPUTE_MODE) {
+        out->impute_text = best_text;
         out->impute_bits = best_bits;
         out->has_impute_value = 1;
     }
@@ -879,12 +949,16 @@ failed:
 
 void tf_transform_categorical_state_clear(tf_transform_categorical_state *state) {
     if (!state) return;
+    // Allocation can fail after the declared count is set. Partial states still
+    // own the entries that were successfully copied into a zeroed array.
+    if (state->categories)
+        for (size_t i = 0; i < state->category_count; ++i) free(state->categories[i].text);
     free(state->categories);
     memset(state, 0, sizeof(*state));
 }
 
-tf_transform_code tf_transform_category_lookup(
-    const tf_transform_categorical_state *state, uint64_t bits,
+static tf_transform_code category_lookup(
+    const tf_transform_categorical_state *state, uint64_t bits, const char *text,
     const tf_transform_runtime_copy *runtime, size_t *ordinal, int *found,
     tf_transform_error **error) {
     size_t lower = 0;
@@ -907,8 +981,8 @@ tf_transform_code tf_transform_category_lookup(
             code = tf_transform_poll_cancel(runtime, error);
         } else code = TF_TRANSFORM_OK;
         if (code != TF_TRANSFORM_OK) return code;
-        comparison = tf_transform_category_compare(
-            state->categories[middle].bits, bits, state->source_dtype);
+        comparison = value_compare(
+            state->categories[middle].bits, state->categories[middle].text, bits, text, state->source_dtype);
         if (comparison < 0) lower = middle + 1;
         else if (comparison > 0) upper = middle;
         else {
@@ -920,4 +994,18 @@ tf_transform_code tf_transform_category_lookup(
     *ordinal = 0;
     *found = 0;
     return TF_TRANSFORM_OK;
+}
+
+tf_transform_code tf_transform_category_lookup(
+    const tf_transform_categorical_state *state, uint64_t bits,
+    const tf_transform_runtime_copy *runtime, size_t *ordinal, int *found,
+    tf_transform_error **error) {
+    return category_lookup(state, bits, NULL, runtime, ordinal, found, error);
+}
+
+tf_transform_code tf_transform_category_lookup_text(
+    const tf_transform_categorical_state *state, const char *text,
+    const tf_transform_runtime_copy *runtime, size_t *ordinal, int *found,
+    tf_transform_error **error) {
+    return category_lookup(state, 0, text, runtime, ordinal, found, error);
 }

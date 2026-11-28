@@ -135,6 +135,18 @@ class _TfOwnedDenseV1(ctypes.Structure):
     ]
 
 
+class _TfOwnedCsrV1(ctypes.Structure):
+    _fields_ = [
+        ('abi_version', ctypes.c_uint32), ('struct_size', ctypes.c_uint32),
+        ('dtype', ctypes.c_uint32), ('flags', ctypes.c_uint32),
+        ('rows', ctypes.c_size_t), ('columns', ctypes.c_size_t),
+        ('nnz', ctypes.c_size_t), ('data', ctypes.c_void_p),
+        ('indices', ctypes.c_void_p), ('indptr', ctypes.c_void_p),
+        ('data_bytes', ctypes.c_size_t), ('indices_bytes', ctypes.c_size_t),
+        ('indptr_bytes', ctypes.c_size_t),
+    ]
+
+
 def _find_lib():
     """Find libtranfi shared library."""
     # 1. Check TRANFI_LIB_PATH environment variable
@@ -254,6 +266,11 @@ def _load_lib():
     _lib.tf_compile_dsl.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
                                      ctypes.POINTER(ctypes.c_char_p)]
     _lib.tf_compile_dsl.restype = ctypes.c_void_p
+    for name in ('tf_parse_dsl', 'tf_format_dsl'):
+        function = getattr(_lib, name)
+        function.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
+                            ctypes.POINTER(ctypes.c_char_p)]
+        function.restype = ctypes.c_void_p
 
     # tf_string_free
     _lib.tf_string_free.argtypes = [ctypes.c_void_p]
@@ -341,6 +358,12 @@ def _load_lib():
         ctypes.c_void_p, ctypes.POINTER(_TfTableViewV1),
         ctypes.POINTER(_TfOwnedDenseV1), error_out]
     _lib.tf_transform_apply_run.restype = transform_code
+    _lib.tf_transform_apply_run_csr.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(_TfTableViewV1),
+        ctypes.POINTER(_TfOwnedCsrV1), error_out]
+    _lib.tf_transform_apply_run_csr.restype = transform_code
+    _lib.tf_owned_csr_free.argtypes = [ctypes.POINTER(_TfOwnedCsrV1)]
+    _lib.tf_owned_csr_free.restype = None
     for name in (
         'tf_transform_recipe_destroy', 'tf_transform_analyzer_destroy',
         'tf_transform_plan_destroy', 'tf_transform_apply_destroy',
@@ -530,6 +553,33 @@ def compile_dsl(dsl: str) -> str:
     result = ctypes.string_at(ptr).decode('utf-8')
     lib.tf_string_free(ptr)
     return result
+
+
+def _authoring_call(name: str, text: str) -> str:
+    lib = _load_lib()
+    data = text.encode('utf-8')
+    error = ctypes.c_char_p()
+    ptr = getattr(lib, name)(data, len(data), ctypes.byref(error))
+    try:
+        if not ptr:
+            raise ValueError(error.value.decode('utf-8') if error.value else 'DSL conversion failed')
+        return ctypes.string_at(ptr).decode('utf-8')
+    finally:
+        if ptr:
+            lib.tf_string_free(ptr)
+        if error:
+            lib.tf_string_free(ctypes.cast(error, ctypes.c_void_p))
+
+
+def parse_dsl(dsl: str) -> str:
+    """Parse without execution rewrites, validation, or opening referenced files."""
+    return _authoring_call('tf_parse_dsl', dsl)
+
+
+def format_dsl(plan) -> str:
+    """Format a JSON string or plan dict; refuse changes to operation arguments."""
+    import json
+    return _authoring_call('tf_format_dsl', plan if isinstance(plan, str) else json.dumps(plan))
 
 
 def recipe_count() -> int:

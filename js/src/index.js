@@ -19,7 +19,7 @@
  *   const result2 = await p2.run({ inputFile: './data.csv' })
  */
 
-const { Pipeline, PipelineResult, compileDsl, compileToSql, loadRecipe, saveRecipe, recipes } = require('./pipeline.js')
+const { Pipeline, PipelineResult, compileDsl, parseDsl, formatDsl, compileToSql, inferSchema, describe, readColumns, scan, sample, loadRecipe, saveRecipe, recipes } = require('./pipeline.js')
 
 function pipeline(steps, { engine } = {}) {
   return new Pipeline(steps, { engine })
@@ -36,10 +36,12 @@ function expr(text) {
 }
 
 const codec = {
-  csv({ delimiter = ',', header = true, batchSize = 1024, repair = false, mode, strict = false, maxErrorBytes = 4096, maxRecordBytes = 64 * 1024 * 1024, maxColumns = 8192, audit = false, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes, nulls, na, quotedNulls = true, comment, trimWs = true, skipEmptyRows = false, skipRepeatedHeader = false, skip = 0, nMax, maxRows } = {}) {
+  csv({ delimiter = ',', header = true, infer = true, typeErrors = 'null', batchSize = 1024, repair = false, mode, strict = false, maxErrorBytes = 4096, maxRecordBytes = 64 * 1024 * 1024, maxColumns = 8192, audit = false, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes, nulls, na, quotedNulls = true, comment, trimWs = true, skipEmptyRows = false, skipRepeatedHeader = false, skip = 0, nMax, maxRows } = {}) {
     const args = {}
     if (delimiter !== ',') args.delimiter = delimiter
     if (!header) args.header = false
+    if (!infer) args.infer = false
+    if (typeErrors !== 'null') args.type_errors = typeErrors
     if (batchSize !== 1024) args.batch_size = batchSize
     if (repair) args.repair = true
     if (mode !== undefined) args.mode = mode
@@ -91,8 +93,8 @@ const codec = {
     return codec.jsonl(opts)
   },
 
-  jsonlEncode() {
-    return { op: 'codec.jsonl.encode', args: {} }
+  jsonlEncode({ safeIntegers = false } = {}) {
+    return { op: 'codec.jsonl.encode', args: safeIntegers ? { safe_integers: true } : {} }
   },
 
   text({ batchSize = 1024, maxErrorBytes = 4096, maxRecordBytes = 64 * 1024 * 1024 } = {}) {
@@ -907,7 +909,14 @@ module.exports = {
   Pipeline,
   PipelineResult,
   compileDsl,
+  parseDsl,
+  formatDsl,
   compileToSql,
+  inferSchema,
+  describe,
+  readColumns,
+  scan,
+  sample,
   loadRecipe,
   saveRecipe,
   recipes,

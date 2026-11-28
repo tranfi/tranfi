@@ -14,6 +14,7 @@
         "csrc/arena.c",
         "csrc/buffer.c",
         "csrc/size_utils.c",
+        "csrc/ryu_bridge.c",
         "csrc/path_policy.c",
         "csrc/spill.c",
         "csrc/batch.c",

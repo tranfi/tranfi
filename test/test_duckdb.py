@@ -470,6 +470,24 @@ class TestParityColumnOps:
         """Bin labels should match between engines."""
         assert_parity('csv | bin score 80,90 | select name,score_bin | csv', data=CSV_CITIES)
 
+    def test_compact_float_text(self):
+        data = b'x\n0.1\n-0.3\n1.234567890123456\n1.2345678901234567\n'
+        assert_parity('csv | csv', data=data, ordered=True)
+        assert tf.pipeline('csv | csv', engine='duckdb').run(input=data).output_text == data.decode()
+
+    def test_shortest_float_notation(self):
+        data = (b'x\n0.1\n5e-324\n0.0001\n1e-05\n1000000000000000\n'
+                b'1e+16\n1e+23\n1.7976931348623157e+308\n-0\n')
+        for engine in ('native', 'duckdb'):
+            assert tf.pipeline('csv | csv', engine=engine).run(input=data).output == data
+
+    def test_decimal_bin_labels(self):
+        data = b'x\n0.05\n0.2\n0.4\n'
+        dsl = 'csv | bin x 0.1,0.3 | select x_bin | csv'
+        assert_parity(dsl, data=data)
+        result = tf.pipeline(dsl).run(input=data)
+        assert result.output_text == 'x_bin\n<0.1\n0.1-0.3\n0.3+\n'
+
     def test_validate(self):
         """Both engines should add _valid column."""
         dsl = 'csv | validate "col(\'score\') > 85" | csv'

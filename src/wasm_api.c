@@ -147,6 +147,30 @@ void wasm_pipeline_free(int handle) {
     }
 }
 
+/* Batch ownership ends at the callback. JS copies columns before C frees them;
+ * no queue of native batches or encoded CSV is retained between pushes. */
+#ifdef __EMSCRIPTEN__
+EM_JS(int, deliver_batch, (int rows, int cols, char **names, tf_type *types,
+                          void **columns, uint8_t **nulls), {
+    return Module.tranfiBatchSink(rows, cols, names, types, columns, nulls);
+});
+static int wasm_batch_sink(const tf_batch *batch, void *user) {
+    (void)user;
+    return deliver_batch((int)batch->n_rows, (int)batch->n_cols, batch->col_names,
+                         batch->col_types, batch->columns, batch->nulls);
+}
+EXPORT
+int wasm_pipeline_batches(int handle, const uint8_t *data, int len, int finish) {
+    tf_pipeline *p = get_handle(handle);
+    if (!p || !wasm_validate_buffer(data, len, "invalid WASM batch input")) return TF_ERROR;
+    if (tf_pipeline_set_batch_sink(p, wasm_batch_sink, NULL) != TF_OK ||
+        tf_pipeline_set_encode_output(p, 0) != TF_OK) return TF_ERROR;
+    int rc = finish ? tf_pipeline_finish(p) : tf_pipeline_push(p, data, (size_t)len);
+    tf_pipeline_set_batch_sink(p, NULL, NULL);
+    return rc;
+}
+#endif
+
 /*
  * wasm_compile_dsl — parse DSL string, return plan JSON.
  *
@@ -163,6 +187,37 @@ char *wasm_compile_dsl(const char *dsl, int len) {
         free(error);
         return NULL;
     }
+    return json;
+}
+
+EXPORT
+char *wasm_parse_dsl(const char *dsl, int len) {
+    if (!wasm_validate_buffer(dsl, len, "invalid WASM DSL buffer")) return NULL;
+    char *error = NULL;
+    char *json = tf_parse_dsl(dsl, (size_t)len, &error);
+    if (!json) tf_set_last_error(error ? error : "DSL parse failed");
+    free(error);
+    return json;
+}
+
+EXPORT
+char *wasm_format_dsl(const char *dsl, int len) {
+    if (!wasm_validate_buffer(dsl, len, "invalid WASM DSL buffer")) return NULL;
+    char *error = NULL;
+    char *json = tf_format_dsl(dsl, (size_t)len, &error);
+    if (!json) tf_set_last_error(error ? error : "DSL parse failed");
+    free(error);
+    return json;
+}
+
+EXPORT
+char *wasm_infer_schema(const char *plan, int plan_len, const char *columns, int columns_len) {
+    if (!wasm_validate_buffer(plan, plan_len, "invalid WASM plan buffer") ||
+        !wasm_validate_buffer(columns, columns_len, "invalid WASM columns buffer")) return NULL;
+    char *error = NULL;
+    char *json = tf_infer_schema(plan, (size_t)plan_len, columns, (size_t)columns_len, &error);
+    if (!json) tf_set_last_error(error ? error : "schema inference failed");
+    free(error);
     return json;
 }
 

@@ -152,21 +152,29 @@ static int bin_process(tf_step *self, tf_batch *in, tf_batch **out,
         } else {
             double val = bin_get_numeric(in, r, ci);
 
-            char label[64];
+            char label[64], lower[32], upper[32];
+            int rc = TF_OK;
             if (st->n_boundaries == 0) {
-                snprintf(label, sizeof(label), TF_FLOAT64_ROUNDTRIP_FORMAT, val);
+                rc = tf_format_float64(label, sizeof(label), val);
             } else if (val < st->boundaries[0]) {
-                snprintf(label, sizeof(label), "<" TF_FLOAT64_ROUNDTRIP_FORMAT, st->boundaries[0]);
+                rc = tf_format_float64(lower, sizeof(lower), st->boundaries[0]);
+                if (rc == TF_OK) snprintf(label, sizeof(label), "<%s", lower);
             } else {
                 size_t b;
                 for (b = 1; b < st->n_boundaries; b++) {
                     if (val < st->boundaries[b]) break;
                 }
-                if (b < st->n_boundaries) {
-                    snprintf(label, sizeof(label), TF_FLOAT64_ROUNDTRIP_FORMAT "-" TF_FLOAT64_ROUNDTRIP_FORMAT, st->boundaries[b - 1], st->boundaries[b]);
-                } else {
-                    snprintf(label, sizeof(label), TF_FLOAT64_ROUNDTRIP_FORMAT "+", st->boundaries[st->n_boundaries - 1]);
+                rc = tf_format_float64(lower, sizeof(lower), st->boundaries[b - 1]);
+                if (rc == TF_OK && b < st->n_boundaries) {
+                    rc = tf_format_float64(upper, sizeof(upper), st->boundaries[b]);
+                    if (rc == TF_OK) snprintf(label, sizeof(label), "%s-%s", lower, upper);
+                } else if (rc == TF_OK) {
+                    snprintf(label, sizeof(label), "%s+", lower);
                 }
+            }
+            if (rc != TF_OK) {
+                tf_batch_free(ob);
+                return TF_ERROR;
             }
             if (tf_batch_set_string(ob, r, in->n_cols, label) != TF_OK) {
                 tf_batch_free(ob);

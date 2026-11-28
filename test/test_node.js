@@ -9,7 +9,6 @@ const { join } = require('path')
 const { tmpdir } = require('os')
 const { writeFile, unlink, mkdtemp, readdir, rm } = require('fs/promises')
 const { readFileSync } = require('fs')
-const vm = require('vm')
 const { Readable, Writable } = require('stream')
 const { gzipSync } = require('zlib')
 
@@ -79,7 +78,23 @@ console.log('====================\n')
 await test('native runtime version', async () => {
   assert(nativeBinding, 'native binding should be built for the native test lane')
   const v = nativeBinding.version()
-  assert(v === '0.2.1', `expected 0.2.1, got ${v}`)
+  assert(v === '0.2.6', `expected 0.2.6, got ${v}`)
+})
+
+await test('compact float text preserves 15/16/17-digit values and bin labels', async () => {
+  const values = '0.1\n-0.3\n1.234567890123456\n1.2345678901234567\n'
+  const result = await pipeline('csv | csv').run({ input: 'x\n' + values })
+  assert(result.outputText === 'x\n' + values, result.outputText)
+  const json = await pipeline('csv | jsonl').run({ input: 'x\n0.1\n-0.3\n' })
+  assert(json.outputText === '{"x":0.1}\n{"x":-0.3}\n', json.outputText)
+  const bins = await pipeline('csv | bin x 0.1,0.3 | select x_bin | csv').run({ input: 'x\n0.05\n0.2\n0.4\n' })
+  assert(bins.outputText === 'x_bin\n<0.1\n0.1-0.3\n0.3+\n', bins.outputText)
+})
+
+await test('shortest float text and notation boundaries', async () => {
+  const input = 'x\n0.1\n5e-324\n0.0001\n1e-05\n1000000000000000\n1e+16\n1e+23\n-0\n'
+  const result = await pipeline('csv | csv').run({ input })
+  assert(result.outputText === input, result.outputText)
 })
 
 console.log('CSV:')
@@ -4175,131 +4190,6 @@ await test('pipeline("csv2json") recipe', async () => {
   assert(result.outputText.includes('"Alice"'), 'should have "Alice"')
 })
 
-// Server tests
-console.log('\nServer:')
-
-const { startServer } = require('../js/src/server.js')
-const { writeFileSync, mkdirSync, rmSync, existsSync } = require('fs')
-
-const testDataDir = testTmpPath('tranfi-test-serve')
-const testAppDir = testTmpPath('tranfi-test-serve-app')
-
-// Set up test data and a minimal app shell so API tests do not depend on a generated app/dist.
-if (existsSync(testDataDir)) rmSync(testDataDir, { recursive: true })
-if (existsSync(testAppDir)) rmSync(testAppDir, { recursive: true })
-mkdirSync(testDataDir, { recursive: true })
-mkdirSync(testAppDir, { recursive: true })
-writeFileSync(join(testAppDir, 'index.html'), '<!doctype html><html><head></head><body>tranfi test app</body></html>')
-writeFileSync(join(testDataDir, 'test.csv'), 'name,age\nAlice,30\nBob,25\nCharlie,35\n')
-writeFileSync(join(testDataDir, 'data.jsonl'), '{"x":1}\n{"x":2}\n')
-
-const server = startServer({ port: 0, dataDir: testDataDir, appDir: testAppDir })
-const addr = server.address()
-const base = `http://localhost:${addr.port}`
-
-  await test('GET /api/version', async () => {
-    const res = await fetch(`${base}/api/version`)
-    const data = await res.json()
-    assert(data.version, 'should have version')
-  })
-
-  await test('GET /api/files', async () => {
-    const res = await fetch(`${base}/api/files`)
-    const data = await res.json()
-    assert(Array.isArray(data.files), 'should have files array')
-    const names = data.files.map(f => f.name)
-    assert(names.includes('test.csv'), 'should include test.csv')
-    assert(names.includes('data.jsonl'), 'should include data.jsonl')
-  })
-
-  await test('GET /api/file preview', async () => {
-    const res = await fetch(`${base}/api/file?name=test.csv&head=2`)
-    const data = await res.json()
-    assert(data.preview.includes('name,age'), 'should have header')
-    assert(data.preview.includes('Alice'), 'should have first row')
-    assert(!data.preview.includes('Charlie'), 'should not have third row')
-  })
-
-  await test('GET /api/file rejects ..', async () => {
-    const res = await fetch(`${base}/api/file?name=../etc/passwd`)
-    const data = await res.json()
-    assert(data.error, 'should return error')
-  })
-
-  await test('POST /api/run passthrough', async () => {
-    const res = await fetch(`${base}/api/run`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file: 'test.csv', dsl: 'csv | csv' })
-    })
-    const data = await res.json()
-    assert(data.output.includes('Alice'), 'output should have Alice')
-    assert(data.output.includes('Bob'), 'output should have Bob')
-    assert(data.output.includes('Charlie'), 'output should have Charlie')
-  })
-
-  await test('POST /api/run filter', async () => {
-    const res = await fetch(`${base}/api/run`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file: 'test.csv', dsl: 'csv | filter "age > 28" | csv' })
-    })
-    const data = await res.json()
-    assert(data.output.includes('Alice'), 'output should have Alice (30)')
-    assert(data.output.includes('Charlie'), 'output should have Charlie (35)')
-    assert(!data.output.includes('Bob'), 'output should not have Bob (25)')
-  })
-
-  await test('POST /api/run hosted audit omits row payload by default', async () => {
-    const res = await fetch(`${base}/api/run`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file: 'test.csv', dsl: 'csv | filter "age > 100" audit audit_limit=2 | csv' })
-    })
-    const data = await res.json()
-    assert(data.stats.includes('audit'), 'stats should include audit records')
-    assert(!data.stats.includes('Alice'), 'hosted default should omit Alice row payload')
-    assert(!data.stats.includes('Bob'), 'hosted default should omit Bob row payload')
-    assert(!data.stats.includes('Charlie'), 'hosted default should omit Charlie row payload')
-  })
-
-  await test('POST /api/run hosted audit respects explicit row payload opt-in', async () => {
-    const res = await fetch(`${base}/api/run`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file: 'test.csv', dsl: 'csv | filter "age > 100" audit audit_limit=1 audit_include_row=true | csv' })
-    })
-    const data = await res.json()
-    assert(data.stats.includes('Alice'), 'explicit audit_include_row=true should include row payload')
-  })
-
-  await test('POST /api/run missing file', async () => {
-    const res = await fetch(`${base}/api/run`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file: 'nope.csv', dsl: 'csv | csv' })
-    })
-    const data = await res.json()
-    assert(data.error, 'should return error for missing file')
-  })
-
-  await test('GET /api/recipes', async () => {
-    const res = await fetch(`${base}/api/recipes`)
-    const data = await res.json()
-    assert(Array.isArray(data.recipes), 'should have recipes array')
-    assert(data.recipes.length > 0, 'should have recipes')
-  })
-
-  await test('index.html has server config', async () => {
-    const res = await fetch(base)
-    const html = await res.text()
-    assert(html.includes('__TRANFI_SERVER__'), 'should inject server config')
-  })
-
-server.close()
-rmSync(testDataDir, { recursive: true })
-rmSync(testAppDir, { recursive: true })
-
 // ---- SQL Transpiler ----
 
 console.log('\nSQL Transpiler:')
@@ -4591,6 +4481,19 @@ if (hasDuckDB) {
 
   const csvData = 'name,age,score\nAlice,30,85\nBob,20,92\nCharlie,35,78\nDiana,22,95\nEve,28,88\n'
 
+  await test('duckdb compact float and decimal bin formatting parity', async () => {
+    const cases = [
+      ['csv | csv', 'x\n0.1\n-0.3\n1.234567890123456\n1.2345678901234567\n'],
+      ['csv | csv', 'x\n0.1\n5e-324\n0.0001\n1e-05\n1000000000000000\n1e+16\n1e+23\n-0\n'],
+      ['csv | bin x 0.1,0.3 | select x_bin | csv', 'x\n0.05\n0.2\n0.4\n'],
+    ]
+    for (const [dsl, input] of cases) {
+      const native = await pipeline(dsl).run({ input })
+      const duck = await pipeline(dsl, { engine: 'duckdb' }).run({ input })
+      assert(duck.outputText === native.outputText, duck.outputText)
+    }
+  })
+
   await test('duckdb file input quoted path', async () => {
     const dir = await mkdtemp(join(tmpdir(), `tranfi-duckdb-quote-${process.pid}-`))
     const file = join(dir, "input's.csv")
@@ -4690,6 +4593,17 @@ if (hasDuckDB) {
       `DuckDB fill-null parity failed\nnative=${native.outputText}\nduck=${duck.outputText}`)
   })
 
+  await test('duckdb nullable casts preserve CSV strings until conversion', async () => {
+    const data = 'val\nbad\n12x\n10\n'
+    for (const suffix of ['', ' on_error=null']) {
+      const dsl = `csv batch_size=10 | cast val=int${suffix} | csv`
+      const native = await pipeline(dsl).run({ input: data })
+      const duck = await pipeline(dsl, { engine: 'duckdb' }).run({ input: data })
+      assert(duck.outputText === native.outputText,
+        `nullable cast differs: native=${native.outputText}, duckdb=${duck.outputText}`)
+    }
+  })
+
   await test('duckdb pivot declared category order parity', async () => {
     const data = 'id,metric,value\n1,revenue,100\n1,cost,40\n2,revenue,200\n2,cost,80\n3,revenue,150\n3,cost,60\n'
     const dsl = 'csv | pivot metric value sum categories=revenue,cost | sort id | csv'
@@ -4754,7 +4668,27 @@ if (createTranfi) {
 
   await test('wasm version', async () => {
     const v = tf.version()
-    assert(v === '0.2.1', `expected 0.2.1, got ${v}`)
+    assert(v === '0.2.6', `expected 0.2.6, got ${v}`)
+  })
+
+  await test('wasm shortest float formatting and bit roundtrips', async () => {
+    const values = [0.1, -0, Number.MIN_VALUE, Number.MAX_VALUE, 1e-4, 1e-5, 1e15, 1e16, 1e23]
+    const view = new DataView(new ArrayBuffer(8))
+    let state = 0x145832ab
+    for (let i = 0; i < 50000; i++) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+      view.setUint32(0, state, true)
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+      view.setUint32(4, state, true)
+      const value = view.getFloat64(0, true)
+      if (Number.isFinite(value)) values.push(value)
+    }
+    const input = 'x\n' + values.map(v => Object.is(v, -0) ? '-0.0' : String(v)).join('\n') + '\n'
+    const output = tf.run('csv | csv', input).outputText.trim().split('\n').slice(1)
+    assert(output.length === values.length, 'row count')
+    output.forEach((v, i) => assert(Object.is(Number(v), values[i]), `float bits at row ${i}`))
+    assert(output[2] === '5e-324', 'shortest subnormal')
+    assert(output.slice(4, 9).join(',') === '0.0001,1e-05,1000000000000000,1e+16,1e+23', 'notation')
   })
 
   await test('wasm compileToSql', async () => {
@@ -5650,81 +5584,6 @@ if (createTranfi) {
     assert(text.includes('Charlie'), 'wasm chunks should have Charlie')
   })
 
-
-  await test('app WASM runner keeps bounded output preview', async () => {
-    const runnerSource = readFileSync(join(__dirname, '../app/public/wasm/tranfi-runner.js'), 'utf-8')
-    const createTranfiCore = require('../js/wasm/tranfi_core.js')
-    const sandbox = {
-      self: {},
-      createTranfi: createTranfiCore,
-      TextDecoder,
-      TextEncoder,
-      Uint8Array,
-      ArrayBuffer,
-      Number,
-      Math,
-      Error,
-      console
-    }
-    sandbox.self = sandbox
-    vm.createContext(sandbox)
-    vm.runInContext(runnerSource, sandbox, { filename: 'tranfi-runner.js' })
-
-    async function *chunks() {
-      yield Buffer.from('name,age\nAlice,30\nBob,25\n')
-      yield Buffer.from('Charlie,35\nDiana,40\nEve,45\n')
-    }
-    const progress = []
-    const result = await sandbox.tranfiRunner({
-      file: { size: 48, [Symbol.asyncIterator]: chunks },
-      dsl: 'csv batch_size=1 | csv',
-      preview_rows: 2,
-      collect_output: false
-    }, {
-      log() {},
-      progress(v) { progress.push(v) }
-    })
-
-    assert(result.output.preview === true, 'app runner output should be marked as preview')
-    assert(result.output.rows.length === 2, 'app runner should retain only preview rows')
-    assert(result.output.rows_seen === 5, 'app runner should count all streamed output rows')
-    assert(result.output.truncated === true, 'app runner should mark truncated preview')
-    assert(!Object.prototype.hasOwnProperty.call(result, 'output_full'), 'app runner should not collect full output unless requested')
-    assert(result.output.rows[0][0] === 'Alice', 'preview should include first data row')
-    assert(result.output.rows[1][0] === 'Bob', 'preview should include second data row')
-    assert(progress.length > 0, 'app runner should report progress')
-  })
-
-  await test('app WASM runner can explicitly collect full output', async () => {
-    const runnerSource = readFileSync(join(__dirname, '../app/public/wasm/tranfi-runner.js'), 'utf-8')
-    const createTranfiCore = require('../js/wasm/tranfi_core.js')
-    const sandbox = {
-      self: {},
-      createTranfi: createTranfiCore,
-      TextDecoder,
-      TextEncoder,
-      Uint8Array,
-      ArrayBuffer,
-      Number,
-      Math,
-      Error,
-      console
-    }
-    sandbox.self = sandbox
-    vm.createContext(sandbox)
-    vm.runInContext(runnerSource, sandbox, { filename: 'tranfi-runner.js' })
-
-    const result = await sandbox.tranfiRunner({
-      file: Buffer.from('name,age\nAlice,30\nBob,25\n'),
-      dsl: 'csv | csv',
-      preview_rows: 1,
-      collect_output: true
-    }, { log() {}, progress() {} })
-
-    assert(result.output.rows.length === 1, 'explicit collect should still keep bounded preview table')
-    assert(result.output_full.includes('Alice,30'), 'explicit collect should return full output text')
-    assert(result.output_full.includes('Bob,25'), 'explicit collect should include all output rows')
-  })
 
   await test('wasm recipes', async () => {
     const r = tf.recipes()

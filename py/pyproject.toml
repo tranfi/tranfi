@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tranfi"
-version = "0.2.1"
+version = "0.2.6"
 description = "Streaming ETL language + runtime"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "csrc/ryu/LICENSE-*"]
 requires-python = ">=3.9"
 keywords = ["etl", "csv", "streaming", "data", "pipeline", "transform"]
 readme = "README.md"
@@ -22,7 +22,10 @@ tranfi = "tranfi.cli:main"
 Repository = "https://github.com/tranfi/tranfi"
 
 [tool.setuptools.packages.find]
-include = ["tranfi*"]
+include = ["tranfi", "tranfi.engines"]
 
 [tool.setuptools.package-data]
-tranfi = ["_native.c", "app/**"]
+tranfi = ["_native.c"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["app/*", "app/**"]

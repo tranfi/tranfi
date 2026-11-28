@@ -23,7 +23,10 @@ With Tranfi you can:
 - Reuse learned imputation, scaling and category encoding.
 - Run pipelines on DuckDB or compile to SQL.
 
-[Try the browser app](https://tranfi.com/app/): WebAssembly, no installation.
+The interactive application is **StatSim Transform**, a separate JSEE app.
+Tranfi packages contain the processing library and CLI, with no UI dependencies.
+The existing [browser demo](https://tranfi.com/app/) is the previously deployed dashboard;
+its replacement is not deployed by the engine build.
 
 ## Install
 
@@ -141,12 +144,17 @@ main().catch(error => {
 })
 ```
 
+CSV headers and values must be valid UTF-8 without embedded NUL. Invalid text
+fails with a header/data-row, column and field-byte location in every CSV mode.
+Convert other encodings to UTF-8 explicitly before decoding; Tranfi does not
+replace malformed bytes or guess an encoding.
+
 ### Pipelines or prepared transforms
 
 | Goal | Use | Data and result |
 |------|-----|-----------------|
 | Filter, derive, join, aggregate, or encode CSV/JSONL/text | CLI or `pipeline(...)` | byte streams in; streamed chunks or collected output bytes/text out |
-| Learn reusable imputation, scaling, or category state | prepared transforms | typed columnar batches in; a frozen portable TFTR plan and dense float64 matrix results out |
+| Learn reusable imputation, scaling, or category state | prepared transforms | typed columnar batches in; a frozen portable TFTR plan and dense or sparse float64 results out |
 
 Start with `pipeline(...)` for ordinary data processing. Use prepared transforms
 when a step must learn from reference data and then be applied to new data
@@ -169,9 +177,7 @@ learned statistics.
 | Handle categories | Mode imputation; label or one-hot encoding; discovered or fixed numeric dictionaries |
 | Choose numeric or categorical handling | Optional inference from finite integer values and a category limit |
 
-Inputs are typed `float32`/`float64` columns. String categories, categorical
-constant imputation, and fixed dictionaries combined with kind inference are
-not supported yet.
+Inputs are typed `float32`/`float64` or `utf8` columns. UTF-8 columns support learned dictionaries, mode imputation, and label/one-hot encoding. Fixed string dictionaries, categorical constant imputation, and fixed dictionaries combined with kind inference are not supported.
 
 Start with the [Node/WASM](js/#prepared-reusable-transforms) or
 [Python](py/#prepared-reusable-transforms) example.
@@ -647,6 +653,12 @@ The browser app uses the same streaming boundary for uploaded files: it drains W
 
 ## Pipe DSL
 
+Recipe editors can use `parseDsl` / `formatDsl` in JavaScript, or `parse_dsl` /
+`format_dsl` in Python. Parsing preserves authored steps; execution compilation
+can still optimize them. Formatting refuses settings the existing pipe grammar
+cannot represent instead of dropping them. See the binding READMEs for examples.
+
+
 Pipelines are `source | transform... | sink`. Codecs (`csv`, `jsonl`) auto-resolve by position.
 
 ### Codecs
@@ -742,8 +754,13 @@ JSONL retains the current line and batch, not the full input, when reporting err
 
 CSV and JSONL use round-trip float formatting: finite parsed `float64` values,
 including subnormals and negative zero, can be emitted and parsed back with
-identical IEEE-754 bits. Float-to-string casts, SQL literals and Python/Node
-DuckDB results use the same formatter. Markdown tables use human-readable formatting.
+identical IEEE-754 bits. Starting with 0.2.3, Ryu emits the shortest roundtrip
+significand: `0.1` stays `0.1` and the smallest positive float64 is `5e-324`.
+Decimal exponents from -4 through 15 use fixed notation; other values use
+scientific notation. Signed zero is preserved. Float-to-string casts and
+native/SQL bin labels follow this rule too. SQL numeric literals retain
+17-digit formatting.
+Markdown tables use human-readable formatting.
 
 CSV freezes the schema after its initial output batch. Later non-null cells that
 cannot parse as the selected `bool`, `int64`, `float64`, `date` or `timestamp` type
@@ -839,6 +856,14 @@ become null; later batches do not change the schema.
 | `split-data` | `split-data 0.8` | - |
 | `acf` | `acf price 20 [missing=null\|ignore\|error] [on_type_error=null\|fail]` | Blocking/on-flush; buffers numeric values with checked retained-state growth. |
 
+`replace` changes string cells and leaves nulls and non-string cells unchanged.
+A missing target column is an error when its input schema is known. Regex mode
+uses POSIX extended expressions: `^` refers to the start of the original cell,
+so replacing `^1` with `a` turns `111` into `a11`. An empty replacement deletes matches.
+
+The WASM regex backend does not correctly match alternatives containing only
+anchors, such as `^|$`.
+
 </details>
 
 <details markdown="1">
@@ -918,7 +943,7 @@ For non-fail actions, row-local checks continue after the first failed rule so `
 
 Schema, filter, validate, assert, json-schema, CSV repair, tee, quarantine, fill-null, replace, cast, normalize, and frequency overflow audit/error serialization accept privacy controls: `audit_include_row=false` omits row payloads, `audit_columns=a,b` limits serialized row fields, `audit_redact=a,b` writes `[REDACTED]`, `audit_hash_columns=a,b` writes stable `fnv1a64:` hashes for bucketing, and `audit_max_bytes=N` / `audit_max_cell_bytes=N` cap serialized row payloads and string cells. The hash is not cryptographic.
 
-Local APIs keep row payloads enabled for compatibility; the built-in Node `tranfi serve` `/api/run` wrapper applies `audit_include_row=false` to audit-capable side-channel producers unless the DSL explicitly sets `audit_include_row=true`. Step stats include checked/passed/failed row counts, total violation count, per-rule failure counters, and audit-emitted count. This is a row-local native/WASM data-quality op with `memory_class=row_local`, `emit_class=mixed`, and `schema_class=parametric`; it is deliberately not a full pointblank/Great Expectations/schematic reporting runtime; use `schema infer` for bounded schema discovery instead.
+Local APIs keep row payloads enabled by default. Set `audit_include_row=false` to omit literal rows from audit-capable side channels. Application hosts own their privacy policy; Tranfi no longer ships an HTTP server. Step stats include checked/passed/failed row counts, total violation count, per-rule failure counters, and audit-emitted count. This is a row-local native/WASM data-quality op with `memory_class=row_local`, `emit_class=mixed`, and `schema_class=parametric`; it is deliberately not a full pointblank/Great Expectations/schematic reporting runtime; use `schema infer` for bounded schema discovery instead.
 
 `audit_max_cell_bytes` uses dynamic audit serialization, so caps above 256 bytes are honored instead of being clipped by an internal scratch buffer.
 
@@ -968,6 +993,10 @@ result = tf.pipeline([
 `tee ["expr"] [channel=samples|errors|stats|audit] [columns=a,b] [limit=N] [every=N] [name=label] [include_row=true|false] [audit_include_row=true|false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N]` preserves the main stream and writes bounded JSONL row snapshots to a side channel. The optional expression controls which rows are copied; `columns=` restricts the snapshot to selected columns, `audit_columns=` further limits serialized payload fields, `every=` takes deterministic every-N sampling, and `limit=` defaults to `1000` so an undrained side channel does not become a second full-output buffer.
 
 `include_row` controls the source-row-number metadata field; `audit_include_row` controls whether the row payload itself is emitted. The default channel is `samples`; `channel=audit` currently writes to the `stats` side channel with `"type":"tee"`.
+
+Typed row payloads serialize dates/timestamps as ISO strings. Int64 values outside
+JSON's safe integer range are decimal strings, so a preview cannot silently round
+an identifier. Redaction and hashing still use the configured audit policy.
 
 `filter ... audit audit_limit=N`, `assert ... action=filter audit audit_limit=N`, `schema ... mode=filter audit audit_limit=N`, and `json-schema ... mode=filter audit audit_limit=N` use the same `stats`/audit path for bounded dropped-row records with `"type":"audit"`; `filter`, `assert`, `schema`, `json-schema`, `validate`, CSV repair, `tee`, `quarantine`, `fill-null`, `replace`, `cast`, `normalize`, and `frequency` records accept the shared privacy controls listed above.
 
@@ -1315,49 +1344,24 @@ Run benchmarks with `make bench BENCH_ROWS=1000000`; use `make bench-smoke` for 
 ## Architecture
 
 ```mermaid
-graph TB
-  subgraph "App (Vue + Vite)"
-    APP["app/src/"]
-    CHECK{"__TRANFI_SERVER__?"}
-    APP --> CHECK
-    CHECK -->|yes| SERVER_MODE["Server mode<br/>POST /api/run"]
-    CHECK -->|no| WASM_MODE["WASM mode<br/>Web Worker"]
-  end
-
-  subgraph "Vite Build -> app/dist/"
-    DIST_HTML["index.html"]
-    DIST_JS["assets/index-*.js<br/><small>Vue + Vuetify + JSEE</small>"]
-    DIST_WASM["wasm/tranfi-runner.js<br/>wasm/tranfi_core.js"]
-  end
-
-  APP -->|"vite build"| DIST_HTML
-  APP -->|"vite build"| DIST_JS
-  APP -->|"vite build"| DIST_WASM
-
-  subgraph "Deployment targets"
-    GH["GitHub Pages<br/><small>browser WASM, full dist/</small>"]
-    PIP["pip install tranfi<br/><small>dist/ minus wasm/</small>"]
-    NPM["npm install tranfi<br/><small>dist/ minus wasm/</small>"]
-    HTML["Export HTML<br/><small>self-contained .html</small>"]
-  end
-
-  DIST_HTML & DIST_JS & DIST_WASM --> GH
-  DIST_HTML & DIST_JS --> PIP
-  DIST_HTML & DIST_JS --> NPM
-  DIST_JS & DIST_WASM --> HTML
-
-  subgraph "Runtime"
-    GH -->|WASM in worker| WASM_RT["C core -> WASM"]
-    PIP -->|"tranfi serve"| PY_RT["C core -> Python"]
-    NPM -->|"tranfi serve"| NODE_RT["C core -> N-API"]
-    HTML -->|WASM in worker| WASM_RT
-  end
-
-  subgraph "Core"
-    direction LR
-    L3["L3: DSL / JSON / Python / JS"] --> L2["L2: IR validation + schema"] --> L1["L1: C11 streaming runtime"]
-  end
+graph TD
+  CLI[Tranfi CLI] --> API[Tranfi JS / Python APIs]
+  Transform[StatSim Transform schemas and adapters] --> JSEE[JSEE base / Lab / server]
+  Transform --> API
+  API --> Core[Tranfi C streaming engine]
+  API --> WASM[Tranfi WebAssembly engine]
+  Studio[StatSim Studio configuration] --> Transform
 ```
+
+Tranfi owns the DSL, codecs, transforms and streaming execution. StatSim Transform
+owns its app schemas and Lab operation catalog. JSEE supplies the GUI, artifacts
+and HTTP execution. Engine builds and npm/Python packaging never build or include
+the app. Build Transform separately against a pinned Tranfi artifact.
+
+`tranfi serve` has been removed. Serve Transform's Node schema with JSEE:
+`jsee serve schema.json`. The processing CLI (`tranfi 'csv | head 10 | csv'`) and
+library APIs remain available without JSEE installed.
+
 
 - **L3**: Pipe DSL, JSON plans, Python/JS/R builder APIs
 - **L2**: Op registry, validation, schema inference, IR->SQL transpiler
@@ -1609,7 +1613,6 @@ node test/test_node.js   # Node.js tests (inc. SQL transpiler, DuckDB, WASM)
 
 ```
 src/                 C11 core (transforms, codecs, DSL parser, IR->SQL transpiler)
-app/                 Vue + Vite frontend (WASM mode + server mode)
 js/                  Node.js N-API + WASM bindings (full API docs)
 py/                  Python ctypes bindings (full API docs)
 bench/               Benchmarks
@@ -1619,4 +1622,28 @@ Makefile             Build orchestration
 
 ## License
 
-Apache-2.0. See `LICENSE` and `NOTICE`.
+Apache-2.0. See `LICENSE` and `NOTICE`. Float formatting uses a pinned
+[Ryu](https://github.com/ulfjack/ryu) implementation under Apache-2.0; its source
+and license texts are in `src/ryu/`, with provenance in `third_party/ryu.json`.
+
+### Literal CSV and JavaScript integer boundaries
+
+`csv infer=false` keeps decoded nonmissing fields as strings, including when
+`header=false` is used to inspect literal header names. Null/whitespace policies
+remain explicit (`nulls`, `quoted_nulls`, `trim_ws`). This uses the same C decoder.
+
+`csv type_errors=error` rejects nonmissing values that do not fit a frozen column
+type, with the data row and column in the error. The default `type_errors=null`
+retains legacy behavior. `strict=true` separately governs CSV record structure.
+
+`jsonl safe_integers=true` emits int64 values outside JavaScript's safe integer
+range as decimal strings. Ordinary numbers and the default JSONL wire format are
+unchanged. This prevents JSON.parse from silently rounding identifiers.
+
+JS builders: `codec.csv({ infer: false, typeErrors: 'error' })` and
+`codec.jsonlEncode({ safeIntegers: true })`. Python: `codec.csv(infer=False,
+type_errors='error')` and `codec.jsonl_encode(safe_integers=True)`. The WASM runner
+also accepts the DSL options above. Regression: `node --test test/test_csv_semantics.js`
+and `python -m pytest test/test_csv_semantics.py` against the built native library.
+
+Group aggregation accepts `sum`, `avg` (`mean`), `count`, `min` and `max`. Unknown functions or column names are errors. In the DSL use `group-agg city amount:sum score:avg *:count`; a bare `count` is not an aggregation specification. Output names default to `column_function` in both execution and schema inspection.

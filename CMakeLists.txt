@@ -56,6 +56,7 @@ set(CORE_SOURCES
     src/arena.c
     src/buffer.c
     src/size_utils.c
+    src/ryu_bridge.c
     src/path_policy.c
     src/batch.c
     src/pipeline.c
@@ -245,6 +246,16 @@ if(BUILD_TESTING)
     tranfi_apply_executable_hardening(test_transform)
     tranfi_apply_debug_sanitizer(test_transform)
     add_test(NAME transform_tests COMMAND test_transform)
+
+    add_executable(test_transform_csr test/test_transform_csr.c)
+    target_link_libraries(test_transform_csr tranfi_core)
+    target_include_directories(test_transform_csr PRIVATE src)
+    tranfi_apply_c_common(test_transform_csr)
+    target_compile_options(test_transform_csr PRIVATE $<$<CONFIG:Release>:-UNDEBUG>)
+    tranfi_apply_executable_hardening(test_transform_csr)
+    tranfi_apply_debug_sanitizer(test_transform_csr)
+    add_test(NAME transform_csr_tests COMMAND test_transform_csr)
+    set_tests_properties(transform_csr_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     set_tests_properties(transform_tests PROPERTIES
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 

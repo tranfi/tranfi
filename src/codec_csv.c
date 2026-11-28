@@ -22,6 +22,7 @@
 
 #include "internal.h"
 #include "date_utils.h"
+#include "utf8.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
@@ -472,9 +473,19 @@ typedef enum {
 typedef struct {
     char      delimiter;
     int       has_header;
+    int       infer;
+    int       infer_batches; /* opt-in batch schemas for collecting consumers */
+    int       safe_integers; /* reject lossy integer-to-float inference */
+    cJSON    *column_nulls;
+    cJSON    *infer_columns;
+    cJSON    *string_columns; /* explicit lexical identity before inference */
+    int       type_errors_fail;
     int       skip_repeated_header;
     int       after_input_boundary;
+    int       pending_cr; /* A record-ending CR may be followed by LF in the next push. */
     size_t    batch_size;
+    size_t    max_batch_bytes;
+    size_t    batch_input_bytes;
     csv_decode_mode mode;
     char    **null_literals;
     size_t    n_null_literals;
@@ -829,6 +840,18 @@ static void csv_free_schema_arrays(char **col_names, tf_type *col_types, size_t 
     free(col_types);
 }
 
+static tf_type csv_initial_type(const csv_decoder_state *st, const char *name) {
+    tf_type type = st->infer_columns ? TF_TYPE_STRING : TF_TYPE_NULL;
+    const cJSON *entry = NULL;
+    cJSON_ArrayForEach(entry, st->infer_columns) {
+        if (strcmp(entry->valuestring, name) == 0) type = TF_TYPE_NULL;
+    }
+    cJSON_ArrayForEach(entry, st->string_columns) {
+        if (strcmp(entry->valuestring, name) == 0) type = TF_TYPE_STRING;
+    }
+    return type;
+}
+
 static int csv_init_schema(csv_decoder_state *st, const field_slice *fields,
                            size_t n_fields, int synthetic_names) {
     char **col_names = tf_callocarray_checked(n_fields ? n_fields : 1, sizeof(char *));
@@ -872,7 +895,7 @@ static int csv_init_schema(csv_decoder_state *st, const field_slice *fields,
         memcpy(name, name_ptr, name_len);
         name[name_len] = '\0';
         col_names[i] = name;
-        col_types[i] = TF_TYPE_NULL;
+        col_types[i] = csv_initial_type(st, name);
         schema_bytes = next_schema_bytes;
     }
 
@@ -916,9 +939,18 @@ static int csv_configure_null_literals(csv_decoder_state *st, const cJSON *args)
     return TF_OK;
 }
 
-static int csv_field_is_null(const csv_decoder_state *st, const field_slice *field) {
+static int csv_field_is_null(const csv_decoder_state *st, const field_slice *field, size_t column) {
     if (field->quoted && !st->quoted_nulls) return 0;
     if (field->len == 0) return 1;
+    const cJSON *overrides = cJSON_GetObjectItemCaseSensitive(st->column_nulls, st->col_names[column]);
+    if (overrides) {
+        const cJSON *literal = NULL;
+        cJSON_ArrayForEach(literal, overrides) {
+            size_t len = strlen(literal->valuestring);
+            if (field->len == len && memcmp(field->ptr, literal->valuestring, len) == 0) return 1;
+        }
+        return 0;
+    }
     for (size_t i = 0; i < st->n_null_literals; i++) {
         const char *lit = st->null_literals[i];
         size_t len = strlen(lit);
@@ -927,8 +959,8 @@ static int csv_field_is_null(const csv_decoder_state *st, const field_slice *fie
     return 0;
 }
 
-static tf_type detect_type_field(const csv_decoder_state *st, const field_slice *field) {
-    if (csv_field_is_null(st, field)) return TF_TYPE_NULL;
+static tf_type detect_type_field(const csv_decoder_state *st, const field_slice *field, size_t column) {
+    if (csv_field_is_null(st, field, column)) return TF_TYPE_NULL;
     if (field->len == 0) return TF_TYPE_STRING;
     return detect_type_slice(field->ptr, field->len);
 }
@@ -979,7 +1011,7 @@ static int add_row_strings(tf_batch *b, const csv_decoder_state *st,
     size_t cols = n_cols < n_fields ? n_cols : n_fields;
 
     for (size_t i = 0; i < cols; i++) {
-        if (csv_field_is_null(st, &fields[i])) {
+        if (csv_field_is_null(st, &fields[i], i)) {
             if (tf_batch_set_null(b, row, i) != TF_OK) return TF_ERROR;
         } else {
             if (tf_batch_set_string_len(b, row, i, fields[i].ptr, fields[i].len) != TF_OK)
@@ -1000,6 +1032,40 @@ static int add_row_strings(tf_batch *b, const csv_decoder_state *st,
  *
  * Uses checked batch setters so failed writes cannot expose a partial row.
  */
+static int csv_type_failure(tf_batch *b, size_t row, size_t column,
+                            const csv_decoder_state *st) {
+    if (st->type_errors_fail) {
+        char message[512];
+        snprintf(message, sizeof(message),
+                 "csv type conflict at data row %zu, column %zu (%s)",
+                 st->data_rows_read + 1, column + 1, st->col_names[column]);
+        tf_set_last_error(message);
+        return TF_ERROR;
+    }
+    return tf_batch_set_null(b, row, column);
+}
+
+static int csv_check_float_integer(const csv_decoder_state *st, const char *value,
+                                    size_t len, size_t row, size_t column) {
+    if (!st->safe_integers) return TF_OK;
+    // A decimal integer token beyond int64 is also lossy when inference falls
+    // back to float. Do not inspect an already rounded double for this check.
+    size_t start = len && (value[0] == '-' || value[0] == '+') ? 1 : 0;
+    if (start == len) return TF_OK;
+    for (size_t i = start; i < len; i++)
+        if (value[i] < '0' || value[i] > '9') return TF_OK;
+    int64_t integer;
+    if (!fast_int64(value, len, &integer) ||
+        integer > INT64_C(9007199254740991) || integer < -INT64_C(9007199254740991)) {
+        char message[512];
+        snprintf(message, sizeof(message), "csv unsafe integer at data row %zu, column %zu (%s): cannot represent exactly as float64",
+                 row, column + 1, st->col_names[column]);
+        tf_set_last_error(message);
+        return TF_ERROR;
+    }
+    return TF_OK;
+}
+
 static int add_row_typed(tf_batch *b, const csv_decoder_state *st,
                          const field_slice *fields, size_t n_fields,
                          size_t n_cols, const tf_type *types) {
@@ -1007,7 +1073,7 @@ static int add_row_typed(tf_batch *b, const csv_decoder_state *st,
     size_t cols = n_cols < n_fields ? n_cols : n_fields;
 
     for (size_t i = 0; i < cols; i++) {
-        if (csv_field_is_null(st, &fields[i])) {
+        if (csv_field_is_null(st, &fields[i], i)) {
             if (tf_batch_set_null(b, row, i) != TF_OK) return TF_ERROR;
             continue;
         }
@@ -1017,7 +1083,7 @@ static int add_row_typed(tf_batch *b, const csv_decoder_state *st,
                 if (fast_bool(fields[i].ptr, fields[i].len, &v)) {
                     if (tf_batch_set_bool(b, row, i, v != 0) != TF_OK) return TF_ERROR;
                 } else {
-                    if (tf_batch_set_null(b, row, i) != TF_OK) return TF_ERROR;
+                    if (csv_type_failure(b, row, i, st) != TF_OK) return TF_ERROR;
                 }
                 break;
             }
@@ -1026,16 +1092,17 @@ static int add_row_typed(tf_batch *b, const csv_decoder_state *st,
                 if (fast_int64(fields[i].ptr, fields[i].len, &v)) {
                     if (tf_batch_set_int64(b, row, i, v) != TF_OK) return TF_ERROR;
                 } else {
-                    if (tf_batch_set_null(b, row, i) != TF_OK) return TF_ERROR;
+                    if (csv_type_failure(b, row, i, st) != TF_OK) return TF_ERROR;
                 }
                 break;
             }
             case TF_TYPE_FLOAT64: {
                 double v;
+                if (csv_check_float_integer(st, fields[i].ptr, fields[i].len, st->data_rows_read + 1, i) != TF_OK) return TF_ERROR;
                 if (fast_double(fields[i].ptr, fields[i].len, &v)) {
                     if (tf_batch_set_float64(b, row, i, v) != TF_OK) return TF_ERROR;
                 } else {
-                    if (tf_batch_set_null(b, row, i) != TF_OK) return TF_ERROR;
+                    if (csv_type_failure(b, row, i, st) != TF_OK) return TF_ERROR;
                 }
                 break;
             }
@@ -1049,7 +1116,7 @@ static int add_row_typed(tf_batch *b, const csv_decoder_state *st,
                 if (fast_date(fields[i].ptr, fields[i].len, &v)) {
                     if (tf_batch_set_date(b, row, i, v) != TF_OK) return TF_ERROR;
                 } else {
-                    if (tf_batch_set_null(b, row, i) != TF_OK) return TF_ERROR;
+                    if (csv_type_failure(b, row, i, st) != TF_OK) return TF_ERROR;
                 }
                 break;
             }
@@ -1064,13 +1131,13 @@ static int add_row_typed(tf_batch *b, const csv_decoder_state *st,
                         v = (int64_t)dv * 86400LL * 1000000LL;
                         if (tf_batch_set_timestamp(b, row, i, v) != TF_OK) return TF_ERROR;
                     } else {
-                        if (tf_batch_set_null(b, row, i) != TF_OK) return TF_ERROR;
+                        if (csv_type_failure(b, row, i, st) != TF_OK) return TF_ERROR;
                     }
                 }
                 break;
             }
             default:
-                if (tf_batch_set_null(b, row, i) != TF_OK) return TF_ERROR;
+                if (csv_type_failure(b, row, i, st) != TF_OK) return TF_ERROR;
                 break;
         }
     }
@@ -1150,6 +1217,10 @@ static tf_batch *convert_batch_types(csv_decoder_state *st) {
                 }
                 case TF_TYPE_FLOAT64: {
                     double v;
+                    if (csv_check_float_integer(st, val, vlen, st->data_rows_read - src->n_rows + r + 1, c) != TF_OK) {
+                        tf_batch_free(dst);
+                        return NULL;
+                    }
                     if (fast_double(val, vlen, &v)) {
                         if (tf_batch_set_float64(dst, r, c, v) != TF_OK) {
                             tf_batch_free(dst);
@@ -1321,6 +1392,37 @@ static int process_line(csv_decoder_state *st, const char *line, size_t line_len
         return TF_ERROR;
     }
 
+    /* Validate complete, unescaped slices before names, null matching or typed
+     * batches use C strings. Chunk-split UTF-8 is complete at this boundary;
+     * invalid bytes must never be repaired differently by individual bindings. */
+    for (size_t column = 0; column < n_fields; ++column) {
+        const field_slice *field = &st->fields[column];
+        size_t offset = 0;
+        while (offset < field->len) {
+            size_t width = tf_utf8_scalar_bytes((const uint8_t *)field->ptr + offset,
+                                               field->len - offset);
+            if (!width) {
+                char message[512];
+                const char *reason = field->ptr[offset] == '\0'
+                    ? "unsupported NUL" : "invalid UTF-8";
+                if (!st->schema_ready && st->has_header) {
+                    snprintf(message, sizeof(message),
+                             "csv %s at header column %zu (line %zu, field byte %zu)",
+                             reason, column + 1, line_no, offset + 1);
+                } else {
+                    const char *name = st->schema_ready && column < st->n_cols
+                        ? st->col_names[column] : "?";
+                    snprintf(message, sizeof(message),
+                             "csv %s at data row %zu, column %zu (%s), field byte %zu",
+                             reason, st->data_rows_read + 1, column + 1, name, offset + 1);
+                }
+                tf_set_last_error(message);
+                return TF_ERROR;
+            }
+            offset += width;
+        }
+    }
+
     if (st->schema_ready && st->has_header && st->skip_repeated_header && st->after_input_boundary) {
         st->after_input_boundary = 0;
         if (csv_fields_match_header(st, st->fields, n_fields)) {
@@ -1394,7 +1496,7 @@ static int process_line(csv_decoder_state *st, const char *line, size_t line_len
     if (!st->types_frozen) {
         /* Type detection phase: detect types and store as STRING */
         for (size_t i = 0; i < n_fields && i < st->n_cols; i++) {
-            tf_type t = detect_type_field(st, &st->fields[i]);
+            tf_type t = st->infer ? detect_type_field(st, &st->fields[i], i) : TF_TYPE_STRING;
             st->col_types[i] = widen_type(st->col_types[i], t);
         }
         if (add_row_strings(st->batch, st, st->fields, n_fields, st->n_cols) != TF_OK)
@@ -1407,13 +1509,17 @@ static int process_line(csv_decoder_state *st, const char *line, size_t line_len
     st->rows_buffered++;
     st->data_rows_read++;
 
+    /* A row limit alone can retain gigabytes of wide strings before a host
+     * sees its first batch. The optional byte target emits at record boundaries. */
+    if (tf_size_add(st->batch_input_bytes, line_len, &st->batch_input_bytes) != TF_OK) return TF_ERROR;
     /* --- Emit batch if full --- */
-    if (st->rows_buffered >= st->batch_size) {
+    if (st->rows_buffered >= st->batch_size ||
+        (st->max_batch_bytes && st->batch_input_bytes >= st->max_batch_bytes)) {
         if (!st->types_frozen) {
             /* First batch complete: convert STRING → typed, freeze types.
              * Default any still-NULL columns to STRING. */
             for (size_t i = 0; i < st->n_cols; i++) {
-                if (st->col_types[i] == TF_TYPE_NULL)
+                if (st->col_types[i] == TF_TYPE_NULL && !st->infer_batches)
                     st->col_types[i] = TF_TYPE_STRING;
             }
             tf_batch *final = convert_batch_types(st);
@@ -1431,6 +1537,14 @@ static int process_line(csv_decoder_state *st, const char *line, size_t line_len
             st->batch = NULL;
         }
         st->rows_buffered = 0;
+        st->batch_input_bytes = 0;
+        if (st->infer_batches) {
+            // Consumers opting in must reconcile batch schemas. Ordinary
+            // pipelines still freeze their schema after the first batch.
+            st->types_frozen = 0;
+            for (size_t i = 0; i < st->n_cols; i++)
+                st->col_types[i] = csv_initial_type(st, st->col_names[i]);
+        }
     }
 
     return TF_OK;
@@ -1449,13 +1563,22 @@ static int csv_decode(tf_decoder *self, const uint8_t *data, size_t len,
     *out = NULL;
     *n_out = 0;
 
+    /* CRLF is one terminator even across push boundaries. Do not discard
+     * genuine blank rows: only the LF immediately following a consumed CR. */
+    if (st->pending_cr && len > 0) {
+        st->pending_cr = 0;
+        if (data[0] == '\n') { data++; len--; st->byte_offset++; }
+    }
+
     /* Append incoming data to line buffer */
     if (tf_buffer_write(&st->line_buf, data, len) != TF_OK) return TF_ERROR;
 
     /* Scan for complete lines */
     size_t out_cap = 0;
-    uint8_t *buf = st->line_buf.data + st->line_buf.read_pos;
     size_t buf_len = st->line_buf.len - st->line_buf.read_pos;
+    /* Zero-length pushes need not allocate the buffer. NULL + 0 is still UB. */
+    if (buf_len == 0) return TF_OK;
+    uint8_t *buf = st->line_buf.data + st->line_buf.read_pos;
 
     size_t base_offset = st->byte_offset;
     size_t line_start = 0;
@@ -1486,6 +1609,7 @@ static int csv_decode(tf_decoder *self, const uint8_t *data, size_t len,
             at_field_start = 1;
         } else if (buf[i] == '\n' || buf[i] == '\r') {
             size_t line_len = i - line_start;
+            st->pending_cr = buf[i] == '\r' && i + 1 == buf_len;
             /* Handle \r\n */
             if (buf[i] == '\r' && i + 1 < buf_len && buf[i + 1] == '\n') {
                 i++;
@@ -1521,6 +1645,8 @@ static int csv_flush(tf_decoder *self, tf_batch ***out, size_t *n_out, tf_side_c
     *n_out = 0;
     size_t out_cap = 0;
 
+    st->pending_cr = 0; /* Input boundaries cannot join terminators across files. */
+
     /* Process any remaining data as the last line */
     size_t remaining = tf_buffer_readable(&st->line_buf);
     if (remaining > 0) {
@@ -1551,7 +1677,7 @@ static int csv_flush(tf_decoder *self, tf_batch ***out, size_t *n_out, tf_side_c
         if (!st->types_frozen) {
             /* Small file: fewer rows than batch_size. Convert and emit. */
             for (size_t i = 0; i < st->n_cols; i++) {
-                if (st->col_types[i] == TF_TYPE_NULL)
+                if (st->col_types[i] == TF_TYPE_NULL && !st->infer_batches)
                     st->col_types[i] = TF_TYPE_STRING;
             }
             tf_batch *final = convert_batch_types(st);
@@ -1568,6 +1694,7 @@ static int csv_flush(tf_decoder *self, tf_batch ***out, size_t *n_out, tf_side_c
             st->batch = NULL;
         }
         st->rows_buffered = 0;
+        st->batch_input_bytes = 0;
     }
 
     st->after_input_boundary = 1;
@@ -1586,6 +1713,9 @@ static void csv_decoder_destroy(tf_decoder *self) {
         }
         free(st->col_names);
         free(st->col_types);
+        cJSON_Delete(st->string_columns);
+        cJSON_Delete(st->infer_columns);
+        cJSON_Delete(st->column_nulls);
         for (size_t i = 0; i < st->n_null_literals; i++) free(st->null_literals[i]);
         free(st->null_literals);
         free(st->comment);
@@ -1599,8 +1729,51 @@ tf_decoder *tf_csv_decoder_create(const cJSON *args) {
     csv_decoder_state *st = calloc(1, sizeof(csv_decoder_state));
     if (!st) return NULL;
 
+    const cJSON *string_columns = cJSON_GetObjectItemCaseSensitive(args, "string_columns");
+    if (string_columns) {
+        const cJSON *entry = NULL;
+        if (!cJSON_IsArray(string_columns)) {
+            tf_set_last_error("csv: string_columns must be an array of names"); free(st); return NULL;
+        }
+        cJSON_ArrayForEach(entry, string_columns) {
+            if (!cJSON_IsString(entry) || !entry->valuestring[0]) {
+                tf_set_last_error("csv: string_columns must contain nonempty names"); free(st); return NULL;
+            }
+        }
+    }
+
+    const cJSON *infer_columns = cJSON_GetObjectItemCaseSensitive(args, "infer_columns");
+    if (infer_columns) {
+        const cJSON *entry = NULL;
+        if (!cJSON_IsArray(infer_columns)) {
+            tf_set_last_error("csv: infer_columns must be an array of names"); free(st); return NULL;
+        }
+        cJSON_ArrayForEach(entry, infer_columns) {
+            if (!cJSON_IsString(entry) || !entry->valuestring[0]) {
+                tf_set_last_error("csv: infer_columns must contain nonempty names"); free(st); return NULL;
+            }
+        }
+    }
+    const cJSON *column_nulls = cJSON_GetObjectItemCaseSensitive(args, "column_nulls");
+    if (column_nulls) {
+        const cJSON *column = NULL, *literal = NULL;
+        if (!cJSON_IsObject(column_nulls)) {
+            tf_set_last_error("csv: column_nulls must map column names to string arrays"); free(st); return NULL;
+        }
+        cJSON_ArrayForEach(column, column_nulls) {
+            if (!column->string[0] || !cJSON_IsArray(column)) {
+                tf_set_last_error("csv: column_nulls must map column names to string arrays"); free(st); return NULL;
+            }
+            cJSON_ArrayForEach(literal, column) {
+                if (!cJSON_IsString(literal)) {
+                    tf_set_last_error("csv: column_nulls must contain string literals"); free(st); return NULL;
+                }
+            }
+        }
+    }
     st->delimiter = ',';
     st->has_header = 1;
+    st->infer = 1;
     st->skip_repeated_header = 0;
     st->after_input_boundary = 0;
     st->batch_size = DEFAULT_BATCH_SIZE;
@@ -1651,6 +1824,31 @@ tf_decoder *tf_csv_decoder_create(const cJSON *args) {
             }
         }
 
+        int has_batch_bytes = tf_json_get_size_arg(args, "max_batch_bytes", 1, SIZE_MAX, &parsed_size, "csv");
+        if (has_batch_bytes < 0) { free(st); return NULL; }
+        if (has_batch_bytes > 0) st->max_batch_bytes = parsed_size;
+
+        cJSON *infer = cJSON_GetObjectItemCaseSensitive(args, "infer");
+        if (infer && !cJSON_IsBool(infer)) {
+            tf_set_last_error("csv: infer must be boolean"); free(st); return NULL;
+        }
+        if (infer) st->infer = cJSON_IsTrue(infer);
+        const cJSON *infer_batches = cJSON_GetObjectItemCaseSensitive(args, "infer_batches");
+        const cJSON *safe_integers = cJSON_GetObjectItemCaseSensitive(args, "safe_integers");
+        if ((infer_batches && !cJSON_IsBool(infer_batches)) || (safe_integers && !cJSON_IsBool(safe_integers))) {
+            tf_set_last_error("csv: infer_batches and safe_integers must be boolean"); free(st); return NULL;
+        }
+        st->infer_batches = cJSON_IsTrue(infer_batches);
+        st->safe_integers = cJSON_IsTrue(safe_integers);
+        cJSON *type_errors = cJSON_GetObjectItemCaseSensitive(args, "type_errors");
+        if (type_errors) {
+            if (!cJSON_IsString(type_errors) ||
+                (strcmp(type_errors->valuestring, "error") != 0 &&
+                 strcmp(type_errors->valuestring, "null") != 0)) {
+                tf_set_last_error("csv: type_errors must be error or null"); free(st); return NULL;
+            }
+            st->type_errors_fail = strcmp(type_errors->valuestring, "error") == 0;
+        }
         cJSON *strict = cJSON_GetObjectItemCaseSensitive(args, "strict");
         if (cJSON_IsBool(strict) && cJSON_IsTrue(strict))
             st->mode = CSV_MODE_STRICT;
@@ -1810,6 +2008,19 @@ tf_decoder *tf_csv_decoder_create(const cJSON *args) {
         free(st);
         return NULL;
     }
+    dec->state = st;
+    if (string_columns) {
+        st->string_columns = cJSON_Duplicate(string_columns, 1);
+        if (!st->string_columns) { csv_decoder_destroy(dec); return NULL; }
+    }
+    if (infer_columns) {
+        st->infer_columns = cJSON_Duplicate(infer_columns, 1);
+        if (!st->infer_columns) { csv_decoder_destroy(dec); return NULL; }
+    }
+    if (column_nulls) {
+        st->column_nulls = cJSON_Duplicate(column_nulls, 1);
+        if (!st->column_nulls) { csv_decoder_destroy(dec); return NULL; }
+    }
     dec->decode = csv_decode;
     dec->flush = csv_flush;
     dec->destroy = csv_decoder_destroy;
@@ -1932,6 +2143,48 @@ tf_encoder *tf_csv_encoder_create(const cJSON *args) {
     csv_encoder_state *st = calloc(1, sizeof(csv_encoder_state));
     if (!st) return NULL;
 
+    const cJSON *string_columns = cJSON_GetObjectItemCaseSensitive(args, "string_columns");
+    if (string_columns) {
+        const cJSON *entry = NULL;
+        if (!cJSON_IsArray(string_columns)) {
+            tf_set_last_error("csv: string_columns must be an array of names"); free(st); return NULL;
+        }
+        cJSON_ArrayForEach(entry, string_columns) {
+            if (!cJSON_IsString(entry) || !entry->valuestring[0]) {
+                tf_set_last_error("csv: string_columns must contain nonempty names"); free(st); return NULL;
+            }
+        }
+    }
+
+    const cJSON *infer_columns = cJSON_GetObjectItemCaseSensitive(args, "infer_columns");
+    if (infer_columns) {
+        const cJSON *entry = NULL;
+        if (!cJSON_IsArray(infer_columns)) {
+            tf_set_last_error("csv: infer_columns must be an array of names"); free(st); return NULL;
+        }
+        cJSON_ArrayForEach(entry, infer_columns) {
+            if (!cJSON_IsString(entry) || !entry->valuestring[0]) {
+                tf_set_last_error("csv: infer_columns must contain nonempty names"); free(st); return NULL;
+            }
+        }
+    }
+    const cJSON *column_nulls = cJSON_GetObjectItemCaseSensitive(args, "column_nulls");
+    if (column_nulls) {
+        const cJSON *column = NULL, *literal = NULL;
+        if (!cJSON_IsObject(column_nulls)) {
+            tf_set_last_error("csv: column_nulls must map column names to string arrays"); free(st); return NULL;
+        }
+        cJSON_ArrayForEach(column, column_nulls) {
+            if (!column->string[0] || !cJSON_IsArray(column)) {
+                tf_set_last_error("csv: column_nulls must map column names to string arrays"); free(st); return NULL;
+            }
+            cJSON_ArrayForEach(literal, column) {
+                if (!cJSON_IsString(literal)) {
+                    tf_set_last_error("csv: column_nulls must contain string literals"); free(st); return NULL;
+                }
+            }
+        }
+    }
     st->delimiter = ',';
     st->header_written = 0;
 

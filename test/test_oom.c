@@ -491,11 +491,13 @@ static void run_report_format_with_oom(void) {
     free(baseline);
 }
 
-static tf_transform_code run_fixed_transform_once(void) {
+static tf_transform_code run_fixed_transform_once(int strings) {
     const char *json = "{\"columns\":[{\"categorical\":{\"encode\":{\"categories\":[{\"t\":\"f64\",\"v\":\"0000000000000000\"},{\"t\":\"f64\",\"v\":\"4000000000000000\"},{\"t\":\"f64\",\"v\":\"4014000000000000\"}],\"op\":\"onehot\",\"sentinelLabel\":null,\"unknown\":\"all_zero\"},\"impute\":{\"allMissing\":\"error\",\"constant\":null,\"op\":\"mode\"}},\"kind\":{\"maxCategories\":null,\"op\":\"declared\",\"rule\":null,\"value\":\"categorical\"},\"numeric\":null,\"sourceId\":\"x0\"}],\"format\":\"tranfi.transform-recipe\",\"outputDtype\":\"float64\",\"policyVersion\":1,\"semanticLimits\":{\"maxOutputColumns\":65536,\"maxOutputElementsPerApply\":134217728},\"version\":1}";
+    if (strings) json = "{\"columns\":[{\"categorical\":{\"encode\":{\"categories\":\"discover\",\"op\":\"onehot\",\"sentinelLabel\":null,\"unknown\":\"all_zero\"},\"impute\":{\"allMissing\":\"error\",\"constant\":null,\"op\":\"mode\"}},\"kind\":{\"maxCategories\":null,\"op\":\"declared\",\"rule\":null,\"value\":\"categorical\"},\"numeric\":null,\"sourceId\":\"x0\"}],\"format\":\"tranfi.transform-recipe\",\"outputDtype\":\"float64\",\"policyVersion\":1,\"semanticLimits\":{\"maxOutputColumns\":65536,\"maxOutputElementsPerApply\":134217728},\"version\":1}";
+    const char *text[] = {"B", "B", "C", "A"};
     double values[] = {2, 2, 99, 5};
     tf_field_view_v1 field = {
-        .abi_version = 1, .struct_size = sizeof(field), .dtype = TF_VIEW_FLOAT64,
+        .abi_version = 1, .struct_size = sizeof(field), .dtype = strings ? TF_VIEW_UTF8 : TF_VIEW_FLOAT64,
         .id_utf8 = (const uint8_t *)"x0", .id_bytes = 2,
         .name_utf8 = (const uint8_t *)"x0", .name_bytes = 2
     };
@@ -505,7 +507,9 @@ static tf_transform_code run_fixed_transform_once(void) {
     };
     tf_column_view_v1 column = {
         .abi_version = 1, .struct_size = sizeof(column),
-        .data = values, .data_bytes = sizeof(values), .stride_bytes = sizeof(double)
+        .data = strings ? (const void *)text : (const void *)values,
+        .data_bytes = strings ? sizeof(text) : sizeof(values),
+        .stride_bytes = strings ? sizeof(char *) : sizeof(double)
     };
     tf_table_view_v1 table = {
         .abi_version = 1, .struct_size = sizeof(table), .row_count = 4,
@@ -531,7 +535,8 @@ static tf_transform_code run_fixed_transform_once(void) {
     if (code == TF_TRANSFORM_OK) {
         const double expected[] = {0,1,0, 0,1,0, 0,0,0, 0,0,1};
         assert(dense.rows == 4 && dense.columns == 3 && dense.data_bytes == sizeof(expected));
-        assert(memcmp(dense.data, expected, sizeof(expected)) == 0);
+        const double expected_text[] = {0,1,0, 0,1,0, 0,0,1, 1,0,0};
+        assert(memcmp(dense.data, strings ? expected_text : expected, sizeof(expected)) == 0);
     }
     tf_owned_dense_free(&dense);
     tf_transform_apply_destroy(&apply);
@@ -544,26 +549,27 @@ static tf_transform_code run_fixed_transform_once(void) {
     return code;
 }
 
-static void run_fixed_transform_with_oom(void) {
+static void run_fixed_transform_with_oom(int strings) {
     oom_enabled = 1;
     oom_alloc_count = 0;
     oom_fail_at = SIZE_MAX;
-    assert(run_fixed_transform_once() == TF_TRANSFORM_OK);
+    assert(run_fixed_transform_once(strings) == TF_TRANSFORM_OK);
     size_t allocations = oom_alloc_count;
     assert(allocations > 0);
     for (size_t i = 1; i <= allocations; ++i) {
         oom_fail_at = i;
         oom_alloc_count = 0;
         oom_failed = 0;
-        (void)run_fixed_transform_once();
+        (void)run_fixed_transform_once(strings);
         assert(oom_failed);
     }
     oom_enabled = 0;
-    printf("fixed_dictionary: PASS (%zu allocation failure points)\n", allocations);
+    printf("%s_dictionary: PASS (%zu allocation failure points)\n", strings ? "string" : "fixed", allocations);
 }
 
 int main(void) {
-    run_fixed_transform_with_oom();
+    run_fixed_transform_with_oom(0);
+    run_fixed_transform_with_oom(1);
     const char *people =
         "name,age,city,score,tags,x,y,color\n"
         " Alice ,30,NY,10,a|b,1,4,red\n"

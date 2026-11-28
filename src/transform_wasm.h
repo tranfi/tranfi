@@ -19,7 +19,8 @@ enum {
     TF_WASM_HANDLE_ERROR = 5,
     TF_WASM_HANDLE_OWNED_BYTES = 6,
     TF_WASM_HANDLE_OWNED_DENSE = 7,
-    TF_WASM_HANDLE_CANCEL_TOKEN = 8
+    TF_WASM_HANDLE_CANCEL_TOKEN = 8,
+    TF_WASM_HANDLE_OWNED_CSR = 9
 };
 
 typedef struct tf_wasm_field_view_v1 {
@@ -71,6 +72,12 @@ typedef struct tf_wasm_dense_info_v1 {
     uint32_t columns;
     uint32_t data_bytes;
 } tf_wasm_dense_info_v1;
+
+typedef struct tf_wasm_csr_info_v1 {
+    uint32_t abi_version, struct_size, dtype, flags;
+    uint32_t rows, columns, nnz;
+    uint32_t data_bytes, indices_bytes, indptr_bytes;
+} tf_wasm_csr_info_v1;
 
 typedef struct tf_wasm_schema_field_info_v1 {
     uint32_t abi_version;
@@ -131,6 +138,15 @@ uint32_t tf_wasm_transform_apply_create(
 uint32_t tf_wasm_transform_apply_run(
     uint32_t apply_handle, uint32_t table_offset,
     uint32_t out_handle_offset, uint32_t out_error_offset);
+
+uint32_t tf_wasm_transform_apply_run_csr(
+    uint32_t apply_handle, uint32_t table_offset,
+    uint32_t out_handle_offset, uint32_t out_error_offset);
+uint32_t tf_wasm_transform_owned_csr_info(uint32_t handle, uint32_t out_info_offset);
+/* array_kind: 0 values, 1 column indices, 2 row pointers. */
+uint32_t tf_wasm_transform_owned_csr_copy(
+    uint32_t handle, uint32_t array_kind, uint32_t destination_offset,
+    uint32_t destination_capacity);
 
 uint32_t tf_wasm_transform_error_code(
     uint32_t error_handle, uint32_t out_code_offset);

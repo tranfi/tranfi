@@ -915,11 +915,29 @@ cJSON *tf_audit_cell_to_json(const tf_batch *b, size_t row, size_t col, const tf
     }
     switch (b->col_types[col]) {
         case TF_TYPE_BOOL: return cJSON_CreateBool(tf_batch_get_bool(b, row, col));
-        case TF_TYPE_INT64: return cJSON_CreateNumber((double)tf_batch_get_int64(b, row, col));
+        case TF_TYPE_INT64: {
+            int64_t value = tf_batch_get_int64(b, row, col);
+            /* JSON consumers cannot recover int64 values rounded to double. */
+            if (value >= -9007199254740991LL && value <= 9007199254740991LL)
+                return cJSON_CreateNumber((double)value);
+            char raw[32];
+            const char *text = NULL;
+            if (tf_batch_format_cell_as_string(b, row, col, TF_CELL_STRING_ROUNDTRIP,
+                                               raw, sizeof(raw), &text) != TF_OK) return NULL;
+            return audit_string_json(opts, name, text);
+        }
         case TF_TYPE_FLOAT64: return cJSON_CreateNumber(tf_batch_get_float64(b, row, col));
         case TF_TYPE_STRING: return audit_string_json(opts, name, tf_batch_get_string(b, row, col));
-        case TF_TYPE_DATE: return cJSON_CreateNumber((double)tf_batch_get_date(b, row, col));
-        case TF_TYPE_TIMESTAMP: return cJSON_CreateNumber((double)tf_batch_get_timestamp(b, row, col));
+        case TF_TYPE_DATE:
+        case TF_TYPE_TIMESTAMP: {
+            /* Side-channel rows use the encoder's date representation, not
+             * storage units that lose their meaning once type metadata is gone. */
+            char raw[40];
+            const char *text = NULL;
+            if (tf_batch_format_cell_as_string(b, row, col, TF_CELL_STRING_ROUNDTRIP,
+                                               raw, sizeof(raw), &text) != TF_OK) return NULL;
+            return audit_string_json(opts, name, text);
+        }
         default: return cJSON_CreateNull();
     }
 }

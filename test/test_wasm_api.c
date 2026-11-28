@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "transform.h"
+#include "tranfi.h"
 #include "transform_wasm.h"
 
 int wasm_pipeline_create(const char *json, int len);
@@ -982,9 +983,53 @@ static void test_prepared_transform_raw_wasm_inference(void) {
     printf("  %-42s PASS\n", "prepared-transform raw kind inference");
 }
 
+static int column_policy_sink(const tf_batch *batch, void *user) {
+    size_t *rows = user;
+    assert(tf_batch_num_rows(batch) == 1); /* byte target, not the 1024-row default */
+    assert(tf_batch_col_type(batch, 0) == TF_TYPE_FLOAT64);
+    assert(tf_batch_col_type(batch, 1) == TF_TYPE_STRING);
+    if (*rows == 0) {
+        assert(tf_batch_get_float64(batch, 0, 0) == 2.5);
+        assert(strcmp(tf_batch_get_string(batch, 0, 1), "001") == 0);
+    } else {
+        assert(tf_batch_is_null(batch, 0, 0));
+        assert(strcmp(tf_batch_get_string(batch, 0, 1), "NA") == 0);
+    }
+    *rows += tf_batch_num_rows(batch);
+    return TF_OK;
+}
+
+static void test_column_reader_policies(void) {
+    const char *plan = "{\"steps\":[{\"op\":\"codec.csv.decode\",\"args\":{"
+        "\"infer_columns\":[\"x\"],\"string_columns\":[\"label\"],"
+        "\"column_nulls\":{\"x\":[\"NA\"]},\"nulls\":[],\"max_batch_bytes\":4}},"
+        "{\"op\":\"codec.csv.encode\"}]}";
+    tf_pipeline *p = tf_pipeline_create(plan, strlen(plan));
+    assert(p != NULL);
+    size_t rows = 0;
+    assert(tf_pipeline_set_batch_sink(p, column_policy_sink, &rows) == TF_OK);
+    assert(tf_pipeline_set_encode_output(p, 0) == TF_OK);
+    const char *csv = "x,label\n2.5,001\nNA,NA\n";
+    assert(tf_pipeline_push(p, (const uint8_t *)csv, strlen(csv)) == TF_OK);
+    assert(rows == 2);
+    assert(tf_pipeline_finish(p) == TF_OK);
+    uint8_t output[1];
+    assert(tf_pipeline_pull(p, TF_CHAN_MAIN, output, sizeof(output)) == 0);
+    tf_pipeline_free(p);
+    const char *invalid[] = {"\"string_columns\":[1]", "\"infer_columns\":false",
+        "\"column_nulls\":{\"x\":[1]}", "\"max_batch_bytes\":-1"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        char json[256];
+        snprintf(json, sizeof(json), "{\"steps\":[{\"op\":\"codec.csv.decode\",\"args\":{%s}},{\"op\":\"codec.csv.encode\"}]}", invalid[i]);
+        assert(tf_pipeline_create(json, strlen(json)) == NULL);
+    }
+    printf("  %-42s PASS\n", "column reader policies and byte batches");
+}
+
 int main(void) {
     printf("Tranfi WASM ABI Tests\n");
     printf("=====================\n");
+    test_column_reader_policies();
     test_wasm_signed_lengths_and_null_buffers();
     test_wasm_sql_error_propagation();
     test_prepared_transform_raw_wasm_abi();

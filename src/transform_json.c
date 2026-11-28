@@ -1149,6 +1149,21 @@ static tf_transform_code runtime_span_equal(
     return TF_TRANSFORM_OK;
 }
 
+static const char *parse_category_text(const cJSON *value) {
+    static const char *const keys[] = {"t", "v"};
+    const cJSON *text = required_item(value, "v");
+    return exact_keys(value, keys, 2) && json_string_equals(required_item(value, "t"), "str")
+        && cJSON_IsString(text) ? text->valuestring : NULL;
+}
+
+static char *retain_category_text(const char *text, tf_transform_resource_ledger *ledger,
+                                 tf_transform_error **error) {
+    size_t bytes = strlen(text) + 1;
+    char *copy = tf_transform_resource_malloc(ledger, bytes, error);
+    if (copy) memcpy(copy, text, bytes);
+    return copy;
+}
+
 static int parse_tagged_bits(
     const cJSON *value, uint64_t *out, uint32_t *dtype) {
     static const char *const keys[] = {"t", "v"};
@@ -1243,6 +1258,11 @@ static int parse_numeric_recipe_branch(
     } else if (json_string_equals(op, "minmax")) {
         if (!cJSON_IsNull(required_item(normalize, "ddof"))) return 0;
         out->normalize = TF_TRANSFORM_NORMALIZE_MINMAX;
+    } else if (json_string_equals(op, "robust")
+               || json_string_equals(op, "robust_smooth")) {
+        if (!cJSON_IsNull(required_item(normalize, "ddof"))) return 0;
+        out->normalize = json_string_equals(op, "robust")
+            ? TF_TRANSFORM_NORMALIZE_ROBUST : TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH;
     } else if (json_string_equals(op, "standard")) {
         uint64_t ddof;
         if (!safe_uint64(required_item(normalize, "ddof"), &ddof) || ddof > 1)
@@ -1304,10 +1324,12 @@ static int parse_categorical_recipe_branch(
             out->categorical_unknown = TF_TRANSFORM_UNKNOWN_SENTINEL;
             out->categorical_has_sentinel_label = 1;
         } else return 0;
-    } else if (json_string_equals(required_item(encode, "op"), "onehot")) {
+    } else if (json_string_equals(required_item(encode, "op"), "onehot")
+               || json_string_equals(required_item(encode, "op"), "onehot_binary")) {
         const cJSON *unknown = required_item(encode, "unknown");
         if (!cJSON_IsNull(required_item(encode, "sentinelLabel"))) return 0;
-        out->categorical_encode = TF_TRANSFORM_ENCODE_ONEHOT;
+        out->categorical_encode = json_string_equals(required_item(encode, "op"), "onehot")
+            ? TF_TRANSFORM_ENCODE_ONEHOT : TF_TRANSFORM_ENCODE_ONEHOT_BINARY;
         if (json_string_equals(unknown, "error"))
             out->categorical_unknown = TF_TRANSFORM_UNKNOWN_ERROR;
         else if (json_string_equals(unknown, "all_zero"))
@@ -1344,7 +1366,7 @@ static tf_transform_code parse_fixed_categories(
     dtype = json_string_equals(required_item(categories->child, "t"), "f32")
         ? TF_VIEW_FLOAT32 : TF_VIEW_FLOAT64;
     cJSON_ArrayForEach(entry, categories) {
-        uint64_t bits;
+        uint64_t bits = 0;
         if (count % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
             code = tf_transform_poll_cancel(runtime, error);
             if (code != TF_TRANSFORM_OK) return code;
@@ -1710,6 +1732,17 @@ static int transfer_array_item(cJSON *array, cJSON **item) {
     return 1;
 }
 
+static cJSON *tagged_text(const char *text) {
+    cJSON *value = cJSON_CreateObject();
+    if (!value) return NULL;
+    if (!text || !add_item(value, "t", json_string("str"))
+        || !add_item(value, "v", json_string(text))) {
+        cJSON_Delete(value);
+        return NULL;
+    }
+    return value;
+}
+
 static cJSON *tagged_bits(uint64_t raw, uint32_t dtype) {
     static const char hex[] = "0123456789abcdef";
     cJSON *object = cJSON_CreateObject();
@@ -1834,7 +1867,7 @@ static int build_budget_schema(
             } else {
                 if (!build_budget_tagged(
                         budget, "category",
-                        field->category_dtype == TF_VIEW_FLOAT32 ? 8 : 16)) return 0;
+                        field->category_dtype == TF_VIEW_UTF8 ? strlen(field->category_text) : field->category_dtype == TF_VIEW_FLOAT32 ? 8 : 16)) return 0;
             }
         }
         if (!build_budget_string_property(budget, "dtype", 7)
@@ -1845,7 +1878,7 @@ static int build_budget_schema(
         if (schema->is_output
             && (!build_budget_string_property(
                     budget, "role",
-                    field->role == TF_TRANSFORM_ROLE_ONEHOT ? 6 : 5)
+                    (field->role == TF_TRANSFORM_ROLE_ONEHOT || field->role == TF_TRANSFORM_ROLE_BINARY) ? 6 : 5)
                 || !build_budget_string_property(
                     budget, "sourceId", (uint64_t)field->source_id_len))) return 0;
     }
@@ -1859,7 +1892,9 @@ static int build_budget_numeric_recipe_branch(
         : column->impute == TF_TRANSFORM_IMPUTE_MEDIAN ? 6 : 4;
     uint64_t normalize_bytes
         = column->normalize == TF_TRANSFORM_NORMALIZE_STANDARD ? 8
-        : column->normalize == TF_TRANSFORM_NORMALIZE_MINMAX ? 6 : 4;
+        : column->normalize == TF_TRANSFORM_NORMALIZE_MINMAX ? 6
+        : column->normalize == TF_TRANSFORM_NORMALIZE_ROBUST ? 6
+        : column->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH ? 13 : 4;
     if (!build_budget_child(budget, "numeric")
         || !build_budget_object(budget, 2)
         || !build_budget_child(budget, "impute")
@@ -1903,7 +1938,8 @@ static int build_budget_categorical_recipe_branch(
     if (!build_budget_string_property(
             budget, "op",
             column->categorical_encode == TF_TRANSFORM_ENCODE_LABEL ? 5
-            : column->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT ? 6 : 4)
+            : column->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT_BINARY ? 13
+            : tf_transform_is_onehot(column->categorical_encode) ? 6 : 4)
         || !build_budget_primitive(budget, "sentinelLabel")) return 0;
     if (column->categorical_unknown == TF_TRANSFORM_UNKNOWN_NONE) {
         if (!build_budget_primitive(budget, "unknown")) return 0;
@@ -1988,13 +2024,14 @@ static int build_budget_step(
         for (size_t i = 0; i < state->category_count; ++i)
             if (!build_budget_object(budget, 2)
                 || !build_budget_string_property(budget, "t", 3)
-                || !build_budget_string_property(budget, "v", digits)) return 0;
+                || !build_budget_string_property(budget, "v", state->source_dtype == TF_VIEW_UTF8 ? strlen(state->categories[i].text) : digits)) return 0;
         if (!build_budget_child(budget, "encode")
             || !build_budget_object(budget, 4)
             || !build_budget_string_property(
                 budget, "op",
                 state->encode == TF_TRANSFORM_ENCODE_LABEL ? 5
-                : state->encode == TF_TRANSFORM_ENCODE_ONEHOT ? 6 : 4)
+                : state->encode == TF_TRANSFORM_ENCODE_ONEHOT_BINARY ? 13
+                : tf_transform_is_onehot(state->encode) ? 6 : 4)
             || !build_budget_primitive(budget, "otherOrdinal")
             || !build_budget_primitive(budget, "sentinelLabel")) return 0;
         if (state->unknown == TF_TRANSFORM_UNKNOWN_NONE) {
@@ -2012,7 +2049,7 @@ static int build_budget_step(
                 || !build_budget_primitive(budget, "value")) return 0;
         } else if (!build_budget_string_property(budget, "allMissing", 5)
             || !build_budget_string_property(budget, "op", 4)
-            || !build_budget_tagged(budget, "value", digits)) return 0;
+            || !build_budget_tagged(budget, "value", state->source_dtype == TF_VIEW_UTF8 ? strlen(state->impute_text) : digits)) return 0;
         if (!build_budget_string_property(budget, "kind", 11)
             || !build_budget_primitive(budget, "numeric")
             || !build_budget_string_property(
@@ -2043,7 +2080,8 @@ static int build_budget_step(
             || !build_budget_object(budget, 5)
             || !build_budget_primitive(budget, "ddof")
             || !build_budget_tagged(budget, "location", 16)
-            || !build_budget_string_property(budget, "op", 8)
+            || !build_budget_string_property(budget, "op",
+                recipe->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH ? 13 : 8)
             || !build_budget_tagged(budget, "scale", 16)
             || !build_budget_string_property(
                 budget, "sourceId", (uint64_t)recipe->source_id_len)
@@ -2240,7 +2278,9 @@ static cJSON *recipe_numeric_branch_to_json(
     } else if (!add_item(normalize, "ddof", json_null())) goto fail;
     normalize_name = column->normalize == TF_TRANSFORM_NORMALIZE_NONE ? "none"
         : column->normalize == TF_TRANSFORM_NORMALIZE_STANDARD
-            ? "standard" : "minmax";
+            ? "standard" : column->normalize == TF_TRANSFORM_NORMALIZE_ROBUST
+                ? "robust" : column->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH
+                    ? "robust_smooth" : "minmax";
     if (!add_item(normalize, "op", json_string(normalize_name))
         || !transfer_item(numeric, "normalize", &normalize)) goto fail;
     return numeric;
@@ -2287,8 +2327,9 @@ static cJSON *recipe_categorical_branch_to_json(
         || !add_item(encode, "categories", recipe_categories_to_json(column))
         || !add_item(encode, "op", json_string(
             column->categorical_encode == TF_TRANSFORM_ENCODE_LABEL ? "label"
-            : column->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT
-                ? "onehot" : "none"))
+            : column->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT_BINARY
+                ? "onehot_binary" : tf_transform_is_onehot(column->categorical_encode)
+                    ? "onehot" : "none"))
         || !transfer_item(encode, "sentinelLabel", &sentinel)
         || !transfer_item(encode, "unknown", &unknown)
         || !transfer_item(categorical, "encode", &encode)
@@ -2395,21 +2436,23 @@ cJSON *tf_transform_schema_to_json(const tf_transform_schema *schema) {
                     cJSON_Delete(category);
                     category = NULL;
                 }
-            } else category = tagged_bits(
-                field->category_bits, field->category_dtype);
+            } else category = field->category_dtype == TF_VIEW_UTF8
+                ? tagged_text(field->category_text)
+                : tagged_bits(field->category_bits, field->category_dtype);
             if (!category || !transfer_item(entry, "category", &category)) {
                 cJSON_Delete(category);
                 goto entry_fail;
             }
         }
         if (!add_item(entry, "dtype", json_string(
-                field->dtype == TF_VIEW_FLOAT32 ? "float32" : "float64"))
+                field->dtype == TF_VIEW_UTF8 ? "utf8" : field->dtype == TF_VIEW_FLOAT32 ? "float32" : "float64"))
             || !add_item(entry, "id", json_string(field->id))
             || !add_item(entry, "name", json_string(field->name))) goto entry_fail;
         if (schema->is_output
             && (!add_item(entry, "role", json_string(
                     field->role == TF_TRANSFORM_ROLE_LABEL ? "label"
-                    : field->role == TF_TRANSFORM_ROLE_ONEHOT ? "onehot" : "value"))
+                    : field->role == TF_TRANSFORM_ROLE_ONEHOT ? "onehot"
+                    : field->role == TF_TRANSFORM_ROLE_BINARY ? "binary" : "value"))
                 || !add_item(entry, "sourceId", json_string(field->source_id))))
             goto entry_fail;
         if (!transfer_array_item(array, &entry)) goto entry_fail;
@@ -2530,6 +2573,8 @@ static const char *impute_op_name(tf_transform_impute_op op) {
 static const char *normalize_op_name(tf_transform_normalize_op op) {
     if (op == TF_TRANSFORM_NORMALIZE_NONE) return "none";
     if (op == TF_TRANSFORM_NORMALIZE_STANDARD) return "standard";
+    if (op == TF_TRANSFORM_NORMALIZE_ROBUST) return "robust";
+    if (op == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH) return "robust_smooth";
     return "minmax";
 }
 
@@ -2603,13 +2648,14 @@ static cJSON *categorical_step_to_json(
                     ? "zero" : "error");
     cJSON *impute_value
         = state->has_impute_value
-            ? tagged_bits(state->impute_bits, state->source_dtype) : json_null();
+            ? (state->source_dtype == TF_VIEW_UTF8 ? tagged_text(state->impute_text)
+                : tagged_bits(state->impute_bits, state->source_dtype)) : json_null();
     if (!step || !categorical || !categories || !encode || !impute
         || !other_ordinal || !sentinel || !unknown
         || !impute_all_missing || !impute_value) goto fail;
     for (size_t i = 0; i < state->category_count; ++i) {
-        cJSON *tagged = tagged_bits(
-            state->categories[i].bits, state->source_dtype);
+        cJSON *tagged = state->source_dtype == TF_VIEW_UTF8 ? tagged_text(state->categories[i].text)
+            : tagged_bits(state->categories[i].bits, state->source_dtype);
         if (!tagged || !transfer_array_item(categories, &tagged)) {
             cJSON_Delete(tagged);
             goto fail;
@@ -2618,7 +2664,8 @@ static cJSON *categorical_step_to_json(
     if (!transfer_item(categorical, "categories", &categories)
         || !add_item(encode, "op", json_string(
             state->encode == TF_TRANSFORM_ENCODE_LABEL ? "label"
-            : state->encode == TF_TRANSFORM_ENCODE_ONEHOT ? "onehot" : "none"))
+            : state->encode == TF_TRANSFORM_ENCODE_ONEHOT_BINARY ? "onehot_binary"
+            : tf_transform_is_onehot(state->encode) ? "onehot" : "none"))
         || !transfer_item(encode, "otherOrdinal", &other_ordinal)
         || !transfer_item(encode, "sentinelLabel", &sentinel)
         || !transfer_item(encode, "unknown", &unknown)
@@ -2780,7 +2827,7 @@ static tf_transform_code parse_schema_json(
         id = required_item(entry, "id");
         name = required_item(entry, "name");
         if ((!json_string_equals(dtype, "float32")
-             && !json_string_equals(dtype, "float64"))
+             && !json_string_equals(dtype, "float64") && !json_string_equals(dtype, "utf8"))
             || !cJSON_IsString(id) || !id->valuestring
             || !cJSON_IsString(name) || !name->valuestring) {
             code = tf_transform_set_error(
@@ -2808,7 +2855,8 @@ static tf_transform_code parse_schema_json(
             if (code != TF_TRANSFORM_OK) goto done;
             if ((!json_string_equals(role, "value")
                  && !json_string_equals(role, "label")
-                 && !json_string_equals(role, "onehot"))
+                 && !json_string_equals(role, "onehot")
+                 && !json_string_equals(role, "binary"))
                 || !cJSON_IsString(source_id) || !source_id->valuestring
                 || !json_string_equals(dtype, "float64")) {
                 code = tf_transform_set_error(
@@ -2816,9 +2864,10 @@ static tf_transform_code parse_schema_json(
                     "output schema metadata is invalid");
                 goto done;
             }
-            if (json_string_equals(role, "onehot")) {
+            if (json_string_equals(role, "onehot") || json_string_equals(role, "binary")) {
                 if (!parse_tagged_bits(
                         category, &category_bits, &category_dtype)
+                    && !parse_category_text(category)
                     && !(exact_keys(category, other_keys, 1)
                          && json_string_equals(
                              required_item(category, "t"), "other"))) {
@@ -2836,8 +2885,8 @@ static tf_transform_code parse_schema_json(
         }
         fields[i].abi_version = 1;
         fields[i].struct_size = (uint32_t)sizeof(fields[i]);
-        fields[i].dtype = json_string_equals(dtype, "float32")
-            ? TF_VIEW_FLOAT32 : TF_VIEW_FLOAT64;
+        fields[i].dtype = json_string_equals(dtype, "utf8") ? TF_VIEW_UTF8
+            : json_string_equals(dtype, "float32") ? TF_VIEW_FLOAT32 : TF_VIEW_FLOAT64;
         if (!is_output) {
             code = runtime_cstring_length(
                 id->valuestring, (size_t)runtime->limits.max_string_bytes,
@@ -2900,8 +2949,11 @@ static tf_transform_code parse_schema_json(
                 out->fields[i].role = TF_TRANSFORM_ROLE_LABEL;
             else if (json_string_equals(role, "onehot"))
                 out->fields[i].role = TF_TRANSFORM_ROLE_ONEHOT;
+            else if (json_string_equals(role, "binary"))
+                out->fields[i].role = TF_TRANSFORM_ROLE_BINARY;
             else out->fields[i].role = TF_TRANSFORM_ROLE_VALUE;
-            if (out->fields[i].role == TF_TRANSFORM_ROLE_ONEHOT) {
+            if (out->fields[i].role == TF_TRANSFORM_ROLE_ONEHOT
+                || out->fields[i].role == TF_TRANSFORM_ROLE_BINARY) {
                 uint64_t bits = 0;
                 uint32_t category_dtype = 0;
                 if (parse_tagged_bits(category, &bits, &category_dtype)) {
@@ -2909,6 +2961,11 @@ static tf_transform_code parse_schema_json(
                         = TF_TRANSFORM_SCHEMA_CATEGORY_VALUE;
                     out->fields[i].category_dtype = category_dtype;
                     out->fields[i].category_bits = bits;
+                } else if (parse_category_text(category)) {
+                    out->fields[i].category_kind = TF_TRANSFORM_SCHEMA_CATEGORY_VALUE;
+                    out->fields[i].category_dtype = TF_VIEW_UTF8;
+                    out->fields[i].category_text = retain_category_text(parse_category_text(category), ledger, error);
+                    if (!out->fields[i].category_text) { code = ledger->last_code; break; }
                 } else if (exact_keys(category, other_keys, 1)
                            && json_string_equals(
                                required_item(category, "t"), "other")) {
@@ -3079,7 +3136,9 @@ static tf_transform_code parse_numeric_step(
                               normalize_op_name(recipe->normalize))
         || !tagged_f64(required_item(normalize, "location"), &location)
         || !tagged_f64(required_item(normalize, "scale"), &scale)
-        || scale <= 0.0) goto corrupt;
+        || scale < 0.0
+        || (scale == 0.0 && recipe->normalize != TF_TRANSFORM_NORMALIZE_ROBUST
+            && recipe->normalize != TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH)) goto corrupt;
     ddof = required_item(normalize, "ddof");
     if (recipe->normalize == TF_TRANSFORM_NORMALIZE_STANDARD) {
         if (!safe_uint64(ddof, &parsed_ddof)
@@ -3126,9 +3185,10 @@ static tf_transform_code parse_categorical_step(
     size_t count = 0;
     size_t bytes = 0;
     uint64_t state_version;
-    uint64_t mode_bits;
+    uint64_t mode_bits = 0; /* UTF-8 state has no numeric imputation bits. */
     uint64_t other_ordinal = 0;
     uint64_t previous_category_bits = 0;
+    const char *previous_text = NULL;
     int64_t sentinel_label = 0;
     int empty_categories_allowed = 0;
     int source_equal = 0;
@@ -3203,8 +3263,9 @@ static tf_transform_code parse_categorical_step(
                 || !json_string_equals(required_item(encode, "unknown"), "other"))
                 goto corrupt;
         } else goto corrupt;
-    } else if (recipe->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT) {
-        if (!json_string_equals(required_item(encode, "op"), "onehot")
+    } else if (tf_transform_is_onehot(recipe->categorical_encode)) {
+        if (!json_string_equals(required_item(encode, "op"),
+                recipe->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT_BINARY ? "onehot_binary" : "onehot")
             || !cJSON_IsNull(required_item(encode, "sentinelLabel")))
             goto corrupt;
         if (recipe->categorical_unknown == TF_TRANSFORM_UNKNOWN_ERROR) {
@@ -3225,12 +3286,16 @@ static tf_transform_code parse_categorical_step(
         } else goto corrupt;
     } else goto corrupt;
     cJSON_ArrayForEach(entry, categories) {
-        uint64_t bits;
+        uint64_t bits = 0; /* UTF-8 categories use text, not numeric bits. */
         if (count % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
             code = tf_transform_poll_cancel(runtime, error);
             if (code != TF_TRANSFORM_OK) return code;
         }
-        if (!tagged_category_bits(entry, source_dtype, &bits)
+        if (source_dtype == TF_VIEW_UTF8) {
+            const char *text = parse_category_text(entry);
+            if (!text || (previous_text && strcmp(previous_text, text) >= 0)) goto corrupt;
+            previous_text = text;
+        } else if (!tagged_category_bits(entry, source_dtype, &bits)
             || (recipe->kind == TF_TRANSFORM_KIND_INFER
                 && !category_bits_are_integer(bits, source_dtype))
             || (count != 0 && tf_transform_category_compare(
@@ -3265,7 +3330,7 @@ static tf_transform_code parse_categorical_step(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
             "categorical plan state exceeds category limits");
     if ((recipe->categorical_encode == TF_TRANSFORM_ENCODE_LABEL
-         || recipe->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT)
+         || tf_transform_is_onehot(recipe->categorical_encode))
         && (uint64_t)count > (uint64_t)TF_TRANSFORM_MAX_SAFE_INTEGER_V1)
         return tf_transform_set_error(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
@@ -3294,6 +3359,13 @@ static tf_transform_code parse_categorical_step(
             code = tf_transform_poll_cancel(runtime, error);
             if (code != TF_TRANSFORM_OK) goto failed;
         }
+        if (source_dtype == TF_VIEW_UTF8) {
+            const char *text = parse_category_text(entry);
+            if (!text) goto corrupt_allocated;
+            out->categories[i].text = retain_category_text(text, ledger, error);
+            if (!out->categories[i].text) { code = ledger->last_code; goto failed; }
+            continue;
+        }
         if (!tagged_category_bits(entry, source_dtype, &bits)
             || (recipe->kind == TF_TRANSFORM_KIND_INFER
                 && !category_bits_are_integer(bits, source_dtype))
@@ -3317,15 +3389,18 @@ static tf_transform_code parse_categorical_step(
         out->has_other_ordinal = 1;
     }
     if (out->impute == TF_TRANSFORM_CATEGORICAL_IMPUTE_MODE) {
-        if (!tagged_category_bits(
+        const char *mode_text = parse_category_text(required_item(impute, "value"));
+        if (source_dtype == TF_VIEW_UTF8 ? !mode_text : !tagged_category_bits(
                 required_item(impute, "value"), source_dtype, &mode_bits))
             goto corrupt_allocated;
         out->impute_bits = mode_bits;
         out->has_impute_value = 1;
         {
             size_t mode_ordinal = 0;
-            code = tf_transform_category_lookup(
-                out, mode_bits, runtime, &mode_ordinal, &mode_known, error);
+            code = source_dtype == TF_VIEW_UTF8
+                ? tf_transform_category_lookup_text(out, mode_text, runtime, &mode_ordinal, &mode_known, error)
+                : tf_transform_category_lookup(out, mode_bits, runtime, &mode_ordinal, &mode_known, error);
+            if (mode_known) out->impute_text = out->categories[mode_ordinal].text;
         }
         if (code != TF_TRANSFORM_OK) goto failed;
         if (!mode_known) goto corrupt_allocated;
@@ -3628,13 +3703,21 @@ tf_transform_code tf_transform_plan_from_json(
                         "categorical plan categories are invalid");
                     goto done;
                 }
+                const char *previous_text = NULL;
                 cJSON_ArrayForEach(category, categories) {
-                    uint64_t bits;
+                    uint64_t bits = 0;
                     if (count % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
                         code = tf_transform_poll_cancel(runtime, error);
                         if (code != TF_TRANSFORM_OK) goto done;
                     }
-                    if (!tagged_category_bits(
+                    if (plan->input_schema.fields[i].dtype == TF_VIEW_UTF8) {
+                        const char *text = parse_category_text(category);
+                        if (!text || (previous_text && strcmp(previous_text, text) >= 0)) {
+                            code = tf_transform_set_error(error, TF_TRANSFORM_CORRUPT_PLAN, "invalid string dictionary");
+                            goto done;
+                        }
+                        previous_text = text;
+                    } else if (!tagged_category_bits(
                             category, plan->input_schema.fields[i].dtype, &bits)
                         || (column->kind == TF_TRANSFORM_KIND_INFER
                             && !category_bits_are_integer(
@@ -3683,8 +3766,9 @@ tf_transform_code tf_transform_plan_from_json(
                     goto done;
                 }
                 preflight_total_categories += (uint64_t)count;
-                if (column->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT) {
-                    width = (uint64_t)count;
+                if (tf_transform_is_onehot(column->categorical_encode)) {
+                    width = column->categorical_unknown == TF_TRANSFORM_UNKNOWN_OTHER ? (uint64_t)count
+                        : tf_transform_encoded_width(column->categorical_encode, (uint64_t)count, 0);
                     if (column->categorical_unknown
                             == TF_TRANSFORM_UNKNOWN_OTHER) {
                         if (width == UINT64_MAX) {

@@ -1,4 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
 #include "transform_internal.h"
+#include "utf8.h"
 
 #include <float.h>
 #include <limits.h>
@@ -44,49 +46,16 @@ static int valid_utf8_common(
     if (runtime && tf_transform_poll_cancel(runtime, error) != TF_TRANSFORM_OK)
         return -1;
     while (i < len) {
-        uint8_t c = data[i++];
-        uint32_t code;
-        size_t needed;
-        if (++since_poll >= TF_TRANSFORM_CANCEL_BYTES_V1) {
+        size_t width = tf_utf8_scalar_bytes(data + i, len - i);
+        if (!width) return 0;
+        i += width;
+        since_poll += width;
+        if (since_poll >= TF_TRANSFORM_CANCEL_BYTES_V1) {
             if (runtime
                 && tf_transform_poll_cancel(runtime, error) != TF_TRANSFORM_OK)
                 return -1;
             since_poll = 0;
         }
-        if (c <= 0x7f) {
-            if (c == 0) return 0;
-            continue;
-        }
-        if (c >= 0xc2 && c <= 0xdf) {
-            code = (uint32_t)(c & 0x1f);
-            needed = 1;
-        } else if (c >= 0xe0 && c <= 0xef) {
-            code = (uint32_t)(c & 0x0f);
-            needed = 2;
-        } else if (c >= 0xf0 && c <= 0xf4) {
-            code = (uint32_t)(c & 0x07);
-            needed = 3;
-        } else {
-            return 0;
-        }
-        if (needed > len - i) return 0;
-        for (size_t j = 0; j < needed; ++j) {
-            uint8_t next = data[i++];
-            if (++since_poll >= TF_TRANSFORM_CANCEL_BYTES_V1) {
-                if (runtime
-                    && tf_transform_poll_cancel(runtime, error)
-                        != TF_TRANSFORM_OK)
-                    return -1;
-                since_poll = 0;
-            }
-            if ((next & 0xc0) != 0x80) return 0;
-            code = (code << 6) | (uint32_t)(next & 0x3f);
-        }
-        if ((needed == 1 && code < 0x80)
-            || (needed == 2 && code < 0x800)
-            || (needed == 3 && code < 0x10000)
-            || code > 0x10ffff
-            || (code >= 0xd800 && code <= 0xdfff)) return 0;
     }
     if (runtime && tf_transform_poll_cancel(runtime, error) != TF_TRANSFORM_OK)
         return -1;
@@ -456,6 +425,7 @@ void tf_transform_schema_clear(tf_transform_schema *schema) {
         free(schema->fields[i].id);
         free(schema->fields[i].name);
         free(schema->fields[i].source_id);
+        free(schema->fields[i].category_text);
     }
     free(schema->fields);
     memset(schema, 0, sizeof(*schema));
@@ -676,7 +646,8 @@ static tf_transform_code schema_copy_common(
         }
         if (field->abi_version != 1 || field->struct_size != sizeof(*field)
             || field->flags != 0
-            || (field->dtype != TF_VIEW_FLOAT32 && field->dtype != TF_VIEW_FLOAT64)
+            || (field->dtype != TF_VIEW_FLOAT32 && field->dtype != TF_VIEW_FLOAT64
+                && field->dtype != TF_VIEW_UTF8)
             || !field->id_utf8 || field->id_bytes == 0
             || !field->name_utf8 || field->name_bytes == 0
             || field->id_bytes > limits->max_string_bytes
@@ -839,6 +810,13 @@ static tf_transform_code schema_clone_common(
         result.fields[i].category_kind = source->fields[i].category_kind;
         result.fields[i].category_dtype = source->fields[i].category_dtype;
         result.fields[i].category_bits = source->fields[i].category_bits;
+        if (source->fields[i].category_text) {
+            result.fields[i].category_text = strdup(source->fields[i].category_text);
+            if (!result.fields[i].category_text) {
+                tf_transform_schema_clear(&result);
+                return tf_transform_set_error(error, TF_TRANSFORM_ALLOCATION, "category clone failed");
+            }
+        }
         if (runtime) {
             code = tf_transform_poll_cancel(runtime, error);
             if (code != TF_TRANSFORM_OK) {
@@ -1205,35 +1183,32 @@ static tf_transform_code output_column_width(
         recipe, analyzer, states, index, &resolved_kind, error);
     if (code != TF_TRANSFORM_OK) return code;
     if (resolved_kind != TF_TRANSFORM_KIND_CATEGORICAL
-        || column->categorical_encode != TF_TRANSFORM_ENCODE_ONEHOT) {
+        || !tf_transform_is_onehot(column->categorical_encode)) {
         *width = 1;
         return TF_TRANSFORM_OK;
     }
     if (states) {
         const tf_transform_column_state *state = &states[index];
         if (state->kind != TF_TRANSFORM_KIND_CATEGORICAL
-            || state->value.categorical.encode != TF_TRANSFORM_ENCODE_ONEHOT
+            || !tf_transform_is_onehot(state->value.categorical.encode)
             || state->value.categorical.category_count == 0)
             return tf_transform_set_error(
                 error, TF_TRANSFORM_INTERNAL,
                 "one-hot learned state is unavailable");
-        *width = (uint64_t)state->value.categorical.category_count
-            + (state->value.categorical.has_other_ordinal ? 1u : 0u);
+        *width = tf_transform_encoded_width(column->categorical_encode,
+            (uint64_t)state->value.categorical.category_count,
+            state->value.categorical.has_other_ordinal);
         return TF_TRANSFORM_OK;
     }
     if (analyzer) {
         uint64_t resident = 0;
         uint64_t allocations = 0;
         code = tf_transform_category_plan_requirements(
-            analyzer, index, &resident, &allocations, error);
+            analyzer, index, &resident, &allocations, width, error);
         (void)allocations;
         if (code != TF_TRANSFORM_OK) return code;
-        if (resident == 0
-            || resident % sizeof(tf_transform_category_value) != 0)
-            return tf_transform_set_error(
-                error, TF_TRANSFORM_INTERNAL,
-                "one-hot category requirement count is invalid");
-        *width = resident / sizeof(tf_transform_category_value);
+        if (column->categorical_unknown != TF_TRANSFORM_UNKNOWN_OTHER)
+            *width = tf_transform_encoded_width(column->categorical_encode, *width, 0);
         if (column->categorical_unknown == TF_TRANSFORM_UNKNOWN_OTHER) {
             if (*width == UINT64_MAX)
                 return tf_transform_set_error(
@@ -1316,6 +1291,28 @@ tf_transform_code tf_transform_output_schema_requirements(
         code = effective_column_kind(
             recipe, analyzer, states, i, &resolved_kind, error);
         if (code != TF_TRANSFORM_OK) return code;
+        if (source->dtype == TF_VIEW_UTF8 && tf_transform_is_onehot(column->categorical_encode)) {
+            uint64_t bytes = 0, extra_allocations = 0, categories = 0;
+            if (analyzer) {
+                code = tf_transform_category_plan_requirements(analyzer, i, &bytes, &extra_allocations, &categories, error);
+                if (code != TF_TRANSFORM_OK) return code;
+                bytes -= categories * sizeof(tf_transform_category_value);
+                extra_allocations = categories;
+            } else {
+                const tf_transform_categorical_state *state = &states[i].value.categorical;
+                for (size_t j = 0; j < state->category_count; ++j) {
+                    uint64_t length = strlen(state->categories[j].text) + 1;
+                    if (bytes > UINT64_MAX - length) return tf_transform_set_error(error,
+                        TF_TRANSFORM_RESOURCE_LIMIT, "output category bytes overflow");
+                    bytes += length;
+                }
+                extra_allocations = state->category_count;
+            }
+            if (strings > UINT64_MAX - bytes || allocations > UINT64_MAX - extra_allocations)
+                return tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT, "output categories exceed limits");
+            strings += bytes;
+            allocations += extra_allocations;
+        }
         for (uint64_t ordinal = 0; ordinal < width; ++ordinal) {
             size_t id_len = source->id_len;
             size_t name_len = source->name_len;
@@ -1331,7 +1328,7 @@ tf_transform_code tf_transform_output_schema_requirements(
                 if (code != TF_TRANSFORM_OK) return code;
                 name_len = id_len;
             } else if (resolved_kind == TF_TRANSFORM_KIND_CATEGORICAL
-                       && column->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT) {
+                       && tf_transform_is_onehot(column->categorical_encode)) {
                 code = generated_onehot_length(
                     source->id, source->id_len, ordinal, runtime, &id_len, error);
                 if (code != TF_TRANSFORM_OK) return code;
@@ -1446,7 +1443,7 @@ tf_transform_code tf_transform_output_schema_build(
         label = resolved_kind == TF_TRANSFORM_KIND_CATEGORICAL
             && column->categorical_encode == TF_TRANSFORM_ENCODE_LABEL;
         onehot = resolved_kind == TF_TRANSFORM_KIND_CATEGORICAL
-            && column->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT;
+            && tf_transform_is_onehot(column->categorical_encode);
         if (onehot) categorical = &states[i].value.categorical;
         for (uint64_t ordinal = 0; ordinal < width; ++ordinal) {
             tf_transform_schema_field_owned *field;
@@ -1476,11 +1473,22 @@ tf_transform_code tf_transform_output_schema_build(
                 if (code != TF_TRANSFORM_OK) goto failed;
                 field->id_len = id_len;
                 field->name_len = id_len;
-                field->role = TF_TRANSFORM_ROLE_ONEHOT;
+                /* A signed contrast is not a one-hot indicator. Its category is
+                 * the positive category; the other fitted category maps to -1. */
+                field->role = column->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT_BINARY
+                    && categorical->category_count == 2 && !categorical->has_other_ordinal
+                    ? TF_TRANSFORM_ROLE_BINARY : TF_TRANSFORM_ROLE_ONEHOT;
                 if (ordinal < (uint64_t)categorical->category_count) {
                     field->category_kind = TF_TRANSFORM_SCHEMA_CATEGORY_VALUE;
                     field->category_dtype = categorical->source_dtype;
                     field->category_bits = categorical->categories[ordinal].bits;
+                    if (categorical->source_dtype == TF_VIEW_UTF8) {
+                        field->category_text = strdup(categorical->categories[ordinal].text);
+                        if (!field->category_text) {
+                            code = tf_transform_set_error(error, TF_TRANSFORM_ALLOCATION, "output category allocation failed");
+                            goto failed;
+                        }
+                    }
                 } else if (categorical->has_other_ordinal
                            && ordinal == categorical->other_ordinal
                            && ordinal
@@ -1673,18 +1681,17 @@ tf_transform_code tf_transform_output_schema_validate_contract(
         label = resolved_kind == TF_TRANSFORM_KIND_CATEGORICAL
             && column->categorical_encode == TF_TRANSFORM_ENCODE_LABEL;
         onehot = resolved_kind == TF_TRANSFORM_KIND_CATEGORICAL
-            && column->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT;
+            && tf_transform_is_onehot(column->categorical_encode);
         if (onehot) {
             if (!states || states[i].kind != TF_TRANSFORM_KIND_CATEGORICAL
-                || states[i].value.categorical.encode
-                    != TF_TRANSFORM_ENCODE_ONEHOT
+                || !tf_transform_is_onehot(states[i].value.categorical.encode)
                 || states[i].value.categorical.category_count == 0)
                 return tf_transform_set_error(
                     error, mismatch_code,
                     "one-hot learned state is inconsistent");
             categorical = &states[i].value.categorical;
-            width = (uint64_t)categorical->category_count
-                + (categorical->has_other_ordinal ? 1u : 0u);
+            width = tf_transform_encoded_width(categorical->encode,
+                (uint64_t)categorical->category_count, categorical->has_other_ordinal);
             if (width > recipe->max_output_columns)
                 return tf_transform_set_error(
                     error, mismatch_code,
@@ -1739,7 +1746,10 @@ tf_transform_code tf_transform_output_schema_validate_contract(
             } else if (onehot) {
                 int id_matches = 0;
                 int name_matches = 0;
-                if (field->role != TF_TRANSFORM_ROLE_ONEHOT)
+                tf_transform_output_role expected_role = column->categorical_encode == TF_TRANSFORM_ENCODE_ONEHOT_BINARY
+                    && categorical->category_count == 2 && !categorical->has_other_ordinal
+                    ? TF_TRANSFORM_ROLE_BINARY : TF_TRANSFORM_ROLE_ONEHOT;
+                if (field->role != expected_role)
                     return tf_transform_set_error(
                         error, mismatch_code,
                         "one-hot output role is inconsistent");
@@ -1760,7 +1770,10 @@ tf_transform_code tf_transform_output_schema_validate_contract(
                             != TF_TRANSFORM_SCHEMA_CATEGORY_VALUE
                         || field->category_dtype != categorical->source_dtype
                         || field->category_bits
-                            != categorical->categories[ordinal].bits)
+                            != categorical->categories[ordinal].bits
+                        || (categorical->source_dtype == TF_VIEW_UTF8
+                            && (!field->category_text || strcmp(field->category_text,
+                                categorical->categories[ordinal].text) != 0)))
                         return tf_transform_set_error(
                             error, mismatch_code,
                             "one-hot output category is inconsistent");
@@ -1914,6 +1927,14 @@ void tf_owned_dense_free(tf_owned_dense_v1 *dense) {
     if (!dense) return;
     free(dense->data);
     memset(dense, 0, sizeof(*dense));
+}
+
+void tf_owned_csr_free(tf_owned_csr_v1 *csr) {
+    if (!csr) return;
+    free(csr->data);
+    free(csr->indices);
+    free(csr->indptr);
+    memset(csr, 0, sizeof(*csr));
 }
 
 int tf_transform_double_is_nan(double value) {

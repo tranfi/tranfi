@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import hashlib
 import sys
 import tarfile
 from pathlib import Path
@@ -22,6 +23,7 @@ FORBIDDEN_EXACT = {
     'package-lock.json',
 }
 FORBIDDEN_COMPONENTS = {
+    'app',  # UI artifacts belong to StatSim Transform, never engine installs.
     '.git',
     '.agents',
     '.codex',
@@ -78,9 +80,8 @@ NPM_REQUIRED = {
     'csrc/spill.c',
     'csrc/spill.h',
     'csrc/size_utils.c',
-    'app/index.html',
 }
-NPM_REQUIRED_PREFIXES = ('app/assets/',)
+NPM_REQUIRED_PREFIXES = ()
 
 PY_SDIST_REQUIRED = {
     'pyproject.toml',
@@ -109,6 +110,17 @@ PY_SDIST_REQUIRED = {
     'csrc/spill.h',
     'csrc/size_utils.c',
 }
+
+
+RYU_REQUIRED = {
+    'csrc/ryu_bridge.c', 'csrc/ryu_bridge.h',
+    'csrc/ryu/d2s.c', 'csrc/ryu/ryu.h', 'csrc/ryu/common.h',
+    'csrc/ryu/digit_table.h', 'csrc/ryu/d2s_intrinsics.h',
+    'csrc/ryu/d2s_full_table.h',
+    'csrc/ryu/LICENSE-Apache2', 'csrc/ryu/LICENSE-Boost',
+}
+NPM_REQUIRED.update(RYU_REQUIRED)
+PY_SDIST_REQUIRED.update(RYU_REQUIRED)
 
 
 def normalize(path: str) -> str:
@@ -244,7 +256,7 @@ def audit_repo_license() -> list[str]:
         errors.append('repo: py/pyproject.toml must use SPDX license = "Apache-2.0"')
     if 'license = { text =' in pyproject:
         errors.append('repo: py/pyproject.toml still uses deprecated license table metadata')
-    if 'license-files = ["LICENSE", "NOTICE"]' not in pyproject:
+    if 'license-files = ["LICENSE", "NOTICE", "csrc/ryu/LICENSE-*"]' not in pyproject:
         errors.append('repo: py/pyproject.toml must include LICENSE and NOTICE in license-files')
 
     package_json = json.loads(Path('js/package.json').read_text(encoding='utf-8'))
@@ -257,6 +269,8 @@ def audit_repo_license() -> list[str]:
             errors.append(f'repo: {path} must mention Apache-2.0 / Apache License, Version 2.0')
         if 'cJSON 1.7.19' not in body:
             errors.append(f'repo: {path} must include cJSON 1.7.19 attribution')
+        if 'Ryu' not in body:
+            errors.append(f'repo: {path} must include Ryu attribution')
     return errors
 
 
@@ -276,6 +290,11 @@ def audit_dependency_governance() -> list[str]:
         errors.append('repo: cJSON thread-local parse-error patch is missing')
     if Path('src/cJSON_Utils.c').exists() or Path('src/cJSON_Utils.h').exists():
         errors.append('repo: cJSON_Utils must not be vendored/compiled')
+    ryu = json.loads(Path('third_party/ryu.json').read_text())
+    for name, digest in ryu['vendored_files'].items():
+        path = Path(name)
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            errors.append(f'repo: Ryu source differs from pinned upstream: {name}')
     sbom_path = Path('build/tranfi-sbom.spdx.json')
     if not sbom_path.exists():
         errors.append('repo: missing generated SBOM build/tranfi-sbom.spdx.json')
@@ -284,6 +303,10 @@ def audit_dependency_governance() -> list[str]:
         packages = {pkg.get('name'): pkg for pkg in sbom.get('packages', [])}
         if packages.get('cJSON', {}).get('versionInfo') != '1.7.19':
             errors.append('repo: generated SBOM must include cJSON 1.7.19')
+        if packages.get('Ryu', {}).get('versionInfo') != ryu['commit']:
+            errors.append('repo: generated SBOM must include pinned Ryu commit')
+        if packages.get('Ryu', {}).get('licenseConcluded') != 'Apache-2.0':
+            errors.append('repo: generated SBOM must include Ryu Apache-2.0 license')
         if packages.get('tranfi', {}).get('licenseDeclared') != 'Apache-2.0':
             errors.append('repo: generated SBOM must declare tranfi Apache-2.0')
     return errors

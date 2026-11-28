@@ -194,6 +194,9 @@ async function runWorkerServer(endpoint) {
     var plan = null
     var apply = null
     try {
+      if (msg.output !== undefined && msg.output !== 'dense' && msg.output !== 'csr') {
+        throw new tf.TranfiTransformError(100, 'output must be dense or csr')
+      }
       token = preparedCancelToken(msg)
       reportNativePoll(token, msg.id, 'import')
       plan = tf.TransformPlan.fromBytes(asBytes(msg.planBytes), {
@@ -205,16 +208,14 @@ async function runWorkerServer(endpoint) {
         cancelToken: token
       })
       reportNativePoll(token, msg.id, 'apply')
-      var result = apply.run(msg.table)
+      var result = msg.output === 'csr' ? apply.runCSR(msg.table) : apply.run(msg.table)
+      var transfers = [result.data.buffer]
+      if (msg.output === 'csr') transfers.push(result.indices.buffer, result.indptr.buffer)
       send({
         id: msg.id,
         type: 'transform-result',
-        result: {
-          rows: result.rows,
-          columns: result.columns,
-          data: result.data
-        }
-      }, [result.data.buffer])
+        result: result
+      }, transfers)
     } finally {
       if (apply) apply.close()
       if (plan) plan.close()
@@ -735,9 +736,10 @@ function createWorkerClient(workerOrUrl, options) {
         planBytes: ownedBytes(planBytes),
         schema: schema,
         table: table,
+        output: runOptions.output,
         limits: runOptions.limits
       }, runOptions)
-      return {
+      var result = {
         rows: response.result.rows,
         columns: response.result.columns,
         data: new Float64Array(
@@ -746,6 +748,13 @@ function createWorkerClient(workerOrUrl, options) {
           response.result.data.length
         )
       }
+      if (runOptions.output === 'csr') {
+        result.indices = new Int32Array(response.result.indices.buffer,
+          response.result.indices.byteOffset, response.result.indices.length)
+        result.indptr = new Int32Array(response.result.indptr.buffer,
+          response.result.indptr.byteOffset, response.result.indptr.length)
+      }
+      return result
     },
     cancelAll: function() {
       for (var state of jobs.values()) abortState(state)

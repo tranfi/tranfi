@@ -25,8 +25,10 @@ def main():
         sys.exit(1)
 
     files = sorted(
-        name for name in os.listdir(src_dir)
-        if name.endswith(('.c', '.h'))
+        os.path.relpath(os.path.join(directory, name), src_dir)
+        for directory, _, names in os.walk(src_dir)
+        for name in names
+        if name.endswith(('.c', '.h')) or name.startswith('LICENSE-')
     )
     if not files:
         print(f'ERROR: no C sources found in {src_dir}', file=sys.stderr)
@@ -37,7 +39,9 @@ def main():
     os.makedirs(csrc_dir, exist_ok=True)
 
     for name in files:
-        shutil.copy(os.path.join(src_dir, name), os.path.join(csrc_dir, name))
+        target = os.path.join(csrc_dir, name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy(os.path.join(src_dir, name), target)
 
     print(f'sync-csrc: copied {len(files)} files to {csrc_dir}')
 

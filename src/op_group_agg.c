@@ -22,7 +22,7 @@
 #define GROUP_AGG_MIN_RUN_ROWS 16
 
 typedef enum {
-    AGG_SUM, AGG_AVG, AGG_COUNT, AGG_MIN, AGG_MAX,
+    AGG_INVALID = -1, AGG_SUM, AGG_AVG, AGG_COUNT, AGG_MIN, AGG_MAX,
 } agg_func;
 
 typedef struct {
@@ -162,19 +162,54 @@ static int group_agg_check_state_bytes(group_agg_state *st, tf_side_channels *si
 
 static agg_func parse_agg_func(const char *s) {
     if (strcmp(s, "sum") == 0) return AGG_SUM;
-    if (strcmp(s, "avg") == 0) return AGG_AVG;
+    if (strcmp(s, "avg") == 0 || strcmp(s, "mean") == 0) return AGG_AVG;
     if (strcmp(s, "count") == 0) return AGG_COUNT;
     if (strcmp(s, "min") == 0) return AGG_MIN;
     if (strcmp(s, "max") == 0) return AGG_MAX;
-    return AGG_COUNT;
+    return AGG_INVALID;
 }
 
-static char *group_agg_default_name(const char *column, const char *func) {
+char *tf_group_agg_default_name(const char *column, const char *func) {
     char *suffix = tf_string_append_suffix_checked("_", func ? func : "count");
     if (!suffix) return NULL;
     char *name = tf_string_append_suffix_checked(column ? column : "", suffix);
     free(suffix);
     return name;
+}
+
+/* The constructor and schema inference must accept the same arguments. Missing
+ * func retains the documented count default; an unknown func is never a count. */
+int tf_group_agg_validate_args(const cJSON *args) {
+    cJSON *keys = cJSON_GetObjectItemCaseSensitive(args, "group_by");
+    cJSON *aggs = cJSON_GetObjectItemCaseSensitive(args, "aggs");
+    if (!cJSON_IsArray(keys) || !cJSON_IsArray(aggs)) {
+        tf_set_last_error("group-agg: group_by and aggs must be arrays");
+        return TF_ERROR;
+    }
+    cJSON *item;
+    cJSON_ArrayForEach(item, keys) {
+        if (!cJSON_IsString(item) || !item->valuestring[0]) {
+            tf_set_last_error("group-agg: group columns must be nonempty names");
+            return TF_ERROR;
+        }
+    }
+    cJSON_ArrayForEach(item, aggs) {
+        cJSON *func = cJSON_GetObjectItemCaseSensitive(item, "func");
+        cJSON *col = cJSON_GetObjectItemCaseSensitive(item, "column");
+        const char *f = func && cJSON_IsString(func) ? func->valuestring : "count";
+        if (!cJSON_IsObject(item) || (func && !cJSON_IsString(func)) || parse_agg_func(f) == AGG_INVALID) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "group-agg: unknown aggregation '%s'", f);
+            tf_set_last_error(msg);
+            return TF_ERROR;
+        }
+        if ((col && !cJSON_IsString(col)) ||
+            (strcmp(f, "count") != 0 && (!col || !col->valuestring[0] || strcmp(col->valuestring, "*") == 0))) {
+            tf_set_last_error("group-agg: aggregation requires a column name (use *:count for row counts)");
+            return TF_ERROR;
+        }
+    }
+    return TF_OK;
 }
 
 static int key_append(char **buf, size_t *buf_cap, size_t *buf_len,
@@ -562,6 +597,8 @@ static int group_agg_set_aggregate_cell(group_agg_state *st, tf_batch *ob,
     double v = 0;
     int is_null = 0;
     switch (st->aggs[agg_idx].func) {
+        case AGG_INVALID:
+            return TF_ERROR;
         case AGG_SUM:
             if (a->counts[agg_idx] == 0) is_null = 1;
             else v = a->sums[agg_idx];
@@ -1638,6 +1675,20 @@ static int find_or_add_group(group_agg_state *st, const char *key,
 static int group_agg_process(tf_step *self, tf_batch *in, tf_batch **out,
                              tf_side_channels *side) {
     group_agg_state *st = self->state;
+    /* Validate at the typed batch boundary, before hash/sorted/spill execution.
+     * Unknown keys previously formed a null group and unknown aggregates vanished. */
+    for (size_t k = 0; k < st->n_group_cols + st->n_aggs; k++) {
+        const char *column = k < st->n_group_cols ? st->group_cols[k] : st->aggs[k - st->n_group_cols].column;
+        if (k >= st->n_group_cols && agg_counts_rows(&st->aggs[k - st->n_group_cols])) continue;
+        if (tf_batch_col_index(in, column) < 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "group-agg: unknown column '%s'", column);
+            tf_set_last_error(msg);
+            *out = NULL;
+            int err_rc = group_agg_write_error(side, msg);
+            return err_rc != TF_OK ? err_rc : TF_ERROR;
+        }
+    }
     if (st->sorted) return group_agg_process_sorted(self, in, out, side);
     *out = NULL;
     if (st->use_spill) return group_agg_process_spill(st, in);
@@ -1855,7 +1906,7 @@ static void group_agg_destroy(tf_step *self) {
 }
 
 tf_step *tf_group_agg_create(const cJSON *args) {
-    if (!args) return NULL;
+    if (tf_group_agg_validate_args(args) != TF_OK) return NULL;
     cJSON *group_by = cJSON_GetObjectItemCaseSensitive(args, "group_by");
     cJSON *aggs_j = cJSON_GetObjectItemCaseSensitive(args, "aggs");
     if (!cJSON_IsArray(group_by) || !cJSON_IsArray(aggs_j)) return NULL;
@@ -1938,7 +1989,7 @@ tf_step *tf_group_agg_create(const cJSON *args) {
         if (cJSON_IsString(name)) {
             st->aggs[i].name = tf_strdup_checked(name->valuestring);
         } else {
-            st->aggs[i].name = group_agg_default_name(st->aggs[i].column,
+            st->aggs[i].name = tf_group_agg_default_name(st->aggs[i].column,
                                                       cJSON_IsString(func) ? func->valuestring : "count");
         }
         if (!st->aggs[i].name) { group_agg_state_free(st); return NULL; }

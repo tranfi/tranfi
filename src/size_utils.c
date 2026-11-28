@@ -8,14 +8,78 @@
 
 #include "internal.h"
 #include "cJSON.h"
+#include "ryu_bridge.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 int tf_format_float64(char *buf, size_t buf_size, double value) {
     if (!buf || buf_size == 0) return TF_ERROR;
-    int n = snprintf(buf, buf_size, TF_FLOAT64_ROUNDTRIP_FORMAT, value);
+    char text[64];
+    int n = 0;
+    if (!isfinite(value)) {
+        n = snprintf(text, sizeof(text), "%g", value);
+    } else if (value == 0) {
+        if (signbit(value)) text[n++] = '-';
+        text[n++] = '0';
+    } else {
+        /* Ryu returns at most 17 significand digits and a three-digit exponent. */
+        char scientific[32], digits[17];
+        int len = tf_ryu_format(value, scientific);
+        int pos = scientific[0] == '-' ? 1 : 0;
+        int ndigits = 0;
+        while (pos < len && scientific[pos] != 'E') {
+            if (scientific[pos] != '.') digits[ndigits++] = scientific[pos];
+            ++pos;
+        }
+        ++pos;
+        int exp_sign = 1, exponent = 0;
+        if (pos < len && scientific[pos] == '-') {
+            exp_sign = -1;
+            ++pos;
+        }
+        while (pos < len) exponent = exponent * 10 + scientific[pos++] - '0';
+        exponent *= exp_sign;
+        if (scientific[0] == '-') text[n++] = '-';
+        /* Keep ordinary magnitudes readable; only rearrange Ryu's exact digits.
+         * No second floating conversion or parse occurs. */
+        if (exponent >= -4 && exponent < 16) {
+            int point = exponent + 1;
+            if (point <= 0) {
+                text[n++] = '0';
+                text[n++] = '.';
+                for (int i = 0; i < -point; ++i) text[n++] = '0';
+                memcpy(text + n, digits, (size_t)ndigits);
+                n += ndigits;
+            } else {
+                for (int i = 0; i < point || i < ndigits; ++i) {
+                    if (i == point) text[n++] = '.';
+                    text[n++] = i < ndigits ? digits[i] : '0';
+                }
+            }
+        } else {
+            text[n++] = digits[0];
+            if (ndigits > 1) {
+                text[n++] = '.';
+                memcpy(text + n, digits + 1, (size_t)ndigits - 1);
+                n += ndigits - 1;
+            }
+            text[n++] = 'e';
+            if (exponent < 0) {
+                text[n++] = '-';
+                exponent = -exponent;
+            } else {
+                text[n++] = '+';
+            }
+            if (exponent >= 100) text[n++] = (char)('0' + exponent / 100);
+            text[n++] = (char)('0' + exponent / 10 % 10);
+            text[n++] = (char)('0' + exponent % 10);
+        }
+    }
     if (n < 0 || (size_t)n >= buf_size) return TF_ERROR;
+    memcpy(buf, text, (size_t)n);
+    buf[n] = '\0';
     return TF_OK;
 }
 

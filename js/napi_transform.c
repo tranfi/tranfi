@@ -50,6 +50,7 @@ typedef struct napi_transform_schema_owner {
 typedef struct napi_transform_table_owner {
     tf_table_view_v1 view;
     tf_column_view_v1 *columns;
+    char ***strings;
 } napi_transform_table_owner;
 
 typedef struct napi_transform_dense_result_owner {
@@ -736,6 +737,8 @@ static int napi_transform_parse_schema(
             owner->dtypes[i] = TF_VIEW_FLOAT32;
         else if (dtype_len == 7 && memcmp(dtype, "float64", 7) == 0)
             owner->dtypes[i] = TF_VIEW_FLOAT64;
+        else if (dtype_len == 4 && memcmp(dtype, "utf8", 4) == 0)
+            owner->dtypes[i] = TF_VIEW_UTF8;
         else {
             free(dtype);
             napi_transform_schema_clear(owner);
@@ -901,6 +904,14 @@ static int napi_transform_parse_validity(
 
 static void napi_transform_table_clear(napi_transform_table_owner *owner) {
     if (!owner) return;
+    if (owner->strings) {
+        for (size_t i = 0; i < owner->view.column_count; ++i) {
+            if (!owner->strings[i]) continue;
+            for (size_t row = 0; row < owner->view.row_count; ++row) free(owner->strings[i][row]);
+            free(owner->strings[i]);
+        }
+        free(owner->strings);
+    }
     free(owner->columns);
     memset(owner, 0, sizeof(*owner));
 }
@@ -946,6 +957,9 @@ static int napi_transform_parse_table(
         napi_throw_error(env, NULL, "table descriptor allocation failed");
         return 0;
     }
+    owner->view.row_count = rows;
+    owner->view.column_count = handle->column_count;
+    uint64_t text_input_bytes = 0;
     for (size_t i = 0; i < handle->column_count; ++i) {
         napi_value config;
         napi_value data_value;
@@ -984,7 +998,60 @@ static int napi_transform_parse_table(
             if (!napi_transform_check(env, napi_get_named_property(
                     env, config, "data", &data_value))) goto fail;
         }
-        if (!napi_transform_parse_numeric_array(
+        if (handle->dtypes[i] == TF_VIEW_UTF8) {
+            uint32_t count;
+            bool array;
+            uint64_t max_rows = handle->type == NAPI_TRANSFORM_ANALYZER
+                ? handle->limits.max_analyzer_rows : handle->limits.max_apply_rows;
+            uint64_t max_bytes = handle->type == NAPI_TRANSFORM_ANALYZER
+                ? handle->limits.max_analyzer_input_bytes : handle->limits.max_apply_input_bytes;
+            if (!napi_transform_check(env, napi_is_array(env, data_value, &array)) || !array
+                || !napi_transform_check(env, napi_get_array_length(env, data_value, &count)) || count != rows) {
+                napi_throw_type_error(env, NULL, "UTF-8 data must contain table.rows strings");
+                goto fail;
+            }
+            item_size = sizeof(char *);
+            if (rows > max_rows || rows > handle->limits.max_allocation_bytes / item_size
+                || rows > max_bytes / item_size) {
+                napi_transform_throw_code(env, TF_TRANSFORM_RESOURCE_LIMIT, "UTF-8 table exceeds limits");
+                goto fail;
+            }
+            data_bytes = rows * item_size;
+            if (text_input_bytes > max_bytes - data_bytes) {
+                napi_transform_throw_code(env, TF_TRANSFORM_RESOURCE_LIMIT, "UTF-8 input exceeds byte limit");
+                goto fail;
+            }
+            text_input_bytes += data_bytes;
+            if (!owner->strings) owner->strings = calloc(handle->column_count, sizeof(*owner->strings));
+            if (!owner->strings) { napi_throw_error(env, NULL, "UTF-8 descriptors allocation failed"); goto fail; }
+            if (rows) {
+                owner->strings[i] = calloc(rows, item_size);
+                if (!owner->strings[i]) { napi_throw_error(env, NULL, "UTF-8 column allocation failed"); goto fail; }
+            }
+            for (size_t row = 0; row < rows; ++row) {
+                napi_value cell;
+                napi_valuetype type;
+                napi_transform_bytes bytes = {0};
+                if (napi_transform_cancel_poll(handle->cancel)) {
+                    napi_transform_throw_code(env, TF_TRANSFORM_CANCELLED, "prepared transform cancelled");
+                    goto fail;
+                }
+                if (!napi_transform_check(env, napi_get_element(env, data_value, row, &cell))
+                    || !napi_transform_check(env, napi_typeof(env, cell, &type))) goto fail;
+                if (type == napi_null) continue;
+                if (type != napi_string) { napi_throw_type_error(env, NULL, "UTF-8 cells must be strings"); goto fail; }
+                if (!napi_transform_parse_bytes(env, cell, 1, handle->limits.max_string_bytes,
+                    handle->limits.max_allocation_bytes, &bytes)) goto fail;
+                owner->strings[i][row] = (char *)bytes.owned;
+                if (memchr(bytes.data, 0, bytes.len) || bytes.len >= max_bytes
+                    || text_input_bytes > max_bytes - bytes.len - 1) {
+                    napi_transform_throw_code(env, TF_TRANSFORM_RESOURCE_LIMIT, "UTF-8 input exceeds limits or contains NUL");
+                    goto fail;
+                }
+                text_input_bytes += bytes.len + 1;
+            }
+            data = owner->strings[i];
+        } else if (!napi_transform_parse_numeric_array(
                 env, data_value, handle->dtypes[i],
                 &data, &data_bytes, &item_size)) goto fail;
         stride = item_size;
@@ -993,6 +1060,10 @@ static int napi_transform_parse_table(
                     env, config, "strideBytes", item_size, 0, &stride)
                 || !napi_transform_check(env, napi_has_named_property(
                     env, config, "validity", &has_validity))) goto fail;
+        }
+        if (handle->dtypes[i] == TF_VIEW_UTF8 && stride != item_size) {
+            napi_throw_type_error(env, NULL, "UTF-8 arrays must be contiguous");
+            goto fail;
         }
         if (stride == 0) {
             napi_throw_range_error(env, NULL, "table strideBytes must be positive");
@@ -1544,10 +1615,53 @@ static napi_value napi_transform_apply_create(
     }
 }
 
+/* Copy only stored CSR entries. Host buffers own their data independently of
+ * the C apply session, and cancellation remains observable during large copies. */
+static int napi_transform_csr_array(
+    napi_env env, napi_value result, const char *name, napi_typedarray_type type,
+    const void *source, size_t bytes, size_t width, const napi_transform_cancel *cancel) {
+    napi_value buffer, array;
+    void *destination;
+    if (!napi_transform_check(env, napi_create_arraybuffer(env, bytes, &destination, &buffer))
+        || !napi_transform_check(env, napi_create_typedarray(
+            env, type, bytes / width, buffer, 0, &array))) return 0;
+    for (size_t offset = 0; offset < bytes;) {
+        size_t chunk = bytes - offset;
+        if (chunk > TF_TRANSFORM_CANCEL_BYTES_V1) chunk = TF_TRANSFORM_CANCEL_BYTES_V1;
+        if (napi_transform_cancel_poll((void *)cancel)) {
+            napi_transform_throw_code(env, TF_TRANSFORM_CANCELLED, "prepared transform cancelled");
+            return 0;
+        }
+        memcpy((uint8_t *)destination + offset, (const uint8_t *)source + offset, chunk);
+        offset += chunk;
+    }
+    return napi_transform_check(env, napi_set_named_property(env, result, name, array));
+}
+
+static napi_value napi_transform_csr_result(
+    napi_env env, const tf_owned_csr_v1 *csr, const napi_transform_cancel *cancel) {
+    napi_value result, rows, columns;
+    if (!napi_transform_check(env, napi_create_object(env, &result))
+        || !napi_transform_check(env, napi_create_double(env, (double)csr->rows, &rows))
+        || !napi_transform_check(env, napi_create_double(env, (double)csr->columns, &columns))
+        || !napi_transform_check(env, napi_set_named_property(env, result, "rows", rows))
+        || !napi_transform_check(env, napi_set_named_property(env, result, "columns", columns))
+        || !napi_transform_csr_array(env, result, "data", napi_float64_array,
+            csr->data, csr->data_bytes, sizeof(double), cancel)
+        || !napi_transform_csr_array(env, result, "indices", napi_int32_array,
+            csr->indices, csr->indices_bytes, sizeof(int32_t), cancel)
+        || !napi_transform_csr_array(env, result, "indptr", napi_int32_array,
+            csr->indptr, csr->indptr_bytes, sizeof(int32_t), cancel)) return NULL;
+    if (napi_transform_cancel_poll((void *)cancel))
+        return napi_transform_throw_code(env, TF_TRANSFORM_CANCELLED, "prepared transform cancelled");
+    return result;
+}
+
 static napi_value napi_transform_apply_run(
     napi_env env, napi_callback_info info) {
     napi_value argv[2] = {0};
     size_t argc = 2;
+    void *csr_mode = NULL;
     napi_transform_handle *apply;
     napi_transform_table_owner table;
     napi_transform_dense_result_owner result_owner;
@@ -1557,7 +1671,7 @@ static napi_value napi_transform_apply_run(
     int cancelled = 0;
     memset(&dense, 0, sizeof(dense));
     if (!napi_transform_check(
-            env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL))) return NULL;
+            env, napi_get_cb_info(env, info, &argc, argv, NULL, &csr_mode))) return NULL;
     if (argc < 2) {
         napi_throw_type_error(env, NULL, "transformApplyRun requires apply and table");
         return NULL;
@@ -1573,6 +1687,20 @@ static napi_value napi_transform_apply_run(
             env, argv[1], apply, &table, &cancelled)) {
         if (cancelled) napi_transform_destroy_payload(env, apply);
         return NULL;
+    }
+    if (csr_mode) {
+        tf_owned_csr_v1 csr = {0};
+        code = tf_transform_apply_run_csr(
+            (tf_transform_apply *)apply->pointer, &table.view, &csr, &error);
+        napi_transform_table_clear(&table);
+        if (code != TF_TRANSFORM_OK) {
+            if (code == TF_TRANSFORM_CANCELLED) napi_transform_destroy_payload(env, apply);
+            return napi_transform_throw_error(env, code, &error);
+        }
+        napi_value result = napi_transform_csr_result(env, &csr, apply->cancel);
+        tf_owned_csr_free(&csr);
+        if (!result) napi_transform_destroy_payload(env, apply);
+        return result;
     }
     if (!napi_transform_prepare_dense_result(
             env, table.view.row_count, apply->output_column_count,
@@ -1640,6 +1768,8 @@ napi_status tranfi_napi_define_transform(napi_env env, napi_value exports) {
          NULL, NULL, NULL, napi_default, NULL},
         {"transformApplyRun", NULL, napi_transform_apply_run,
          NULL, NULL, NULL, napi_default, NULL},
+        {"transformApplyRunCSR", NULL, napi_transform_apply_run,
+         NULL, NULL, NULL, napi_default, (void *)1},
         {"transformDispose", NULL, napi_transform_dispose,
          NULL, NULL, NULL, napi_default, NULL},
     };

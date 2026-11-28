@@ -1,4 +1,4 @@
 include LICENSE NOTICE
-recursive-include csrc *.c *.h
+recursive-include csrc *.c *.h LICENSE-*
 include tranfi/_native.c
-recursive-include tranfi/app *
+prune tranfi/app

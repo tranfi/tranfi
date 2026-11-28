@@ -42,6 +42,7 @@ _Static_assert(sizeof(tf_wasm_column_view_v1) == 36,
                "wasm32 column descriptor drift");
 _Static_assert(sizeof(tf_wasm_table_view_v1) == 24,
                "wasm32 table descriptor drift");
+_Static_assert(sizeof(tf_wasm_csr_info_v1) == 40, "wasm32 CSR info drift");
 _Static_assert(sizeof(tf_wasm_dense_info_v1) == 28,
                "wasm32 dense info drift");
 _Static_assert(sizeof(tf_wasm_schema_field_info_v1) == 20,
@@ -71,6 +72,10 @@ typedef struct tf_wasm_owned_dense {
     tf_owned_dense_v1 value;
 } tf_wasm_owned_dense;
 
+typedef struct tf_wasm_owned_csr {
+    tf_owned_csr_v1 value;
+} tf_wasm_owned_csr;
+
 typedef struct tf_wasm_handle_slot {
     void *pointer;
     tf_wasm_cancel_token *token;
@@ -78,6 +83,7 @@ typedef struct tf_wasm_handle_slot {
     uint64_t max_live_handles;
     uint64_t max_retired_slots;
     uint64_t max_allocation_bytes;
+    uint64_t max_string_bytes;
     size_t column_count;
     uint16_t generation;
     uint16_t next_free;
@@ -95,6 +101,7 @@ typedef struct tf_wasm_schema_owner {
 typedef struct tf_wasm_table_owner {
     tf_table_view_v1 view;
     tf_column_view_v1 *columns;
+    const char ***strings;
 } tf_wasm_table_owner;
 
 static tf_wasm_handle_slot tf_wasm_slots[TF_WASM_SLOT_COUNT];
@@ -275,6 +282,10 @@ static void tf_wasm_destroy_pointer(uint8_t type, void *pointer) {
         tf_wasm_owned_dense *value = (tf_wasm_owned_dense *)pointer;
         tf_owned_dense_free(&value->value);
         free(value);
+    } else if (type == TF_WASM_HANDLE_OWNED_CSR) {
+        tf_wasm_owned_csr *value = (tf_wasm_owned_csr *)pointer;
+        tf_owned_csr_free(&value->value);
+        free(value);
     } else if (type == TF_WASM_HANDLE_CANCEL_TOKEN) {
         tf_wasm_token_release((tf_wasm_cancel_token *)pointer);
     }
@@ -286,7 +297,7 @@ static tf_transform_code tf_wasm_install_handle(
     const tf_transform_limits_v1 *limits, uint32_t *out) {
     uint32_t *dtype_copy = NULL;
     uint32_t index = 0;
-    if (!pointer || !limits || !out || type == 0 || type > 8)
+    if (!pointer || !limits || !out || type == 0 || type > TF_WASM_HANDLE_OWNED_CSR)
         return TF_TRANSFORM_INVALID_ARGUMENT;
     if (tf_wasm_live_handles >= limits->max_live_handles
         || tf_wasm_retired_slots > limits->max_retired_handle_slots)
@@ -314,6 +325,7 @@ static tf_transform_code tf_wasm_install_handle(
     slot->max_live_handles = limits->max_live_handles;
     slot->max_retired_slots = limits->max_retired_handle_slots;
     slot->max_allocation_bytes = limits->max_allocation_bytes;
+    slot->max_string_bytes = limits->max_string_bytes;
     tf_wasm_token_retain(token);
     ++tf_wasm_live_handles;
     *out = tf_wasm_make_handle(type, slot->generation, (uint16_t)index);
@@ -437,7 +449,7 @@ static tf_transform_code tf_wasm_parse_schema(
             || field.abi_version != 1 || field.struct_size != sizeof(field)
             || field.flags != 0
             || (field.dtype != TF_VIEW_FLOAT32
-                && field.dtype != TF_VIEW_FLOAT64)
+                && field.dtype != TF_VIEW_FLOAT64 && field.dtype != TF_VIEW_UTF8)
             || field.id_bytes == 0 || field.name_bytes == 0)
             goto invalid;
         id = tf_wasm_heap_span(field.id_offset, field.id_bytes);
@@ -465,6 +477,10 @@ invalid:
 
 static void tf_wasm_table_clear(tf_wasm_table_owner *owner) {
     if (!owner) return;
+    if (owner->strings) {
+        for (size_t i = 0; i < owner->view.column_count; ++i) free(owner->strings[i]);
+        free(owner->strings);
+    }
     free(owner->columns);
     memset(owner, 0, sizeof(*owner));
 }
@@ -490,11 +506,12 @@ static tf_transform_code tf_wasm_parse_table(
     owner->columns = (tf_column_view_v1 *)calloc(
         wire.column_count, sizeof(*owner->columns));
     if (!owner->columns) return TF_TRANSFORM_ALLOCATION;
+    owner->view.column_count = wire.column_count;
     for (size_t i = 0; i < wire.column_count; ++i) {
         tf_wasm_column_view_v1 column;
         uint32_t column_offset = (uint32_t)(
             (uint64_t)wire.columns_offset + i * sizeof(column));
-        uint32_t item_size = slot->dtypes[i] == TF_VIEW_FLOAT32 ? 4u : 8u;
+        uint32_t item_size = slot->dtypes[i] == TF_VIEW_FLOAT32 || slot->dtypes[i] == TF_VIEW_UTF8 ? 4u : 8u;
         uint8_t *data;
         uint8_t *validity = NULL;
         if (i % TF_TRANSFORM_CANCEL_ITERS_V1 == 0
@@ -516,6 +533,38 @@ static tf_transform_code tf_wasm_parse_table(
             if (!validity || column.validity_bit_stride == 0) goto invalid;
         } else if (column.validity_bit_offset != 0
                    || column.validity_bit_stride != 0) goto invalid;
+        if (slot->dtypes[i] == TF_VIEW_UTF8) {
+            if (wire.row_count && (uint64_t)(wire.row_count - 1) * column.stride_bytes + 4 > column.data_bytes)
+                goto invalid;
+            if ((uint64_t)wire.row_count * sizeof(char *) > slot->max_allocation_bytes) {
+                tf_wasm_table_clear(owner);
+                return TF_TRANSFORM_RESOURCE_LIMIT;
+            }
+            if (!owner->strings) owner->strings = calloc(wire.column_count, sizeof(*owner->strings));
+            if (!owner->strings) { tf_wasm_table_clear(owner); return TF_TRANSFORM_ALLOCATION; }
+            if (wire.row_count) {
+                owner->strings[i] = calloc(wire.row_count, sizeof(char *));
+                if (!owner->strings[i]) { tf_wasm_table_clear(owner); return TF_TRANSFORM_ALLOCATION; }
+            }
+            for (uint32_t row = 0; row < wire.row_count; ++row) {
+                if (row % TF_TRANSFORM_CANCEL_ROWS_V1 == 0 && tf_wasm_cancel_poll(token)) {
+                    tf_wasm_table_clear(owner);
+                    return TF_TRANSFORM_CANCELLED;
+                }
+                uint32_t pointer;
+                memcpy(&pointer, data + (size_t)row * column.stride_bytes, sizeof(pointer));
+                if (!pointer) continue;
+                const char *text = (const char *)tf_wasm_heap_span(pointer, 1);
+                if (!text) goto invalid;
+                uint64_t remaining = tf_wasm_heap_size() - pointer;
+                if (remaining > slot->max_string_bytes + 1) remaining = slot->max_string_bytes + 1;
+                if (!memchr(text, 0, (size_t)remaining)) goto invalid;
+                owner->strings[i][row] = text;
+            }
+            data = (uint8_t *)owner->strings[i];
+            column.data_bytes = wire.row_count * sizeof(char *);
+            column.stride_bytes = sizeof(char *);
+        }
         owner->columns[i].abi_version = 1;
         owner->columns[i].struct_size = (uint32_t)sizeof(owner->columns[i]);
         owner->columns[i].data = data;
@@ -1135,13 +1184,13 @@ uint32_t tf_wasm_transform_apply_create(
     return TF_TRANSFORM_OK;
 }
 
-TF_WASM_EXPORT
-uint32_t tf_wasm_transform_apply_run(
+static uint32_t tf_wasm_apply_run_output(
     uint32_t apply_handle, uint32_t table_offset,
-    uint32_t out_handle_offset, uint32_t out_error_offset) {
+    uint32_t out_handle_offset, uint32_t out_error_offset, int csr) {
     tf_wasm_handle_slot *slot;
     tf_wasm_table_owner table;
-    tf_wasm_owned_dense *owned;
+    void *owned;
+    uint8_t kind = csr ? TF_WASM_HANDLE_OWNED_CSR : TF_WASM_HANDLE_OWNED_DENSE;
     tf_transform_error *error = NULL;
     tf_transform_limits_v1 limits = tf_wasm_safe_limits();
     uint32_t handle = 0;
@@ -1187,24 +1236,26 @@ uint32_t tf_wasm_transform_apply_run(
         tf_wasm_table_clear(&table);
         return code;
     }
-    owned = (tf_wasm_owned_dense *)calloc(1, sizeof(*owned));
+    owned = calloc(1, csr ? sizeof(tf_wasm_owned_csr) : sizeof(tf_wasm_owned_dense));
     if (!owned) {
         tf_wasm_table_clear(&table);
         return TF_TRANSFORM_ALLOCATION;
     }
-    code = tf_transform_apply_run(
-        (tf_transform_apply *)slot->pointer, &table.view,
-        &owned->value, &error);
+    code = csr
+        ? tf_transform_apply_run_csr((tf_transform_apply *)slot->pointer,
+            &table.view, &((tf_wasm_owned_csr *)owned)->value, &error)
+        : tf_transform_apply_run((tf_transform_apply *)slot->pointer,
+            &table.view, &((tf_wasm_owned_dense *)owned)->value, &error);
     tf_wasm_table_clear(&table);
     if (code != TF_TRANSFORM_OK) {
-        tf_wasm_destroy_pointer(TF_WASM_HANDLE_OWNED_DENSE, owned);
+        tf_wasm_destroy_pointer(kind, owned);
         return tf_wasm_transfer_error(&error, &limits, out_error_offset, code);
     }
     code = tf_wasm_install_handle(
-        TF_WASM_HANDLE_OWNED_DENSE, owned, slot->token, NULL, 0,
+        kind, owned, slot->token, NULL, 0,
         &limits, &handle);
     if (code != TF_TRANSFORM_OK) {
-        tf_wasm_destroy_pointer(TF_WASM_HANDLE_OWNED_DENSE, owned);
+        tf_wasm_destroy_pointer(kind, owned);
         return code;
     }
     if (!tf_wasm_write_u32(out_handle_offset, handle)) {
@@ -1212,6 +1263,22 @@ uint32_t tf_wasm_transform_apply_run(
         return TF_TRANSFORM_INVALID_ARGUMENT;
     }
     return TF_TRANSFORM_OK;
+}
+
+TF_WASM_EXPORT
+uint32_t tf_wasm_transform_apply_run(
+    uint32_t apply_handle, uint32_t table_offset,
+    uint32_t out_handle_offset, uint32_t out_error_offset) {
+    return tf_wasm_apply_run_output(apply_handle, table_offset,
+                                   out_handle_offset, out_error_offset, 0);
+}
+
+TF_WASM_EXPORT
+uint32_t tf_wasm_transform_apply_run_csr(
+    uint32_t apply_handle, uint32_t table_offset,
+    uint32_t out_handle_offset, uint32_t out_error_offset) {
+    return tf_wasm_apply_run_output(apply_handle, table_offset,
+                                   out_handle_offset, out_error_offset, 1);
 }
 
 TF_WASM_EXPORT
@@ -1345,6 +1412,47 @@ uint32_t tf_wasm_transform_owned_dense_copy(
     }
     if (tf_wasm_cancel_poll(slot->token)) return TF_TRANSFORM_CANCELLED;
     return TF_TRANSFORM_OK;
+}
+
+TF_WASM_EXPORT
+uint32_t tf_wasm_transform_owned_csr_info(uint32_t handle, uint32_t out_info_offset) {
+    tf_wasm_handle_slot *slot = tf_wasm_get_slot(handle, TF_WASM_HANDLE_OWNED_CSR);
+    if (!slot || !tf_wasm_heap_span(out_info_offset, sizeof(tf_wasm_csr_info_v1)))
+        return TF_TRANSFORM_INVALID_ARGUMENT;
+    const tf_owned_csr_v1 *csr = &((tf_wasm_owned_csr *)slot->pointer)->value;
+    if (csr->data_bytes > UINT32_MAX || csr->indices_bytes > UINT32_MAX
+        || csr->indptr_bytes > UINT32_MAX) return TF_TRANSFORM_INTERNAL;
+    tf_wasm_csr_info_v1 info = {
+        1, sizeof(info), csr->dtype, csr->flags,
+        (uint32_t)csr->rows, (uint32_t)csr->columns, (uint32_t)csr->nnz,
+        (uint32_t)csr->data_bytes, (uint32_t)csr->indices_bytes, (uint32_t)csr->indptr_bytes
+    };
+    return tf_wasm_write(out_info_offset, &info, sizeof(info))
+        ? TF_TRANSFORM_OK : TF_TRANSFORM_INVALID_ARGUMENT;
+}
+
+TF_WASM_EXPORT
+uint32_t tf_wasm_transform_owned_csr_copy(
+    uint32_t handle, uint32_t array_kind, uint32_t destination_offset,
+    uint32_t destination_capacity) {
+    tf_wasm_handle_slot *slot = tf_wasm_get_slot(handle, TF_WASM_HANDLE_OWNED_CSR);
+    if (!slot || array_kind > 2) return TF_TRANSFORM_INVALID_ARGUMENT;
+    const tf_owned_csr_v1 *csr = &((tf_wasm_owned_csr *)slot->pointer)->value;
+    const void *source = array_kind == 0 ? (const void *)csr->data
+        : array_kind == 1 ? (const void *)csr->indices : (const void *)csr->indptr;
+    size_t bytes = array_kind == 0 ? csr->data_bytes
+        : array_kind == 1 ? csr->indices_bytes : csr->indptr_bytes;
+    if (bytes > destination_capacity) return TF_TRANSFORM_RESOURCE_LIMIT;
+    uint8_t *destination = tf_wasm_heap_span(destination_offset, destination_capacity);
+    if (destination_capacity && !destination) return TF_TRANSFORM_INVALID_ARGUMENT;
+    for (size_t offset = 0; offset < bytes;) {
+        size_t chunk = bytes - offset;
+        if (chunk > TF_TRANSFORM_CANCEL_BYTES_V1) chunk = TF_TRANSFORM_CANCEL_BYTES_V1;
+        if (tf_wasm_cancel_poll(slot->token)) return TF_TRANSFORM_CANCELLED;
+        memcpy(destination + offset, (const uint8_t *)source + offset, chunk);
+        offset += chunk;
+    }
+    return tf_wasm_cancel_poll(slot->token) ? TF_TRANSFORM_CANCELLED : TF_TRANSFORM_OK;
 }
 
 TF_WASM_EXPORT

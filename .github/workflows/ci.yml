@@ -8,7 +8,6 @@ on:
       - 'scripts/**'
       - 'py/**'
       - 'js/**'
-      - 'app/**'
       - 'Makefile'
       - 'CMakeLists.txt'
       - 'README.md'
@@ -23,7 +22,6 @@ on:
       - 'scripts/**'
       - 'py/**'
       - 'js/**'
-      - 'app/**'
       - 'Makefile'
       - 'CMakeLists.txt'
       - 'README.md'
@@ -94,7 +92,6 @@ jobs:
         run: |
           npm ci
           npm install -g node-gyp
-          (cd app && npm ci)
           (cd js && npm ci)
 
       - name: Python and property tests

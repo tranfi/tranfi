@@ -17,14 +17,14 @@ Usage:
 
 from .pipeline import (pipeline, param, expr, Pipeline, PipelineResult,
                        load_recipe, save_recipe, compile_dsl)
-from ._ffi import compile_to_sql
+from ._ffi import compile_to_sql, parse_dsl, format_dsl
 from ._ffi import version
-from .transform import (DenseResult, TranfiTransformError, TransformAnalyzer,
+from .transform import (CSRResult, DenseResult, TranfiTransformError, TransformAnalyzer,
                         TransformApply, TransformCancelToken, TransformLimits,
                         TransformPlan, TransformRecipe, safe_transform_limits)
 from . import _ffi
 
-__version__ = '0.2.1'
+__version__ = '0.2.6'
 
 
 def recipes():
@@ -52,7 +52,8 @@ class codec:
             max_record_bytes=64 * 1024 * 1024, max_columns=8192, comment=None, trim_ws=True,
             skip_empty_rows=False, skip_repeated_header=False, skip=0, n_max=None, max_rows=None, audit=False, audit_limit=None,
             audit_include_row=None, audit_columns=None, audit_redact=None,
-            audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None):
+            audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None,
+            infer=True, type_errors='null', infer_batches=False, safe_integers=False):
         """CSV codec. Use encode=True for encoding (output), False for decoding (input)."""
         args = {}
         if delimiter != ',':
@@ -64,6 +65,14 @@ class codec:
         if repair:
             args['repair'] = True
         if not encode:
+            if not infer:
+                args['infer'] = False
+            if infer_batches:
+                args['infer_batches'] = True
+            if safe_integers:
+                args['safe_integers'] = True
+            if type_errors != 'null':
+                args['type_errors'] = type_errors
             if mode is not None:
                 args['mode'] = mode
             if strict:
@@ -117,7 +126,8 @@ class codec:
                    max_record_bytes=64 * 1024 * 1024, max_columns=8192, comment=None, trim_ws=True,
                    skip_empty_rows=False, skip_repeated_header=False, skip=0, n_max=None, max_rows=None, audit=False, audit_limit=None,
                    audit_include_row=None, audit_columns=None, audit_redact=None,
-                   audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None):
+                   audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None,
+                   infer=True, type_errors='null', infer_batches=False, safe_integers=False):
         """CSV decoder."""
         return codec.csv(delimiter=delimiter, header=header, batch_size=batch_size,
                          encode=False, nulls=nulls, quoted_nulls=quoted_nulls,
@@ -128,7 +138,9 @@ class codec:
                          n_max=n_max, max_rows=max_rows, audit=audit, audit_limit=audit_limit,
                          audit_include_row=audit_include_row, audit_columns=audit_columns,
                          audit_redact=audit_redact, audit_hash_columns=audit_hash_columns,
-                         audit_max_bytes=audit_max_bytes, audit_max_cell_bytes=audit_max_cell_bytes)
+                         audit_max_bytes=audit_max_bytes, audit_max_cell_bytes=audit_max_cell_bytes,
+                         infer=infer, type_errors=type_errors, infer_batches=infer_batches,
+                         safe_integers=safe_integers)
 
     @staticmethod
     def csv_encode(delimiter=','):
@@ -164,9 +176,10 @@ class codec:
                            max_record_bytes=max_record_bytes)
 
     @staticmethod
-    def jsonl_encode():
-        """JSON Lines encoder."""
-        return {'op': 'codec.jsonl.encode', 'args': {}}
+    def jsonl_encode(safe_integers=False):
+        """JSON Lines encoder; optionally preserve JS-unsafe integers as strings."""
+        return {'op': 'codec.jsonl.encode',
+                'args': {'safe_integers': True} if safe_integers else {}}
 
     @staticmethod
     def text(batch_size=1024, encode=False, max_error_bytes=4096,

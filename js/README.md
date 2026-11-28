@@ -1,5 +1,9 @@
 # tranfi (Node.js / WASM)
 
+This package contains the Tranfi engine and processing CLI. The interactive app
+is StatSim Transform, distributed separately and hosted by JSEE. `tranfi serve`
+is no longer included.
+
 Tranfi transforms CSV, JSON Lines and plain text as streams. In Node.js it runs
 on a native C core; in the browser it runs on WebAssembly. Data flows through in
 chunks, so most pipelines use a small, fixed amount of memory however large the
@@ -155,9 +159,9 @@ for await (const chunk of p.toReadable({ inputFile: "data.csv" })) {
 const result2 = await p.run({ inputStream: createReadStream("data.csv") })
 
 // .gz input files are decompressed as streaming sources by default.
-const gz = await p.run({ inputFile: "events.jsonl.gz" })
-const raw = await p.run({ inputFile: "events.jsonl.gz", compression: "none" })
-const streamGz = await p.run({ inputStream: createReadStream("events.jsonl.gz"), compression: "gzip" })
+const events = pipeline('jsonl | jsonl')
+const gz = await events.run({ inputFile: "events.jsonl.gz" })
+const streamGz = await events.run({ inputStream: createReadStream("events.jsonl.gz"), compression: "gzip" })
 
 // Multiple files stream sequentially through one pipeline.
 const inputFiles = ["part-a.csv", "part-b.csv"]
@@ -196,7 +200,31 @@ runWorkerServer()
 
 The Worker protocol streams chunks with transferable buffers and sends progress, stats, errors, and cancellation messages around the same WASM `create/push/pull/finish/free` API; it is not a separate IR target.
 
-The bundled Tranfi app runner is also preview-bounded by default: file chunks are streamed into WASM, main output is drained incrementally into a table preview capped by hidden `preview_rows` (default 200), and full output text is only materialized when `collect_output` is explicitly true in the schema.
+The separate `@statsim/transform` app provides the JSEE interface; the engine package contains no dashboard.
+
+For an existing browser worker, `tf.stream(plan, chunks, options)` consumes an
+async iterable of `Uint8Array` chunks without creating another worker. `plan` is
+a DSL string, a structured `{steps}` plan, or a step array. It yields
+`{channel, data}` where channel is `output`, `errors`, `stats`, or `samples` and
+data is a `Uint8Array`. Await storage writes inside the loop: the generator does
+not read more input until the consumer advances it. It drains all four channels
+after each push and finish step. Cancellation, exceptions and early loop exit
+free the pipeline. Options include `signal`, `chunkSize` (default 65536), and the
+same explicit blocking/memory/host policy options as `run`.
+
+Row snapshots from `tee` and audit channels encode dates/timestamps as ISO
+strings and int64 values outside JavaScript's safe integer range as decimal
+strings. Redacted and hashed columns still follow their explicit audit policy.
+
+```js
+import createTranfi from 'tranfi/wasm'
+
+const tf = await createTranfi()
+const file = new Blob(['name,age\nAlice,30\nBob,15\n'])
+for await (const { channel, data } of tf.stream('csv | filter "age >= 18" | csv', file.stream())) {
+  if (channel === 'output') console.log(new TextDecoder().decode(data))
+}
+```
 
 ### Prepared reusable transforms
 
@@ -205,7 +233,7 @@ the same plan to new batches. Analyze the reference batches, finalize the plan,
 and apply it. Replaying the reference data through that plan gives a second-pass
 `fit_transform` workflow.
 
-Inputs are typed `float32`/`float64` columns. This example learns mean imputation
+Inputs are typed `float32`/`float64` or `utf8` columns. This example learns mean imputation
 and standard scaling, applies them to the reference batch, and exports the plan:
 
 ```js
@@ -251,6 +279,13 @@ analyzer.close()
 recipe.close()
 ```
 
+Use `apply.runCSR(table)` for sparse output with `rows`, `columns`,
+`Float64Array data`, and `Int32Array indices`/`indptr`. One-hot columns are emitted
+without allocating a dense matrix. Omitted entries are positive zero; missing
+values and negative zero remain explicit. The same TFTR plan supports either
+layout. Logical output-element limits still apply, and buffers obey allocation
+limits. The Worker client's `applyTransform` accepts `{ output: 'csr' }`.
+
 <details markdown="1">
 <summary>Available methods, missing values and kind inference</summary>
 
@@ -259,7 +294,7 @@ Recipe fields use the same names in all bindings.
 | Recipe field | Choices / behavior |
 |--------------|--------------------|
 | Numeric `impute.op` | `none`, `zero`, `constant`, `mean`, exact `median` |
-| Numeric `normalize.op` | `none`, `standard`, `minmax` |
+| Numeric `normalize.op` | `none`, `standard`, `minmax`, `robust`, `robust_smooth` |
 | Categorical `impute.op` | `none` or mode; mode supports `allMissing` of `error` or `zero` |
 | Categorical `encode.op` | `none`, `label`, `onehot` |
 | Label unknown policy | `error`, `sentinel`, `other` |
@@ -301,7 +336,7 @@ Tags must match the input dtype; represent negative zero as positive zero.
 - An all-missing zero fallback must exist in the dictionary.
 - Fixed encoding without imputation can finalize without training rows.
 
-String categories, categorical constant imputation and fixed dictionaries
+Fixed string dictionaries, categorical constant imputation and fixed dictionaries
 combined with kind inference are not supported.
 
 </details>
@@ -353,6 +388,11 @@ Start with a decoder and finish with an encoder. Input and output formats can di
 | JSON Lines | `codec.jsonl({ batchSize, onError, maxErrorBytes, maxRecordBytes })` | `codec.jsonlEncode()` |
 | Text (one `_line` column) | `codec.text({ batchSize, maxErrorBytes, maxRecordBytes })` | `codec.textEncode()` |
 | Markdown table | — | `codec.tableEncode({ maxWidth, maxRows })` |
+
+CSV headers and values must be valid UTF-8 without embedded NUL. Invalid text
+fails with a header/data-row, column and field-byte location in every CSV mode.
+Convert other encodings to UTF-8 explicitly before decoding; Tranfi does not
+replace malformed bytes or guess an encoding.
 
 **CSV defaults to permissive field-count handling.** Choose `mode: 'strict'`
 (or `strict: true`) to reject width mismatches. Choose `repair: true`
@@ -466,6 +506,14 @@ value. `maxErrorBytes` bounds diagnostic previews, and `maxRecordBytes` caps the
 | `ops.anomaly(column, { threshold, result, missing, onTypeError })` | Streaming z-score anomaly flag |
 | `ops.normalize(columns, { method, audit, auditLimit, missing, onTypeError, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes })` | Blocking minmax/zscore normalization; optional audit records support privacy controls |
 | `ops.acf(column, { lags, missing, onTypeError })` | Blocking autocorrelation table |
+
+`replace` changes string cells and leaves nulls and non-string cells unchanged.
+A missing target column is an error when its input schema is known. Regex mode
+uses POSIX extended expressions: `^` refers to the start of the original cell,
+so replacing `^1` with `a` turns `111` into `a11`. An empty replacement deletes matches.
+
+The WASM regex backend does not correctly match alternatives containing only
+anchors, such as `^|$`.
 
 `columns` may contain exact names or selector strings: `id:score`, `starts_with(score_)`, `ends_with(_id)`, `contains(temp)`, `matches(^score_)`, `where(numeric)`, strict `all_of(score,name)`, lenient `any_of(optional,score)`, exclusions with `!name` or `-name`, and boolean selector algebra such as `starts_with(score_)&where(numeric)`, `starts_with(score_)&!ends_with(raw)`, or `!(id:score)`. Ranges use input schema order and can be reversed. Helper matching is case-insensitive; exact names are case-sensitive. These selectors are resolved by the native schema-aware `select`, `relocate`, and `across` ops in `O(columns)` without retaining rows; SQL lowering rejects selector helpers without a known schema.
 
@@ -712,6 +760,30 @@ console.log(result.rows)        // Array of row objects
 
 ## Advanced
 
+### Lossless recipe editing
+
+`parseDsl(text)` returns the JSON plan as written, without execution optimizations.
+`compileDsl(text)` still prepares an executable plan: for example, it can fuse
+`sort -x | head 2` into `top 2 x`. Use `parseDsl` when editing steps.
+
+```js
+import { parseDsl, formatDsl } from 'tranfi'
+const plan = JSON.parse(await parseDsl('csv | sort -x | head 2 | csv'))
+const text = await formatDsl(plan) // also accepts a JSON string
+```
+
+These functions are available through the browser/WASM runtime too. They never
+read input data or execute operations. Parsing is syntactic, not execution or
+schema validation. Aliases and whitespace may be normalized.
+
+Formatting uses the existing pipe grammar and verifies the resulting operation
+names and arguments by parsing them again. If a setting has no exact spelling,
+it throws instead of omitting it. Arbitrary nested arguments, embedded double
+quotes, NUL characters, and project metadata such as disabled steps are not
+representable. Preserve the original plan/project when formatting fails. Known
+compiler annotations (memory, emission and schema estimates) are not recipe
+settings and are regenerated rather than encoded in the text.
+
 ### DSL compilation
 
 ```js
@@ -787,3 +859,111 @@ and per-cell null bitmaps.
 Input streaming still collects the final output by default. Choose a streaming
 sink for large outputs; row-local and bounded-state operators stream under the
 default strict native memory policy.
+
+### Robust prepared transforms
+
+Numeric normalization accepts `robust` (median centering, IQR scaling) and
+`robust_smooth` (the same, followed by `z / sqrt(1 + (z/3)^2)`). Quartiles use
+linear interpolation after imputation. A zero IQR uses half the fitted range;
+constant training columns map to zero. Exact order statistics obey the existing
+allocation and resident-state limits.
+
+Categorical `encode.op: "onehot_binary"` compresses exactly two fitted categories
+into one signed column: sorted first +1, second -1. With `impute.op: "none"`
+and `unknown: "all_zero"`, missing and unseen values map to zero. Other
+cardinalities, or an explicit other-category output, use ordinary one-hot columns.
+Signed output fields use role `binary`; their category identifies the +1 value.
+The recipe, statistics and output schema survive plan export/import.
+
+### Learned string categories
+
+Declare a schema field with `dtype: "utf8"` and a categorical recipe with label
+or one-hot encoding. Supply its `data` as a string array (Python: list/tuple).
+Missing cells use `null`/`None` with a cleared bit in the existing validity bitmap;
+empty strings remain valid categories. NUL and invalid Unicode are rejected.
+Dictionaries, mode, and unknown-category policy are learned by the C prepared
+transform and saved in the same TFTR plan. Schema category tags use
+`{"t":"str","v":"North"}`. Older readers that lack UTF-8 support reject these plans.
+The `allMissing: "zero"` categorical fallback is the empty string for UTF-8.
+Category counts, UTF-8 bytes, retained memory and output width remain bounded by
+transform limits. Fixed declared dictionaries currently support numeric types only.
+
+### CSV identity and JavaScript integer boundaries
+
+For literal CSV fields (including headers), use `codec.csv({ infer: false })`
+or `csv infer=false`. For typed input that rejects values incompatible with the
+inferred column type, use `codec.csv({ typeErrors: 'error' })` or
+`csv type_errors=error`. The default remains inference with incompatible values
+converted to null. Missing fields follow the existing null policy.
+
+Use `codec.jsonlEncode({ safeIntegers: true })` or `jsonl safe_integers=true`
+before JavaScript JSON parsing to encode int64 values outside the safe integer
+range as decimal strings. Other numbers and the default JSONL format are unchanged.
+
+### Selected columns and typed batch scanning
+
+```js
+import tranfi from 'tranfi' // native first, WASM fallback in Node
+import { createReadStream } from 'node:fs'
+const file = createReadStream('observations.csv')
+const table = await tranfi.readColumns(file, {
+  columns: ['x', 'label'],
+  stringColumns: ['label'], // preserve labels such as 001
+  columnNulls: { x: ['', 'NA'] },
+  inferBatches: true, // collected tables reconcile empty/int/float batches
+  safeIntegers: true, // reject integer tokens that would lose precision
+  maxCells: 2_000_000, // optional additional consumer constraint
+  maxBytes: 64 * 1024 * 1024
+})
+```
+
+In browsers, the same methods are on `await require('tranfi/wasm')()`.
+`readColumns` reads bounded chunks and retains only the requested columns, in the
+requested order. It returns `{ rows, cols, schema, columns }`. Each schema field
+has `id`, `name`, `dtype`; each column has `data` and a packed `validity` bitmap
+(one bit per row, 1 = present). Types are `bool` (Uint8Array), `int64` and
+`timestamp` (BigInt64Array), `float64` (Float64Array), `date` (Int32Array), and
+`utf8` (string/null array), and `null` (an entirely missing column). Dates are days since the epoch; timestamps are
+microseconds. Integer conversion for numerical models is the consumer's decision.
+Numeric null slots are zeroed; their validity bit determines missingness.
+
+Input can be CSV text, bytes, File/Blob, an async byte stream, or a replayable
+`{ size, read(offset, length) }` source. UTF-8 BOM is removed at this boundary.
+The native decoder owns strict CSV parsing and inference. Empty/duplicate headers,
+ragged records and late type conflicts fail. Default missing values are empty
+fields; `columnNulls` explicitly overrides tokens per column. `stringColumns`
+prevents inference from changing lexical labels. Unselected columns are still
+syntax-checked but do not impose inferred types on later records. `infer: false`
+preserves all fields as strings. `delimiter` defaults to comma.
+
+Defaults: 64 MiB estimated retained-column memory
+(including the final concatenation), and 1 MiB per record. These are collection
+budgets, not file-size limits or a guarantee about the caller's total heap.
+The decoder emits at 1,024 rows or a 1 MiB input-byte target, whichever comes
+first. One complete record can cross the byte target. By default native inference
+freezes at that first batch. With `inferBatches: true`, C infers each bounded batch;
+`readColumns` reconciles null → observed type and int64 → float64, rejecting other
+type changes. `scan` callers opting in must reconcile batch schemas themselves.
+`safeIntegers: true` rejects integer tokens or int64 columns that would lose
+precision during float64 conversion. Pure int64 columns remain exact BigInt arrays.
+It does not promise exact representation of arbitrary decimal fractions.
+Entirely missing samples remain unknown, not evidence of categorical values.
+String storage counts two arrays of references and one set of UTF-16 payloads,
+plus per-string overhead. Up to 4,096 distinct strings per column are shared,
+with dictionary overhead included; later unseen values are charged individually.
+`maxCells` is optional. Errors report rows, selected columns and the estimate. Over-budget input stops early and suggests selecting fewer
+columns or filtering/sampling explicitly. No observations are silently sampled.
+
+For bounded streaming consumers, use
+`await tranfi.scan(file, options, async batch => { /* consume batch */ })`.
+The callback receives the same owned table envelope. Retaining batches is the
+caller's responsibility; the scanner retains no full table. `signal` supports
+cancellation between chunks/batches, and pipelines are freed on success or error.
+
+The corresponding CSV-plan options include `infer_batches` and `safe_integers`
+(both opt-in booleans), `string_columns` (names), `infer_columns`
+(names to infer, other columns remain strings), `column_nulls` (name → token
+array), and `max_batch_bytes` (positive byte target). They are opt-in and do not
+change existing pipeline defaults.
+
+Group aggregation accepts `sum`, `avg` (`mean`), `count`, `min` and `max`. Unknown functions or column names are errors. In the DSL use `group-agg city amount:sum score:avg *:count`; a bare `count` is not an aggregation specification. Output names default to `column_function` in both execution and schema inspection.

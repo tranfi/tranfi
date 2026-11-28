@@ -4033,8 +4033,9 @@ static void test_categorical_label_schema_collisions_and_boundaries(void) {
             &output_allocations, &collision_resident, &error)
             == TF_TRANSFORM_OK);
         assert(output_field_count == 1);
+        uint64_t category_count = 0;
         assert(tf_transform_category_plan_requirements(
-            analyzer, 0, &category_resident, &category_allocations, &error)
+            analyzer, 0, &category_resident, &category_allocations, &category_count, &error)
             == TF_TRANSFORM_OK);
         assert(output_allocations > 0 && category_allocations == 1);
         plan_base = sizeof(tf_transform_plan) + input_resident + output_resident;
@@ -4408,8 +4409,9 @@ static void test_categorical_onehot_schema_resources_and_import(void) {
             &output_allocations, &collision_resident, &error)
             == TF_TRANSFORM_OK);
         assert(output_field_count == 1 && output_allocations > 0);
+        uint64_t category_count = 0;
         assert(tf_transform_category_plan_requirements(
-            analyzer, 0, &category_resident, &category_allocations, &error)
+            analyzer, 0, &category_resident, &category_allocations, &category_count, &error)
             == TF_TRANSFORM_OK);
         assert(category_allocations == 1);
         exact_peak = analyzer->resident_state_bytes + sizeof(tf_transform_plan)
@@ -5229,7 +5231,57 @@ static void test_fixed_dictionary_lifecycle(void) {
 
 }
 
+static void test_string_category_schema(void) {
+    tf_transform_recipe *recipe = load_vector_recipe("categorical_mode_onehot_all_zero");
+    tf_field_view_v1 field;
+    tf_schema_view_v1 schema;
+    tf_transform_analyzer *analyzer = NULL;
+    tf_transform_error *error = NULL;
+    /* Additive UTF-8 column dtype, sharing the prepared-transform lifecycle. */
+    make_x0_schema(TF_VIEW_UTF8, &field, &schema);
+    assert(tf_transform_analyzer_create(recipe, &schema, NULL, &analyzer, &error)
+           == TF_TRANSFORM_OK);
+    const char *values[] = {"South", "North", "South", "é", NULL};
+    uint8_t validity = 15;
+    tf_column_view_v1 column;
+    tf_table_view_v1 table;
+    make_f64_table(NULL, 5, &column, &table);
+    column.data = values;
+    column.data_bytes = sizeof(values);
+    column.stride_bytes = sizeof(*values);
+    column.validity = &validity;
+    column.validity_bytes = 1;
+    column.validity_bit_stride = 1;
+    assert(tf_transform_analyzer_push(analyzer, &table, &error) == TF_TRANSFORM_OK);
+    tf_transform_plan *plan = NULL, *restored = NULL;
+    assert(tf_transform_analyzer_finalize(analyzer, &plan, &error) == TF_TRANSFORM_OK);
+    uint8_t *bytes = NULL;
+    size_t size = 0;
+    assert(tf_transform_plan_export(plan, NULL, &bytes, &size, &error) == TF_TRANSFORM_OK);
+    assert(tf_transform_plan_import(bytes, size, NULL, &restored, &error) == TF_TRANSFORM_OK);
+    assert(restored->states[0].value.categorical.impute_bits == 0);
+    tf_transform_plan_destroy(&plan);
+    tf_transform_analyzer_destroy(&analyzer);
+    tf_transform_apply *apply = NULL;
+    assert(tf_transform_apply_create(restored, &schema, NULL, &apply, &error) == TF_TRANSFORM_OK);
+    const char *query[] = {"North", "South", NULL, "unseen", "é"};
+    column.data = query;
+    validity = 27;
+    tf_owned_dense_v1 dense;
+    assert(tf_transform_apply_run(apply, &table, &dense, &error) == TF_TRANSFORM_OK);
+    const double expected[] = {1,0,0, 0,1,0, 0,1,0, 0,0,0, 0,0,1};
+    assert(dense.rows == 5 && dense.columns == 3);
+    assert(memcmp(dense.data, expected, sizeof(expected)) == 0);
+    tf_owned_dense_free(&dense);
+    tf_transform_apply_destroy(&apply);
+    tf_transform_plan_destroy(&restored);
+    tf_transform_bytes_free(&bytes, &size);
+    tf_transform_analyzer_destroy(&analyzer);
+    tf_transform_recipe_destroy(&recipe);
+}
+
 int main(void) {
+    test_string_category_schema();
     test_fixed_dictionary_lifecycle();
     test_abi_and_limits();
     test_sqrt_vectors();

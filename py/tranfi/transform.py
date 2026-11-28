@@ -10,12 +10,14 @@ from . import _ffi
 
 TF_VIEW_FLOAT32 = 0x0101
 TF_VIEW_FLOAT64 = 0x0102
+TF_VIEW_UTF8 = 0x0201
 TF_TRANSFORM_SCHEMA_INPUT = 1
 TF_TRANSFORM_SCHEMA_OUTPUT = 2
 
 _DTYPE_CODES = {
     'float32': TF_VIEW_FLOAT32,
     'float64': TF_VIEW_FLOAT64,
+    'utf8': TF_VIEW_UTF8,
 }
 _DTYPE_FORMATS = {
     TF_VIEW_FLOAT32: ('f', 4),
@@ -112,6 +114,16 @@ class DenseResult:
     rows: int
     columns: int
     data: array
+    dtype: str = 'float64'
+
+
+@dataclass(frozen=True)
+class CSRResult:
+    rows: int
+    columns: int
+    data: array
+    indices: array
+    indptr: array
     dtype: str = 'float64'
 
 
@@ -455,46 +467,76 @@ class _TableOwner:
                       else {'data': column_value})
             if 'data' not in config:
                 raise TypeError(f'table column {index} is missing data')
-            data_view, byte_view = _buffer_views(
-                config['data'], f'table column {index} data')
-            if (rows == 0 and (byte_view.nbytes != 0
-                    or config.get('validity') is not None
-                    or 'validity_bit_offset' in config
-                    or 'validity_bit_stride' in config)):
-                raise TranfiTransformError(
-                    100,
-                    'zero-row column must carry empty data and no validity span')
-            expected_format, item_size = _DTYPE_FORMATS[dtype]
-            actual_format = data_view.format
-            if actual_format and actual_format[0] in '@=':
-                actual_format = actual_format[1:]
-            elif actual_format and actual_format[0] == '<':
-                if sys.byteorder != 'little':
+            text_values = None
+            if dtype == TF_VIEW_UTF8:
+                text_values = config['data']
+                if not isinstance(text_values, (list, tuple)) or len(text_values) != rows:
+                    raise TypeError('UTF-8 data must contain table.rows strings')
+                item_size = ctypes.sizeof(ctypes.c_char_p)
+                stride = config.get('stride_bytes', item_size)
+                if stride != item_size:
+                    raise TypeError('UTF-8 arrays must be contiguous')
+                data_bytes = rows * item_size
+                if data_bytes > limits.max_allocation_bytes:
+                    _resource_limit('UTF-8 pointer array exceeds allocation limit')
+                if rows == 0 and (config.get('validity') is not None
+                        or 'validity_bit_offset' in config or 'validity_bit_stride' in config):
+                    raise TranfiTransformError(100, 'zero-row column must have no validity span')
+                for cell in text_values:
+                    if cell is None:
+                        continue  # The C API checks the validity bit.
+                    try:
+                        length = _utf8_length(
+                            cell, 'UTF-8 cell', cancel_token,
+                            max_bytes=min(limits.max_string_bytes, limits.max_allocation_bytes - 1))
+                    except (TypeError, UnicodeEncodeError) as error:
+                        # Match C argument errors without relabeling resource/cancellation failures.
+                        raise TranfiTransformError(100, str(error)) from error
+                    total_input_bytes += length + 1
+                    if total_input_bytes > max_input_bytes:
+                        _resource_limit('UTF-8 input exceeds byte limit')
+                data_view = byte_view = None
+            else:
+                data_view, byte_view = _buffer_views(
+                    config['data'], f'table column {index} data')
+                if (rows == 0 and (byte_view.nbytes != 0
+                        or config.get('validity') is not None
+                        or 'validity_bit_offset' in config
+                        or 'validity_bit_stride' in config)):
+                    raise TranfiTransformError(
+                        100,
+                        'zero-row column must carry empty data and no validity span')
+                expected_format, item_size = _DTYPE_FORMATS[dtype]
+                actual_format = data_view.format
+                if actual_format and actual_format[0] in '@=':
+                    actual_format = actual_format[1:]
+                elif actual_format and actual_format[0] == '<':
+                    if sys.byteorder != 'little':
+                        raise TypeError(
+                            f'table column {index} must use native-endian values')
+                    actual_format = actual_format[1:]
+                elif actual_format and actual_format[0] in '>!':
+                    if sys.byteorder != 'big':
+                        raise TypeError(
+                            f'table column {index} must use native-endian values')
+                    actual_format = actual_format[1:]
+                if actual_format != expected_format or data_view.itemsize != item_size:
+                    expected_name = (
+                        'float32' if dtype == TF_VIEW_FLOAT32 else 'float64')
                     raise TypeError(
-                        f'table column {index} must use native-endian values')
-                actual_format = actual_format[1:]
-            elif actual_format and actual_format[0] in '>!':
-                if sys.byteorder != 'big':
-                    raise TypeError(
-                        f'table column {index} must use native-endian values')
-                actual_format = actual_format[1:]
-            if actual_format != expected_format or data_view.itemsize != item_size:
-                expected_name = (
-                    'float32' if dtype == TF_VIEW_FLOAT32 else 'float64')
-                raise TypeError(
-                    f'table column {index} must expose native {expected_name} values')
-            stride = _size_t(
-                config.get('stride_bytes', item_size),
-                f'table column {index} stride_bytes', positive=True)
-            data_bytes = 0 if rows == 0 else (rows - 1) * stride + item_size
-            if data_bytes > _SIZE_MAX:
-                raise OverflowError(
-                    f'table column {index} data span exceeds size_t')
-            if data_bytes > byte_view.nbytes:
-                raise ValueError(f'table column {index} data buffer is too small')
-            if data_bytes > limits.max_allocation_bytes:
-                _resource_limit(
-                    'prepared-transform input allocation limit exceeded')
+                        f'table column {index} must expose native {expected_name} values')
+                stride = _size_t(
+                    config.get('stride_bytes', item_size),
+                    f'table column {index} stride_bytes', positive=True)
+                data_bytes = 0 if rows == 0 else (rows - 1) * stride + item_size
+                if data_bytes > _SIZE_MAX:
+                    raise OverflowError(
+                        f'table column {index} data span exceeds size_t')
+                if data_bytes > byte_view.nbytes:
+                    raise ValueError(f'table column {index} data buffer is too small')
+                if data_bytes > limits.max_allocation_bytes:
+                    _resource_limit(
+                        'prepared-transform input allocation limit exceeded')
 
             validity_view = validity_byte_view = None
             validity_bytes = 0
@@ -533,6 +575,7 @@ class _TableOwner:
             if total_input_bytes > max_input_bytes:
                 _resource_limit('prepared-transform input byte limit exceeded')
             prepared.append({
+                'text_values': text_values,
                 'data_view': data_view,
                 'byte_view': byte_view,
                 'data_bytes': data_bytes,
@@ -550,11 +593,21 @@ class _TableOwner:
         for index, item in enumerate(prepared):
             if index % _CANCEL_ITERS == 0:
                 _raise_if_cancelled(cancel_token)
-            data_parts = _buffer_pointer(
-                item['data_view'], item['byte_view'], item['data_bytes'],
-                cancel_token)
-            self._owners.extend(data_parts[:3])
-            pointer = data_parts[3]
+            if item['text_values'] is not None:
+                encoded = []
+                for cell in item['text_values']:
+                    _raise_if_cancelled(cancel_token)
+                    encoded.append(None if cell is None else b''.join(
+                        _utf8_chunks(cell, 'UTF-8 cell', cancel_token)[0]))
+                data_owner = (ctypes.c_char_p * rows)(*encoded)
+                self._owners.extend([encoded, data_owner])
+                pointer = ctypes.addressof(data_owner) if rows else None
+            else:
+                data_parts = _buffer_pointer(
+                    item['data_view'], item['byte_view'], item['data_bytes'],
+                    cancel_token)
+                self._owners.extend(data_parts[:3])
+                pointer = data_parts[3]
             validity_pointer = None
             if item['validity_view'] is not None:
                 validity_parts = _buffer_pointer(
@@ -822,6 +875,13 @@ class TransformApply(_OwnedHandle):
         self._limits = limits
 
     def run(self, table):
+        return self._run(table, sparse=False)
+
+    def run_csr(self, table):
+        """Apply the same plan directly to CSR; omitted entries are positive zero."""
+        return self._run(table, sparse=True)
+
+    def _run(self, table, sparse):
         self._require_open()
         _raise_if_cancelled(self._cancel_token, self)
         try:
@@ -833,34 +893,44 @@ class TransformApply(_OwnedHandle):
                 self.close()
             raise
         _raise_if_cancelled(self._cancel_token, self)
-        dense = _ffi._TfOwnedDenseV1()
+        output = _ffi._TfOwnedCsrV1() if sparse else _ffi._TfOwnedDenseV1()
         error = ctypes.c_void_p()
         lib = _ffi._load_lib()
-        code = lib.tf_transform_apply_run(
-            self._require_open(), ctypes.byref(owner.view),
-            ctypes.byref(dense), ctypes.byref(error))
+        run = lib.tf_transform_apply_run_csr if sparse else lib.tf_transform_apply_run
+        free = lib.tf_owned_csr_free if sparse else lib.tf_owned_dense_free
+        code = run(self._require_open(), ctypes.byref(owner.view),
+                   ctypes.byref(output), ctypes.byref(error))
         if code == 109:
             self.close()
         _check(code, error)
         try:
             try:
                 _raise_if_cancelled(self._cancel_token, self)
-                values = array('d')
-                offset = 0
-                while offset < dense.data_bytes:
-                    _raise_if_cancelled(self._cancel_token, self)
-                    chunk = min(65_536, dense.data_bytes - offset)
-                    values.frombytes(ctypes.string_at(
-                        dense.data + offset, chunk))
-                    offset += chunk
+                buffers = [('data', 'd')]
+                if sparse:
+                    buffers.extend([('indices', 'i'), ('indptr', 'i')])
+                arrays = {}
+                for name, typecode in buffers:
+                    values = array(typecode)
+                    if sparse and typecode == 'i' and values.itemsize != 4:
+                        raise RuntimeError('CSR requires 32-bit C integers')
+                    offset = 0
+                    size = getattr(output, name + '_bytes')
+                    address = getattr(output, name)
+                    while offset < size:
+                        _raise_if_cancelled(self._cancel_token, self)
+                        chunk = min(65_536, size - offset)
+                        values.frombytes(ctypes.string_at(address + offset, chunk))
+                        offset += chunk
+                    arrays[name] = values
                 _raise_if_cancelled(self._cancel_token, self)
-                return DenseResult(
-                    rows=int(dense.rows), columns=int(dense.columns), data=values)
+                result_type = CSRResult if sparse else DenseResult
+                return result_type(rows=int(output.rows), columns=int(output.columns), **arrays)
             except BaseException:
                 self.close()
                 raise
         finally:
-            lib.tf_owned_dense_free(ctypes.byref(dense))
+            free(ctypes.byref(output))
 
 
 def safe_transform_limits():

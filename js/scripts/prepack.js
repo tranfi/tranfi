@@ -30,30 +30,9 @@ if (!fs.existsSync(wasmFile)) {
   run('bash', [path.join(repoDir, 'scripts', 'build-wasm.sh')], repoDir, env)
 }
 
-const appDir = path.join(repoDir, 'app')
-const appPublicWasmDir = path.join(appDir, 'public', 'wasm')
-const appSource = path.join(appDir, 'dist')
-const appDest = path.join(pkgDir, 'app')
-
-fs.mkdirSync(appPublicWasmDir, { recursive: true })
-fs.copyFileSync(wasmFile, path.join(appPublicWasmDir, 'tranfi_core.js'))
-
-if (fs.existsSync(path.join(appDir, 'package.json'))) {
-  run('npm', ['run', 'build'], appDir)
-}
-
-if (fs.existsSync(appSource)) {
-  fs.rmSync(appDest, { recursive: true, force: true })
-  fs.cpSync(appSource, appDest, { recursive: true })
-  for (const extra of ['wasm', 'lib']) {
-    fs.rmSync(path.join(appDest, extra), { recursive: true, force: true })
-  }
-}
-
 const required = [
   path.join(pkgDir, 'csrc'),
-  path.join(pkgDir, 'wasm', 'tranfi_core.js'),
-  path.join(pkgDir, 'app', 'index.html')
+  path.join(pkgDir, 'wasm', 'tranfi_core.js')
 ]
 
 for (const target of required) {

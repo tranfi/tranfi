@@ -22,11 +22,12 @@ NODE_BUILD_ENV += npm_config_nodedir="$(NODE_GYP_NODEDIR)"
 endif
 SANITIZER_RUN := $(shell if command -v setarch >/dev/null 2>&1 && setarch "$$(uname -m)" -R true >/dev/null 2>&1; then printf 'setarch %s -R' "$$(uname -m)"; fi)
 ASAN_OPTIONS ?= halt_on_error=1
-ASAN_RUN := $(SANITIZER_RUN) env ASAN_OPTIONS="$(ASAN_OPTIONS)"
+UBSAN_OPTIONS ?= halt_on_error=1:print_stacktrace=1
+ASAN_RUN := $(SANITIZER_RUN) env ASAN_OPTIONS="$(ASAN_OPTIONS)" UBSAN_OPTIONS="$(UBSAN_OPTIONS)"
 BENCH_ROWS ?= 1000000
 BENCH_SMOKE_ROWS ?= 10000
 
-.PHONY: all build test clean wasm app site verify bench bench-smoke fuzz fuzz-smoke fuzz-nightly fuzz-c-csv fuzz-c-expr fuzz-c-selector fuzz-c-dsl fuzz-c-jsonl fuzz-c-jsonpath
+.PHONY: all build test clean wasm site verify bench bench-smoke fuzz fuzz-smoke fuzz-nightly fuzz-c-csv fuzz-c-expr fuzz-c-selector fuzz-c-dsl fuzz-c-jsonl fuzz-c-jsonpath
 .PHONY: build-c build-debug build-tsan build-node build-wasm build-js build-py sync-js-csrc sync-py-csrc
 .PHONY: check-js-csrc-sync check-py-csrc-sync check-csrc-sync sbom test-packaging test-packaging-install
 .PHONY: test-packaging-node test-packaging-node-install test-packaging-python test-packaging-python-install test-properties
@@ -102,12 +103,13 @@ test-vectors:
 
 test-c: build-c
 	@bash scripts/check-local-diagnostics.sh
-	@cmake --build build --target test_memory test_core test_wasm_api test_transform > /dev/null
+	@cmake --build build --target test_memory test_core test_wasm_api test_transform test_transform_csr > /dev/null
 	@mkdir -p "$(TEST_TMPDIR)/memory"
 	@env $(TEST_MEMORY_ENV) ./build/test_memory
 	@env $(BUILD_ENV) ./build/test_core
 	@env $(BUILD_ENV) ./build/test_wasm_api
 	@env $(BUILD_ENV) ./build/test_transform
+	@env $(BUILD_ENV) ./build/test_transform_csr
 	@env $(BUILD_ENV) bash test/test_cli_memory_policy.sh ./build/tranfi
 
 test-memory: build-c
@@ -121,6 +123,7 @@ test-debug: build-debug
 	@$(ASAN_RUN) env $(TEST_MEMORY_ENV) ./build-debug/test_memory
 	@$(ASAN_RUN) env $(BUILD_ENV) ./build-debug/test_wasm_api
 	@$(ASAN_RUN) env $(BUILD_ENV) ./build-debug/test_transform
+	@$(ASAN_RUN) env $(BUILD_ENV) ./build-debug/test_transform_csr
 	@$(ASAN_RUN) env $(BUILD_ENV) bash test/test_cli_memory_policy.sh ./build-debug/tranfi
 
 test-tsan: build-tsan
@@ -154,19 +157,15 @@ test-wide-csv: build-debug
 test-python: build-c
 	@mkdir -p "$(TEST_TMPDIR)/python"
 	@env $(TEST_PYTHON_ENV) PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 TRANFI_LIB_PATH=build/libtranfi.so \
-		$(PYTEST) test/test_python.py test/test_transform_python.py test/test_parity.py test/test_duckdb.py -v --tb=short
+		$(PYTEST) test/test_python.py test/test_transform_python.py test/test_transform_csr.py test/test_parity.py test/test_duckdb.py test/test_csv_semantics.py test/test_dsl_authoring.py -v --tb=short
 
 # Runs literal README fences; setup/browser exclusions live beside each fence.
 test-readme: build-node build-wasm
 	@env PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 NODE="$(NODE)" $(PYTEST) test/test_readme.py -q -ra
 
 test-node: build-node build-wasm
-	@env $(TEST_NODE_ENV) $(NODE) --test test/test_install_native.js test/test_native_prepared.js test/test_cli_node.js
 	@mkdir -p "$(TEST_TMPDIR)/node"
-	@env $(TEST_NODE_ENV) $(NODE) test/test_node.js
-	@env $(TEST_NODE_ENV) $(NODE) test/test_transform_node.js
-	@env $(TEST_NODE_ENV) $(NODE) test/test_transform_wasm_node.js
-	@env $(TEST_NODE_ENV) $(NODE) test/test_transform_worker_node.js
+	@cd js && env $(TEST_NODE_ENV) $(NPM) test
 
 test-parity: build-c
 	@mkdir -p "$(TEST_TMPDIR)/python"
@@ -273,18 +272,10 @@ build/fuzz_%: test/fuzz_%.c $(FUZZ_SRC) $(FUZZ_HEADERS)
 
 verify: test-vectors build-debug test-debug test-spill-sec test-depth-limits test-float-rt test-wide-csv test-oom test-tsan test-python test-properties test-node test-readme test-packaging fuzz-smoke
 
-# --- App targets ---
+# --- Documentation site ---
 
-app: build-wasm
-	@mkdir -p app/public/wasm
-	@cp js/wasm/tranfi_core.js app/public/wasm/tranfi_core.js
-	@echo "  WASM copied to app/public/wasm/"
-
-# Same Jekyll theme and builder as the GitHub Pages workflow; run bundle install first.
-site: app
-	@cd app && VITE_BASE=/app/ npx vite build 2>&1 | tail -1
+site:
 	@bundle exec jekyll build -d _site
-	@rm -rf _site/app && cp -r app/dist _site/app
 	@echo "  Site OK -> _site/"
 
 # --- Publish targets ---
@@ -294,7 +285,6 @@ publish-python:
 	@cd py && rm -rf dist && \
 		$(PYTHON) scripts/sync-csrc.py && \
 		$(PYTHON) ../scripts/check-csrc-sync.py --mirror py && \
-		rm -rf tranfi/app && cp -r ../app/dist tranfi/app && rm -rf tranfi/app/wasm tranfi/app/lib && \
 		$(PY_BUILD_ENV) $(PYTHON) -m build --sdist && \
 		$(PACKAGE_ENV) $(PYTHON) ../scripts/audit-package-artifacts.py --python-sdist "dist/tranfi-*.tar.gz" && \
 		$(PACKAGE_ENV) $(PYTHON) ../scripts/smoke-install-packages.py --python-sdist "dist/tranfi-*.tar.gz" --python "$(PYTHON)" && \

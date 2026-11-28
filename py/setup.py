@@ -1,4 +1,4 @@
-import glob
+from pathlib import Path
 import os
 import subprocess
 import sys
@@ -10,12 +10,14 @@ repo_root = os.path.dirname(here)
 src_dir = os.path.join(repo_root, 'src')
 
 
-def _repo_source_files():
-    if not os.path.isdir(src_dir):
+def _source_files(directory):
+    if not os.path.isdir(directory):
         return []
     return [
-        name for name in sorted(os.listdir(src_dir))
-        if name.endswith(('.c', '.h'))
+        str(path.relative_to(directory))
+        for path in sorted(Path(directory).rglob('*'))
+        if path.is_file() and (path.suffix in ('.c', '.h')
+                               or path.name.startswith('LICENSE-'))
     ]
 
 
@@ -24,17 +26,20 @@ def _needs_sync(files):
         return False
     if not os.path.isdir(csrc):
         return True
+    if set(files) != set(_source_files(csrc)):
+        return True
     for name in files:
         src = os.path.join(src_dir, name)
         dst = os.path.join(csrc, name)
         if not os.path.isfile(dst):
             return True
-        if os.path.getmtime(src) > os.path.getmtime(dst):
+        if Path(src).read_bytes() != Path(dst).read_bytes():
             return True
     return False
 
 
-repo_files = _repo_source_files()
+# uv extracts sdists into src/. That directory is the package, not canonical C.
+repo_files = _source_files(src_dir) if os.path.isfile(os.path.join(src_dir, 'tranfi.h')) else []
 sync_script = os.path.join(here, 'scripts', 'sync-csrc.py')
 if _needs_sync(repo_files):
     print('setup.py: syncing csrc/ from repo sources...')

@@ -80,3 +80,9 @@ for (const native of [false, true]) {
     }
   })
 }
+
+test('serve points to the separate JSEE app without loading a private server', () => {
+  const result = run(['serve'])
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /StatSim Transform/)
+})

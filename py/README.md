@@ -1,5 +1,9 @@
 # tranfi (Python)
 
+This package contains the Tranfi engine and processing CLI. The interactive app
+is StatSim Transform, distributed separately and hosted by JSEE. `tranfi serve`
+is no longer included.
+
 Tranfi transforms CSV, JSON Lines and plain text as streams, on a native C core.
 Data flows through in chunks, so most pipelines use a small, fixed amount of
 memory however large the input is. Operations that need the whole input, such as
@@ -142,8 +146,8 @@ for chunk in p.iter_chunks(input_file='data.csv'):
     process(chunk)
 
 # .gz input files are decompressed as streaming sources by default
-result = p.run(input_file='events.jsonl.gz')
-raw = p.run(input_file='events.jsonl.gz', compression='none')
+events = tf.pipeline('jsonl | jsonl')
+result = events.run(input_file='events.jsonl.gz')
 
 # Multiple files stream sequentially through one pipeline.
 parts = ['part-a.csv', 'part-b.csv']
@@ -161,7 +165,7 @@ the same plan to new batches. Analyze the reference batches, finalize the plan,
 and apply it. Replaying the reference data through that plan gives a second-pass
 `fit_transform` workflow.
 
-Inputs are typed `float32`/`float64` columns. This example learns mean imputation
+Inputs are typed `float32`/`float64` or `utf8` columns. This example learns mean imputation
 and standard scaling, applies them to the reference batch, and exports the plan:
 
 ```python
@@ -207,6 +211,13 @@ with tf.TransformRecipe.from_json(json.dumps(recipe_spec)) as recipe:
             recipe_sha256 = plan.recipe_sha256()
 ```
 
+Use `apply.run_csr(table)` for sparse output. Its `CSRResult` contains `rows`,
+`columns`, and owned `array` buffers: double `data`, int32 `indices` and `indptr`.
+One-hot expansion allocates no dense matrix. Omitted entries are positive zero;
+NaN and negative zero remain explicit. Dense and sparse application use the same
+TFTR plan and logical output-element limits. Allocation limits apply to each
+output buffer. NumPy and SciPy are optional consumers, not dependencies.
+
 <details markdown="1">
 <summary>Available methods, missing values and kind inference</summary>
 
@@ -215,7 +226,7 @@ Recipe fields use the same names in all bindings.
 | Recipe field | Choices / behavior |
 |--------------|--------------------|
 | Numeric `impute.op` | `none`, `zero`, `constant`, `mean`, exact `median` |
-| Numeric `normalize.op` | `none`, `standard`, `minmax` |
+| Numeric `normalize.op` | `none`, `standard`, `minmax`, `robust`, `robust_smooth` |
 | Categorical `impute.op` | `none` or mode; mode supports `allMissing` of `error` or `zero` |
 | Categorical `encode.op` | `none`, `label`, `onehot` |
 | Label unknown policy | `error`, `sentinel`, `other` |
@@ -257,7 +268,7 @@ Tags must match the input dtype; represent negative zero as positive zero.
 - An all-missing zero fallback must exist in the dictionary.
 - Fixed encoding without imputation can finalize without training rows.
 
-String categories, categorical constant imputation and fixed dictionaries
+Fixed string dictionaries, categorical constant imputation and fixed dictionaries
 combined with kind inference are not supported.
 
 </details>
@@ -287,6 +298,11 @@ Start with a decoder and finish with an encoder. Input and output formats can di
 | JSON Lines | `codec.jsonl(batch_size, on_error, max_error_bytes, max_record_bytes)` | `codec.jsonl_encode()` |
 | Text (one `_line` column) | `codec.text(batch_size, max_error_bytes, max_record_bytes)` | `codec.text_encode()` |
 | Markdown table | — | `codec.table_encode(max_width, max_rows)` |
+
+CSV headers and values must be valid UTF-8 without embedded NUL. Invalid text
+fails with a header/data-row, column and field-byte location in every CSV mode.
+Convert other encodings to UTF-8 explicitly before decoding; Tranfi does not
+replace malformed bytes or guess an encoding.
 
 **CSV defaults to permissive field-count handling.** Choose `mode='strict'`
 (or `strict=True`) to reject width mismatches. Choose `repair=True`
@@ -400,6 +416,14 @@ value. `max_error_bytes` bounds diagnostic previews, and `max_record_bytes` caps
 | `ops.anomaly(column, threshold=3.0, result=None, missing=None, on_type_error=None)` | Streaming z-score anomaly flag |
 | `ops.normalize(columns, method='minmax', audit=False, audit_limit=None, missing=None, on_type_error=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Blocking minmax/zscore normalization; optional audit records support privacy controls |
 | `ops.acf(column, lags=20, missing=None, on_type_error=None)` | Blocking autocorrelation table |
+
+`replace` changes string cells and leaves nulls and non-string cells unchanged.
+A missing target column is an error when its input schema is known. Regex mode
+uses POSIX extended expressions: `^` refers to the start of the original cell,
+so replacing `^1` with `a` turns `111` into `a11`. An empty replacement deletes matches.
+
+The WASM regex backend does not correctly match alternatives containing only
+anchors, such as `^|$`.
 
 `columns` may contain exact names or selector strings: `id:score`, `starts_with(score_)`, `ends_with(_id)`, `contains(temp)`, `matches(^score_)`, `where(numeric)`, strict `all_of(score,name)`, lenient `any_of(optional,score)`, exclusions with `!name` or `-name`, and boolean selector algebra such as `starts_with(score_)&where(numeric)`, `starts_with(score_)&!ends_with(raw)`, or `!(id:score)`. Ranges use input schema order and can be reversed. Helper matching is case-insensitive; exact names are case-sensitive. These selectors are resolved by the native schema-aware `select`, `relocate`, and `across` ops in `O(columns)` without retaining rows; SQL lowering rejects selector helpers without a known schema.
 
@@ -614,6 +638,23 @@ separate compatibility tests and SQL-generation rules.
 
 ## Advanced
 
+### Lossless recipe editing
+
+```python
+import json
+import tranfi as tf
+plan = json.loads(tf.parse_dsl('csv | sort -x | head 2 | csv'))
+text = tf.format_dsl(plan)  # also accepts a JSON string
+```
+
+Unlike `compile_dsl`, `parse_dsl` preserves authored step boundaries and does not
+apply execution optimizations. Parsing is syntactic: it reads no data and does
+not validate the pipeline against an input schema. Formatting verifies that the
+existing pipe grammar can retain every operation and argument. Unsupported
+settings or project metadata raise `ValueError`; keep the original plan rather
+than discarding those values. Whitespace, aliases and compiler annotations may
+be normalized. No JSON-argument syntax is added.
+
 ### DSL compilation
 
 <!-- readme-test: python-api -->
@@ -667,3 +708,39 @@ engine, with typed columns (`bool`, `int64`, `float64`, `string`, `date`,
 Input streaming still collects the final output by default. Choose a streaming
 sink for large outputs; row-local and bounded-state operators stream under the
 default strict native memory policy.
+
+### Robust prepared transforms
+
+Numeric normalization accepts `robust` (median centering, IQR scaling) and
+`robust_smooth` (the same, followed by `z / sqrt(1 + (z/3)^2)`). Quartiles use
+linear interpolation after imputation. A zero IQR uses half the fitted range;
+constant training columns map to zero. Exact order statistics obey the existing
+allocation and resident-state limits.
+
+Categorical `encode.op: "onehot_binary"` compresses exactly two fitted categories
+into one signed column: sorted first +1, second -1. With `impute.op: "none"`
+and `unknown: "all_zero"`, missing and unseen values map to zero. Other
+cardinalities, or an explicit other-category output, use ordinary one-hot columns.
+Signed output fields use role `binary`; their category identifies the +1 value.
+The recipe, statistics and output schema survive plan export/import.
+
+### Learned string categories
+
+Declare a schema field with `dtype: "utf8"` and a categorical recipe with label
+or one-hot encoding. Supply its `data` as a string array (Python: list/tuple).
+Missing cells use `null`/`None` with a cleared bit in the existing validity bitmap;
+empty strings remain valid categories. NUL and invalid Unicode are rejected.
+Dictionaries, mode, and unknown-category policy are learned by the C prepared
+transform and saved in the same TFTR plan. Schema category tags use
+`{"t":"str","v":"North"}`. Older readers that lack UTF-8 support reject these plans.
+The `allMissing: "zero"` categorical fallback is the empty string for UTF-8.
+Category counts, UTF-8 bytes, retained memory and output width remain bounded by
+transform limits. Fixed declared dictionaries currently support numeric types only.
+
+CSV decoding optionally accepts `infer_batches=True` for consumers that reconcile
+batch schemas. Ordinary pipelines still freeze inference at the first batch.
+`safe_integers=True` rejects integer tokens that would lose precision when inferred
+as float64; pure int64 columns remain exact. These options are accepted by both
+`codec.csv` and `codec.csv_decode`.
+
+Group aggregation accepts `sum`, `avg` (`mean`), `count`, `min` and `max`. Unknown functions or column names are errors. In the DSL use `group-agg city amount:sum score:avg *:count`; a bare `count` is not an aggregation specification. Output names default to `column_function` in both execution and schema inspection.

@@ -560,7 +560,7 @@ static void test_batch_schema_copy_helpers(void) {
     assert(tf_batch_expose_row(fmt_dst, 0) == TF_OK);
     assert(strcmp(tf_batch_get_string(fmt_dst, 0, 0), "true") == 0);
     assert(strcmp(tf_batch_get_string(fmt_dst, 0, 1), "-42") == 0);
-    assert(strcmp(tf_batch_get_string(fmt_dst, 0, 2), "0.10000000000000001") == 0);
+    assert(strcmp(tf_batch_get_string(fmt_dst, 0, 2), "0.1") == 0);
     assert(strcmp(tf_batch_get_string(fmt_dst, 0, 3), "ok") == 0);
     assert(strcmp(tf_batch_get_string(fmt_dst, 0, 4), "2024-03-15") == 0);
     assert(strcmp(tf_batch_get_string(fmt_dst, 0, 5), "2024-03-15T12:34:56.12Z") == 0);
@@ -818,6 +818,29 @@ static void test_expr_bool_literals(void) {
  * Full pipeline tests
  * ================================================================ */
 
+static void test_pipeline_csv_empty_chunks(void) {
+    const char *dsl = "csv | csv";
+    char *error = NULL;
+    char *config = tf_compile_dsl(dsl, strlen(dsl), &error);
+    assert(config && !error);
+    tf_pipeline *p = tf_pipeline_create(config, strlen(config));
+    free(config);
+    assert(p);
+    /* Empty pushes before allocation and between CR/LF must preserve state. */
+    assert(tf_pipeline_push(p, NULL, 0) == TF_OK);
+    const char *first = "x\r";
+    assert(tf_pipeline_push(p, (const uint8_t *)first, strlen(first)) == TF_OK);
+    assert(tf_pipeline_push(p, NULL, 0) == TF_OK);
+    const char *last = "\n1\r\n";
+    assert(tf_pipeline_push(p, (const uint8_t *)last, strlen(last)) == TF_OK);
+    assert(tf_pipeline_push(p, NULL, 0) == TF_OK);
+    assert(tf_pipeline_finish(p) == TF_OK);
+    uint8_t out[32];
+    int n = tf_pipeline_pull(p, TF_CHAN_MAIN, out, sizeof(out));
+    assert(n == 4 && memcmp(out, "x\n1\n", 4) == 0);
+    tf_pipeline_free(p);
+}
+
 static void test_pipeline_csv_passthrough(void) {
     const char *plan =
         "{\"steps\":["
@@ -902,6 +925,19 @@ static void test_pipeline_csv_header_false(void) {
     assert(strcmp(out, "col1,col2\n") == 0);
 }
 
+static void test_pipeline_csv_crlf_chunk_boundaries(void) {
+    const char *plan = "{\"steps\":[{\"op\":\"codec.csv.decode\",\"args\":{\"strict\":true,\"trim_ws\":false}},{\"op\":\"codec.jsonl.encode\"}]}";
+    const char *input = "name,x\r\n\"a\nline\",1\r\nother,3\r\n\r\ntail,4\r";
+    char expected[2048], actual[2048];
+    run_plan_chunked(plan, input, strlen(input), expected, sizeof(expected));
+    for (size_t chunk = 1; chunk <= strlen(input); chunk++) {
+        run_plan_chunked(plan, input, chunk, actual, sizeof(actual));
+        assert(strcmp(actual, expected) == 0);
+    }
+    /* A real blank line remains a row; joining CRLF is not skip-empty-rows. */
+    assert(strstr(expected, "{\"name\":null,\"x\":null}") != NULL);
+}
+
 static void assert_csv_float_bits(const char *literal, size_t chunk) {
     const char *plan =
         "{\"steps\":["
@@ -948,6 +984,95 @@ static void assert_jsonl_float_bits(const char *literal, size_t chunk) {
     assert(end_in && *end_in == '\0');
     assert(end_out && (*end_out == '}' || *end_out == '\n'));
     assert(double_bits(got) == double_bits(expected));
+}
+
+static void test_float_format_compact_roundtrip(void) {
+    const double values[] = {0.1, -0.1, 0.3, 1.23456789012345,
+        1.234567890123456, 1.2345678901234567, -0.0, 0.0,
+        0x1p-1074, 0x1p-1022, 0x1.fffffffffffffp+1023};
+    char buf[64];
+    assert(tf_format_float64(buf, 4, 0.1) == TF_OK);
+    assert(strcmp(buf, "0.1") == 0);
+    assert(tf_format_float64(buf, 2, 0.1) == TF_ERROR);
+    assert(tf_format_float64(NULL, sizeof(buf), 0.1) == TF_ERROR);
+    assert(tf_format_float64(buf, 0, 0.1) == TF_ERROR);
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        assert(tf_format_float64(buf, sizeof(buf), values[i]) == TF_OK);
+        assert(double_bits(strtod(buf, NULL)) == double_bits(values[i]));
+    }
+    assert(tf_format_float64(buf, sizeof(buf), 1.234567890123456) == TF_OK);
+    assert(strcmp(buf, "1.234567890123456") == 0);
+    assert(tf_format_float64(buf, sizeof(buf), 1.2345678901234567) == TF_OK);
+    assert(strcmp(buf, "1.2345678901234567") == 0);
+    assert(tf_format_float64(buf, sizeof(buf), INFINITY) == TF_OK);
+    assert(isinf(strtod(buf, NULL)));
+    assert(tf_format_float64(buf, sizeof(buf), NAN) == TF_OK);
+    assert(isnan(strtod(buf, NULL)));
+    /* Deterministic bit patterns cover signs, exponents and subnormals. */
+    uint64_t state = UINT64_C(0x51f15e);
+    for (int i = 0; i < 50000; i++) {
+        state = state * UINT64_C(6364136223846793005) + 1;
+        double value;
+        memcpy(&value, &state, sizeof(value));
+        if (!isfinite(value)) continue;
+        assert(tf_format_float64(buf, sizeof(buf), value) == TF_OK);
+        char *end;
+        double parsed = strtod(buf, &end);
+        assert(*end == '\0');
+        assert(double_bits(parsed) == double_bits(value));
+    }
+}
+
+static void check_float_format_boundary(double value) {
+    if (!isfinite(value)) return;
+    char text[64], guarded[66], *end;
+    assert(tf_format_float64(text, sizeof(text), value) == TF_OK);
+    double parsed = strtod(text, &end);
+    assert(*end == '\0' && double_bits(parsed) == double_bits(value));
+    size_t n = strlen(text);
+    memset(guarded, '#', sizeof(guarded));
+    assert(tf_format_float64(guarded + 1, n, value) == TF_ERROR);
+    assert(guarded[0] == '#' && guarded[n + 1] == '#');
+    assert(tf_format_float64(guarded + 1, n + 1, value) == TF_OK);
+    assert(strcmp(guarded + 1, text) == 0);
+    assert(guarded[0] == '#' && guarded[n + 2] == '#');
+}
+
+static void test_float_format_shortest_boundaries(void) {
+    const double values[] = {0x1p-1074, 1e-4, 1e-5, 1e15, 1e16, 1e23, -0.0};
+    const char *expected[] = {"5e-324", "0.0001", "1e-05", "1000000000000000",
+                              "1e+16", "1e+23", "-0"};
+    char text[64];
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+        assert(tf_format_float64(text, sizeof(text), values[i]) == TF_OK);
+        assert(strcmp(text, expected[i]) == 0);
+        check_float_format_boundary(values[i]);
+    }
+    /* Neighbours straddle rounding and notation transitions. */
+    for (int exponent = -1074; exponent <= 1023; ++exponent) {
+        double v = ldexp(1.0, exponent);
+        check_float_format_boundary(v);
+        check_float_format_boundary(-v);
+        check_float_format_boundary(nextafter(v, 0));
+        check_float_format_boundary(nextafter(v, INFINITY));
+    }
+    for (int exponent = -323; exponent <= 308; ++exponent) {
+        double v = pow(10, exponent);
+        check_float_format_boundary(v);
+        check_float_format_boundary(-v);
+        check_float_format_boundary(nextafter(v, 0));
+        check_float_format_boundary(nextafter(v, INFINITY));
+    }
+}
+
+static void test_pipeline_compact_float_format(void) {
+    char out[512];
+    run_plan_chunked("{\"steps\":[{\"op\":\"codec.csv.decode\"},{\"op\":\"codec.csv.encode\"}]}",
+                     "x\n0.1\n-0.3\n", 1, out, sizeof(out));
+    assert(strcmp(out, "x\n0.1\n-0.3\n") == 0);
+    run_plan_chunked("{\"steps\":[{\"op\":\"codec.csv.decode\"},{\"op\":\"codec.jsonl.encode\"}]}",
+                     "x\n0.1\n-0.3\n", 1, out, sizeof(out));
+    assert(strcmp(out, "{\"x\":0.1}\n{\"x\":-0.3}\n") == 0);
 }
 
 static void test_pipeline_float_roundtrip_bits(void) {
@@ -3009,6 +3134,64 @@ static void test_pipeline_replace_regex(void) {
     tf_pipeline_free(p);
 }
 
+static void test_replace_schema_and_anchors(void) {
+    const struct { const char *pattern, *replacement, *input, *expected; } cases[] = {
+        {"^1", "a", "111", "a11"},
+        {"^1|2", "a", "1122", "a1aa"},
+        {"^", "a", "111", "a111"},
+        {"^|$", "a", "111", "a111a"},
+        {"^$", "a", "", "a"},
+        {"^1", "", "111", "11"},
+        {"1$", "a", "111", "11a"},
+        {"^1|2", "<&>", "1122", "<1>1<2><2>"},
+        {"1", "a", "111", "aaa"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cJSON *args = cJSON_CreateObject();
+        assert(cJSON_AddStringToObject(args, "column", "x"));
+        assert(cJSON_AddStringToObject(args, "pattern", cases[i].pattern));
+        assert(cJSON_AddStringToObject(args, "replacement", cases[i].replacement));
+        assert(cJSON_AddBoolToObject(args, "regex", 1));
+        tf_step *step = tf_replace_create(args);
+        assert(step);
+        cJSON_Delete(args);
+        tf_batch *in = tf_batch_create(1, 2), *out = NULL;
+        assert(in);
+        assert(tf_batch_set_schema(in, 0, "x", TF_TYPE_STRING) == TF_OK);
+        assert(tf_batch_set_string(in, 0, 0, cases[i].input) == TF_OK);
+        assert(tf_batch_expose_row(in, 0) == TF_OK);
+        assert(tf_batch_set_null(in, 1, 0) == TF_OK);
+        assert(tf_batch_expose_row(in, 1) == TF_OK);
+        assert(step->process(step, in, &out, NULL) == TF_OK);
+        assert(out && out->n_rows == 2);
+        assert(strcmp(tf_batch_get_string(out, 0, 0), cases[i].expected) == 0);
+        assert(tf_batch_is_null(out, 1, 0));
+        tf_batch_free(out);
+        tf_batch_free(in);
+        step->destroy(step);
+    }
+    /* Resolve the column even for zero-row batches and without side channels. */
+    for (int regex = 0; regex <= 1; regex++) for (size_t rows = 0; rows <= 1; rows++) {
+        cJSON *args = cJSON_Parse("{\"column\":\"xx\",\"pattern\":\"1\",\"replacement\":\"a\"}");
+        assert(args && cJSON_AddBoolToObject(args, "regex", regex));
+        tf_step *step = tf_replace_create(args);
+        assert(step);
+        cJSON_Delete(args);
+        tf_batch *in = tf_batch_create(1, 1), *out = NULL;
+        assert(in);
+        assert(tf_batch_set_schema(in, 0, "x", TF_TYPE_STRING) == TF_OK);
+        if (rows) {
+            assert(tf_batch_set_string(in, 0, 0, "111") == TF_OK);
+            assert(tf_batch_expose_row(in, 0) == TF_OK);
+        }
+        assert(step->process(step, in, &out, NULL) == TF_ERROR);
+        assert(out == NULL);
+        assert(strstr(tf_last_error(), "replace") && strstr(tf_last_error(), "xx"));
+        tf_batch_free(in);
+        step->destroy(step);
+    }
+}
+
 static void test_dsl_grep_regex(void) {
     /* Test DSL parsing: grep -r "pattern" */
     const char *dsl1 = "text | grep -r \"^error\" | text";
@@ -3590,7 +3773,7 @@ static void test_pipeline_key_state_caps(void) {
 static void test_version(void) {
     const char *v = tf_version();
     assert(v != NULL);
-    assert(strcmp(v, "0.2.1") == 0);
+    assert(strcmp(v, "0.2.6") == 0);
 }
 
 static void test_pipeline_combined(void) {
@@ -4963,6 +5146,36 @@ static void test_ir_schema_passthrough(void) {
     assert(!plan->nodes[1].output_schema.known);
 
     tf_ir_plan_free(plan);
+}
+
+static void test_ir_seeded_schema_description(void) {
+    const char *dsl = "csv | rename x=z | filter \"z > 0\" | select z,y | csv";
+    const char *columns = "[{\"column\":\"x\",\"type\":\"int\"},{\"column\":\"y\",\"type\":\"float\"}]";
+    char *error = NULL;
+    char *plan = tf_compile_dsl(dsl, strlen(dsl), &error);
+    assert(plan && !error);
+    char *description = tf_infer_schema(plan, strlen(plan), columns, strlen(columns), &error);
+    assert(description && !error);
+    cJSON *root = cJSON_Parse(description);
+    cJSON *steps = cJSON_GetObjectItemCaseSensitive(root, "steps");
+    assert(cJSON_GetArraySize(steps) == 5);
+    cJSON *out = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(steps, 3), "output");
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(out, "known")));
+    cJSON *cols = cJSON_GetObjectItemCaseSensitive(out, "columns");
+    assert(cJSON_GetArraySize(cols) == 2);
+    assert(strcmp(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(cols, 0), "column")->valuestring, "z") == 0);
+    assert(strcmp(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(cols, 0), "type")->valuestring, "int") == 0);
+    cJSON_Delete(root); free(description);
+    description = tf_infer_schema(plan, strlen(plan), NULL, 0, &error);
+    assert(description && !error);
+    root = cJSON_Parse(description);
+    steps = cJSON_GetObjectItemCaseSensitive(root, "steps");
+    out = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(steps, 3), "output");
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(out, "known")));
+    cJSON_Delete(root); free(description);
+    const char *invalid = "[{\"column\":\"x\",\"type\":\"made-up\"}]";
+    assert(!tf_infer_schema(plan, strlen(plan), invalid, strlen(invalid), &error));
+    assert(error); free(error); free(plan);
 }
 
 static void test_ir_schema_select_known(void) {
@@ -9186,6 +9399,31 @@ static void test_pipeline_schema_infer(void) {
 }
 
 
+static void test_audit_typed_values(void) {
+    tf_batch *b = tf_batch_create(4, 1);
+    assert(b != NULL);
+    assert(tf_batch_set_schema(b, 0, "date", TF_TYPE_DATE) == TF_OK);
+    assert(tf_batch_set_schema(b, 1, "timestamp", TF_TYPE_TIMESTAMP) == TF_OK);
+    assert(tf_batch_set_schema(b, 2, "large", TF_TYPE_INT64) == TF_OK);
+    assert(tf_batch_set_schema(b, 3, "small", TF_TYPE_INT64) == TF_OK);
+    assert(tf_batch_set_date(b, 0, 0, tf_date_from_ymd(2020, 2, 3)) == TF_OK);
+    assert(tf_batch_set_timestamp(b, 0, 1, tf_timestamp_from_parts(2020, 2, 3, 4, 5, 6, 0)) == TF_OK);
+    assert(tf_batch_set_int64(b, 0, 2, 9007199254740993LL) == TF_OK);
+    assert(tf_batch_set_int64(b, 0, 3, 42) == TF_OK);
+    assert(tf_batch_expose_row(b, 0) == TF_OK);
+    cJSON *row = tf_audit_row_to_json(b, 0, NULL);
+    assert(row != NULL);
+    cJSON *date = cJSON_GetObjectItemCaseSensitive(row, "date");
+    cJSON *timestamp = cJSON_GetObjectItemCaseSensitive(row, "timestamp");
+    cJSON *large = cJSON_GetObjectItemCaseSensitive(row, "large");
+    assert(cJSON_IsString(date) && strcmp(date->valuestring, "2020-02-03") == 0);
+    assert(cJSON_IsString(timestamp) && strcmp(timestamp->valuestring, "2020-02-03T04:05:06Z") == 0);
+    assert(cJSON_IsString(large) && strcmp(large->valuestring, "9007199254740993") == 0);
+    assert(cJSON_GetObjectItemCaseSensitive(row, "small")->valuedouble == 42);
+    cJSON_Delete(row);
+    tf_batch_free(b);
+}
+
 static void test_pipeline_tee_side_channel(void) {
     const char *plan =
         "{\"steps\":["
@@ -12773,6 +13011,23 @@ static void test_dsl_join_eq(void) {
  * Recipe tests
  * ================================================================ */
 
+static void test_dsl_authoring(void) {
+    const char *source = "csv | sort -x | head 0 | csv";
+    char *error = NULL;
+    char *plan = tf_parse_dsl(source, strlen(source), &error);
+    assert(plan && !error && strstr(plan, "\"op\":\"sort\""));
+    char *text = tf_format_dsl(plan, strlen(plan), &error);
+    assert(text && !error);
+    char *again = tf_parse_dsl(text, strlen(text), &error);
+    assert(again && !strcmp(plan, again));
+    tf_string_free(plan); tf_string_free(text); tf_string_free(again);
+    const char *bad = "{\"steps\":[{\"op\":\"head\",\"args\":{\"n\":2},\"enabled\":false}]}";
+    assert(!tf_format_dsl(bad, strlen(bad), &error));
+    assert(error && strstr(error, "lossless")); tf_string_free(error); error = NULL;
+    assert(!tf_format_dsl(NULL, 0, &error));
+    assert(error); tf_string_free(error);
+}
+
 static void test_compile_dsl(void) {
     char *error = NULL;
     char *json = tf_compile_dsl("csv | head 3 | csv", 18, &error);
@@ -13866,6 +14121,57 @@ static void test_dsl_data_prep_ops(void) {
  * Main
  * ================================================================ */
 
+
+/* Text reaches C-string based table/binding APIs only after validation. */
+static void test_csv_text_integrity(void) {
+    const char *plan = "{\"steps\":[{\"op\":\"codec.csv.decode\"},{\"op\":\"codec.csv.encode\"}]}";
+    const struct { const char *data; size_t len; const char *reason; const char *location; } cases[] = {
+        {"x,caf\xe9\n1,ok\n", sizeof("x,caf\xe9\n1,ok\n") - 1, "UTF-8", "header column 2"},
+        {"x,label\n1,caf\xe9\n", sizeof("x,label\n1,caf\xe9\n") - 1, "UTF-8", "data row 1, column 2"},
+        {"x,label\n1,caf\0z\n", sizeof("x,label\n1,caf\0z\n") - 1, "NUL", "data row 1, column 2"},
+        {"x,la\0bel\n1,ok\n", sizeof("x,la\0bel\n1,ok\n") - 1, "NUL", "header column 2"},
+        {"x,label\n1,\xc0\xaf\n", sizeof("x,label\n1,\xc0\xaf\n") - 1, "UTF-8", "data row 1, column 2"},
+        {"x,label\n1,\xed\xa0\x80\n", sizeof("x,label\n1,\xed\xa0\x80\n") - 1, "UTF-8", "data row 1, column 2"},
+        {"x,label\n1,\xf4\x90\x80\x80\n", sizeof("x,label\n1,\xf4\x90\x80\x80\n") - 1, "UTF-8", "data row 1, column 2"}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        for (size_t chunk = 1; chunk <= cases[i].len; ++chunk) {
+            tf_pipeline *p = tf_pipeline_create(plan, strlen(plan));
+            assert(p != NULL);
+            int rc = TF_OK;
+            for (size_t offset = 0; offset < cases[i].len && rc == TF_OK; offset += chunk) {
+                size_t n = cases[i].len - offset;
+                if (n > chunk) n = chunk;
+                rc = tf_pipeline_push(p, (const uint8_t *)cases[i].data + offset, n);
+            }
+            if (rc == TF_OK) rc = tf_pipeline_finish(p);
+            assert(rc == TF_ERROR);
+            assert(strstr(tf_pipeline_error(p), cases[i].reason));
+            assert(strstr(tf_pipeline_error(p), cases[i].location));
+            tf_pipeline_free(p);
+        }
+    }
+}
+
+static void test_csv_collecting_inference(void) {
+    const char *plan = "{\"steps\":[{\"op\":\"codec.csv.decode\",\"args\":{\"batch_size\":2,\"infer_batches\":true,\"safe_integers\":true}},{\"op\":\"codec.jsonl.encode\"}]}";
+    char output[1024];
+    for (size_t chunk = 1; chunk < 20; chunk++) {
+        run_plan_chunked(plan, "x,y\n,1\n,2\n2.5,3\n4,4.5\n", chunk, output, sizeof(output));
+        assert(strcmp(output, "{\"x\":null,\"y\":1}\n{\"x\":null,\"y\":2}\n{\"x\":2.5,\"y\":3}\n{\"x\":4,\"y\":4.5}\n") == 0);
+    }
+    const char *bad[] = {"x\n9007199254740993\n2.5\n", "x\n18446744073709551617\n"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        tf_pipeline *p = tf_pipeline_create(plan, strlen(plan));
+        assert(p);
+        int rc = tf_pipeline_push(p, (const uint8_t *)bad[i], strlen(bad[i]));
+        if (rc == TF_OK) rc = tf_pipeline_finish(p);
+        assert(rc == TF_ERROR);
+        assert(strstr(tf_pipeline_error(p), "unsafe integer"));
+        tf_pipeline_free(p);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) {
         test_filter_count = argc - 1;
@@ -13916,8 +14222,12 @@ int main(int argc, char **argv) {
     TEST(test_expr_bool_literals);
 
     printf("\nPipeline (CSV):\n");
+    TEST(test_pipeline_csv_empty_chunks);
     TEST(test_pipeline_csv_passthrough);
     TEST(test_pipeline_csv_header_false);
+    TEST(test_float_format_compact_roundtrip);
+    TEST(test_float_format_shortest_boundaries);
+    TEST(test_pipeline_compact_float_format);
     TEST(test_pipeline_float_roundtrip_bits);
     TEST(test_pipeline_table_human_float_format);
     TEST(test_pipeline_sink_callbacks);
@@ -13935,6 +14245,7 @@ int main(int argc, char **argv) {
     TEST(test_pipeline_csv_rename);
     TEST(test_pipeline_combined);
     TEST(test_pipeline_csv_null_literals);
+    TEST(test_pipeline_csv_crlf_chunk_boundaries);
     TEST(test_pipeline_csv_quoted_newline_and_escaped_quote_chunks);
     TEST(test_pipeline_csv_unquoted_quote_does_not_merge_records);
     TEST(test_pipeline_csv_repair_diagnostics);
@@ -14036,6 +14347,7 @@ int main(int argc, char **argv) {
 
     printf("\nSchema Inference:\n");
     TEST(test_ir_schema_passthrough);
+    TEST(test_ir_seeded_schema_description);
     TEST(test_ir_schema_select_known);
     TEST(test_ir_schema_rename_known);
     TEST(test_ir_schema_group_agg_preserves_key_types);
@@ -14131,6 +14443,7 @@ int main(int argc, char **argv) {
     TEST(test_pipeline_replace);
     TEST(test_pipeline_replace_audit_side_channel);
     TEST(test_pipeline_replace_regex);
+    TEST(test_replace_schema_and_anchors);
     TEST(test_pipeline_explode);
     TEST(test_pipeline_explode_unpivot_caps);
     TEST(test_pipeline_trim);
@@ -14149,6 +14462,7 @@ int main(int argc, char **argv) {
     TEST(test_selector_depth_limit);
     TEST(test_json_path_depth_limit);
     TEST(test_pipeline_schema_infer);
+    TEST(test_audit_typed_values);
     TEST(test_pipeline_tee_side_channel);
     TEST(test_pipeline_stack_preserves_long_cells);
     TEST(test_pipeline_stack_missing_file_errors);
@@ -14214,6 +14528,7 @@ int main(int argc, char **argv) {
     TEST(test_dsl_join_eq);
 
     printf("\nRecipes:\n");
+    TEST(test_dsl_authoring);
     TEST(test_compile_dsl);
     TEST(test_recipe_roundtrip);
 
@@ -14226,6 +14541,8 @@ int main(int argc, char **argv) {
     TEST(test_recipe_run_dedup);
 
     printf("\nData Prep & Time Series:\n");
+    TEST(test_csv_text_integrity);
+    TEST(test_csv_collecting_inference);
     TEST(test_pipeline_sample_deterministic_seed);
     TEST(test_pipeline_rowid_global);
     TEST(test_pipeline_rowid_unsorted_grouped);

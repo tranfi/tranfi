@@ -381,6 +381,10 @@ async function createTranfi() {
   }
 
   return {
+    ...require('./batches.js')(wasm),
+    readColumns(input, options) { return require('../src/table.js').readColumns(this, input, options) },
+    scan(input, options, onBatch) { return require('../src/table.js').scan(this, input, options, onBatch) },
+
     /** Raw WASM module (for advanced use) */
     _wasm: wasm,
 
@@ -398,19 +402,15 @@ async function createTranfi() {
       return wasm.ccall('wasm_version', 'string', [], [])
     },
 
-    /** Compile DSL string to plan JSON */
-    compileDsl(dsl) {
-      var s = allocString(dsl)
-      var resultPtr = wasm.ccall('wasm_compile_dsl', 'number', ['number', 'number'], [s.ptr, s.len])
-      wasm._free(s.ptr)
-      if (!resultPtr) {
-        var err = wasm.ccall('wasm_pipeline_error', 'string', ['number'], [-1])
-        throw new Error('DSL parse failed: ' + (err || 'unknown error'))
-      }
-      var json = wasm.UTF8ToString(resultPtr)
-      wasm._free(resultPtr)
-      return json
+    describe(input, options) { return require('../src/table.js').describe(this, input, options) },
+    sample(input, options) { return require('../src/table.js').sampleCSV(this, input, options) },
+
+    inferSchema(plan, columns) {
+      return JSON.parse(require('./schema.js')(wasm).inferSchema(
+        typeof plan === 'string' ? plan : JSON.stringify(plan), columns == null ? null : JSON.stringify(columns)))
     },
+
+    ...require('./dsl.js')(wasm),
 
     /** Apply standalone WASM native memory policy to a compiled plan */
     prepareNativePlan(planJson, options) {
@@ -550,6 +550,49 @@ async function createTranfi() {
     /** Free pipeline */
     free(handle) {
       wasm.ccall('wasm_pipeline_free', null, ['number'], [handle])
+    },
+
+    /** Consume byte chunks with backpressure on every output channel. */
+    async *stream(plan, input, options = {}) {
+      const chunkSize = options.chunkSize ?? 65536
+      if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new Error('chunkSize must be a positive integer')
+      options.signal?.throwIfAborted()
+      const json = typeof plan === 'string' ? this.compileDsl(plan) : JSON.stringify(Array.isArray(plan) ? { steps: plan } : plan)
+      const prepared = prepareNativePlan(json, { allowBlocking: options.allowBlocking === true, memory: options.memory, spillDir: options.spillDir })
+      const handle = this.createPipeline(prepared, hostPolicyOptions(options))
+      const api = this, channels = ['output', 'errors', 'stats', 'samples']
+      function* drain() {
+        // Drain side channels too, so a long input cannot accumulate unbounded
+        // diagnostic data while its main output is being consumed.
+        for (let channel = 0; channel < channels.length; channel++) {
+          for (;;) {
+            options.signal?.throwIfAborted()
+            const data = api.pullChunk(handle, channel, chunkSize)
+            if (!data.length) break
+            yield { channel: channels[channel], data }
+          }
+        }
+      }
+      try {
+        for await (const bytes of input) {
+          if (!(bytes instanceof Uint8Array)) throw new TypeError('stream input must yield Uint8Array chunks')
+          for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+            options.signal?.throwIfAborted()
+            this.push(handle, bytes.subarray(offset, offset + chunkSize))
+            yield* drain()
+          }
+        }
+        for (;;) {
+          options.signal?.throwIfAborted()
+          const done = this.finishStep(handle)
+          yield* drain()
+          if (done) break
+        }
+      } finally {
+        // Async-generator return/throw also reaches this path when a consumer
+        // stops early or its artifact write fails.
+        this.free(handle)
+      }
     },
 
     /** Run pipeline with native streaming engine */

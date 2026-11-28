@@ -32,7 +32,10 @@ typedef enum tf_transform_code {
 
 enum {
     TF_VIEW_FLOAT32 = 0x0101,
-    TF_VIEW_FLOAT64 = 0x0102
+    TF_VIEW_FLOAT64 = 0x0102,
+    /* data points to strided const char * values (UTF-8, NUL terminated).
+     * Validity uses the same bitmap contract as numeric columns. */
+    TF_VIEW_UTF8 = 0x0201
 };
 
 #define TF_TRANSFORM_SCHEMA_INPUT  1u
@@ -144,6 +147,25 @@ typedef struct tf_owned_dense_v1 {
     size_t data_bytes;
 } tf_owned_dense_v1;
 
+/* Canonical row-major CSR with sorted, unique int32 column indices. Omitted
+ * entries are +0; NaN and -0 remain explicit. Buffers are owned by this result.
+ * The same plan can produce dense or CSR output without changing TFTR bytes. */
+typedef struct tf_owned_csr_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t dtype;
+    uint32_t flags;
+    size_t rows;
+    size_t columns;
+    size_t nnz;
+    double *data;
+    int32_t *indices;
+    int32_t *indptr;
+    size_t data_bytes;
+    size_t indices_bytes;
+    size_t indptr_bytes;
+} tf_owned_csr_v1;
+
 tf_transform_code tf_transform_limits_init_safe_v1(
     tf_transform_limits_v1 *out, size_t out_size);
 
@@ -174,6 +196,9 @@ tf_transform_code tf_transform_apply_create(
 tf_transform_code tf_transform_apply_run(
     tf_transform_apply *apply, const tf_table_view_v1 *table,
     tf_owned_dense_v1 *out, tf_transform_error **error);
+tf_transform_code tf_transform_apply_run_csr(
+    tf_transform_apply *apply, const tf_table_view_v1 *table,
+    tf_owned_csr_v1 *out, tf_transform_error **error);
 
 void tf_transform_recipe_destroy(tf_transform_recipe **recipe);
 void tf_transform_analyzer_destroy(tf_transform_analyzer **analyzer);
@@ -182,6 +207,7 @@ void tf_transform_apply_destroy(tf_transform_apply **apply);
 void tf_transform_error_destroy(tf_transform_error **error);
 void tf_transform_bytes_free(uint8_t **bytes, size_t *len);
 void tf_owned_dense_free(tf_owned_dense_v1 *dense);
+void tf_owned_csr_free(tf_owned_csr_v1 *csr);
 
 tf_transform_code tf_transform_error_get_code(const tf_transform_error *error);
 const uint8_t *tf_transform_error_message(

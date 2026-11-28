@@ -290,8 +290,9 @@ static void hist_update(hist_state *h, double y) {
         return; /* single value, no bin yet */
     }
     if (h->lo == h->hi) {
-        /* Second distinct value */
+        /* Second distinct value; retain the original point before expanding. */
         if (y == h->lo) return;
+        double original = h->lo;
         if (y < h->lo) h->lo = y; else h->hi = y;
         /* Put prior observations in appropriate bin */
         double range = h->hi - h->lo;
@@ -299,7 +300,7 @@ static void hist_update(hist_state *h, double y) {
         h->hi += range * 0.01;
         hist_setup_edges(h);
         /* All prior n-1 points were the same value, assign to their bin */
-        int b = hist_bin(h, h->lo + range * 0.01 + range * 0.5);
+        int b = hist_bin(h, original);
         if (b >= 0 && b < HIST_NBINS) h->counts[b] = h->n - 1;
         b = hist_bin(h, y);
         if (b >= 0 && b < HIST_NBINS) h->counts[b]++;
@@ -743,8 +744,18 @@ static int stats_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
             if (a->hist && a->hist->n > 1) {
                 /* Format: "lo:hi:c1,c2,...,cN" */
                 char buf[1024];
-                int pos = snprintf(buf, sizeof(buf), "%.6g:%.6g:",
-                                   a->hist->edges[0], a->hist->edges[HIST_NBINS]);
+                if (a->hist->lo == a->hist->hi) {
+                    double value = a->hist->lo;
+                    double width = fmax(0.5, fabs(value) * 0.01);
+                    a->hist->lo = value - width;
+                    a->hist->hi = value + width;
+                    hist_setup_edges(a->hist);
+                    a->hist->counts[hist_bin(a->hist, value)] = a->hist->n;
+                }
+                char lo[64], hi[64];
+                STATS_WRITE(tf_format_float64(lo, sizeof(lo), a->hist->edges[0]));
+                STATS_WRITE(tf_format_float64(hi, sizeof(hi), a->hist->edges[HIST_NBINS]));
+                int pos = snprintf(buf, sizeof(buf), "%s:%s:", lo, hi);
                 for (int b = 0; b < HIST_NBINS && pos < (int)sizeof(buf) - 16; b++) {
                     if (b > 0) buf[pos++] = ',';
                     pos += snprintf(buf + pos, sizeof(buf) - pos, "%zu", a->hist->counts[b]);

@@ -18,7 +18,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'py'))
 if (ROOT / 'build' / 'libtranfi.so').exists():
-    os.environ['TRANFI_LIB_PATH'] = str(ROOT / 'build' / 'libtranfi.so')
+    os.environ.setdefault('TRANFI_LIB_PATH', str(ROOT / 'build' / 'libtranfi.so'))
 
 import tranfi
 from tranfi import _ffi
@@ -28,6 +28,39 @@ VECTORS = json.loads(
     (ROOT / 'test' / 'vectors' / 'prepared_transform_v1.json').read_text())
 SCHEMA64 = [{'id': 'x0', 'name': 'x0', 'dtype': 'float64'}]
 SCHEMA32 = [{'id': 'x0', 'name': 'x0', 'dtype': 'float32'}]
+
+
+def test_utf8_categories_roundtrip():
+    schema = [{'id': 'x0', 'dtype': 'utf8'}]
+    table = {'rows': 5, 'columns': [{
+        'data': ['South', 'North', 'South', 'é', None], 'validity': b'\x0f'}]}
+    with tranfi.TransformRecipe.from_json(
+            recipe_text('categorical_mode_onehot_all_zero')) as recipe:
+        with recipe.analyzer(schema) as analyzer:
+            analyzer.push(table)
+            with analyzer.finalize() as plan:
+                blob = plan.to_bytes()
+    with tranfi.TransformPlan.from_bytes(blob) as restored:
+        with restored.apply(schema) as apply:
+            result = apply.run({'rows': 5, 'columns': [{
+                'data': ['North', 'South', None, 'unseen', 'é'], 'validity': b'\x1b'}]})
+            assert result.rows == 5 and result.columns == 3
+            assert list(result.data) == [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1]
+        assert [field['category'] for field in json.loads(restored.schema_json())] == [
+            {'t': 'str', 'v': 'North'}, {'t': 'str', 'v': 'South'}, {'t': 'str', 'v': 'é'}]
+
+
+@pytest.mark.parametrize('text', ['a\x00b', '\ud800', '\udfff'])
+def test_utf8_cell_errors_have_stable_code(text):
+    schema = [{'id': 'x0', 'dtype': 'utf8'}]
+    with tranfi.TransformRecipe.from_json(
+            recipe_text('categorical_mode_onehot_all_zero')) as recipe:
+        with recipe.analyzer(schema) as analyzer:
+            with pytest.raises(tranfi.TranfiTransformError) as caught:
+                analyzer.push({'rows': 1, 'columns': [{'data': [text]}]})
+            assert caught.value.code == 100
+
+
 SUPPORTED_CASES = [
     case for case in VECTORS['semanticCases']
     if case['recipe'] in {
@@ -845,7 +878,38 @@ def test_cross_thread_in_call_cancellation_and_retention():
             checked_recipe.analyzer(SCHEMA64, cancel_token=object())
 
 
-def test_cancellation_reaches_import_finalize_and_apply():
+@pytest.fixture
+def cancel_at_native_poll(monkeypatch):
+    transform = importlib.import_module('tranfi.transform')
+    original = transform._poll_cancel_flag
+    active = {}
+
+    @_ffi._TRANSFORM_CANCEL_CALLBACK
+    def coordinated_poll(user):
+        result = original(user)
+        token = active.get('token')
+        if token is not None and user == ctypes.addressof(token._state):
+            # Keep the call in progress until the requesting thread observes a
+            # native poll. Otherwise a fast finalize can legally finish first.
+            deadline = time.monotonic() + 5
+            while not token.requested and time.monotonic() < deadline:
+                time.sleep(0)
+            return int(token.requested)
+        return result
+
+    monkeypatch.setattr(transform, '_poll_cancel_flag', coordinated_poll)
+
+    def check(token, action):
+        active['token'] = token
+        try:
+            assert_in_call_cancelled(token, action)
+        finally:
+            active.clear()
+
+    return check
+
+
+def test_cancellation_reaches_import_finalize_and_apply(cancel_at_native_poll):
     recipe_json, schema, limits = large_cancellation_fixture()
     with tranfi.TransformRecipe.from_json(
             recipe_json, limits=limits) as recipe:
@@ -875,13 +939,13 @@ def test_cancellation_reaches_import_finalize_and_apply():
                 schema, limits=limits,
                 cancel_token=finalize_token) as analyzer:
             analyzer.push(make_table([1.0]))
-            assert_in_call_cancelled(finalize_token, analyzer.finalize)
+            cancel_at_native_poll(finalize_token, analyzer.finalize)
             with pytest.raises(tranfi.TranfiTransformError) as terminal:
                 analyzer.finalize()
             assert terminal.value.code == 112
 
     import_token = tranfi.TransformCancelToken()
-    assert_in_call_cancelled(
+    cancel_at_native_poll(
         import_token,
         lambda: tranfi.TransformPlan.from_bytes(
             plan_bytes, limits=limits, cancel_token=import_token))
@@ -893,7 +957,7 @@ def test_cancellation_reaches_import_finalize_and_apply():
                 schema, limits=limits, cancel_token=apply_token) as apply:
             rows = 4 * 1024 * 1024
             values = array('d', [0.0]) * rows
-            assert_in_call_cancelled(
+            cancel_at_native_poll(
                 apply_token,
                 lambda: apply.run({'rows': rows, 'columns': [values]}))
             with pytest.raises(tranfi.TranfiTransformError) as terminal:
@@ -1184,3 +1248,47 @@ def test_fixed_dictionary_rejects_conflicting_contracts(mutation):
                 with analyzer.finalize():
                     pass
     assert error.value.code == 101
+
+
+@pytest.mark.parametrize('op', ['robust', 'robust_smooth'])
+@pytest.mark.parametrize('values', [[0., 1., 2., 3., 100.], [0., 0., 0., 0., 10.], [7., 7., 7.], [1., float('nan'), 3., 9.]])
+def test_robust_scaling_reference_and_roundtrip(op, values):
+    import numpy as np
+    config = json.loads(recipe_text('numeric_median_zero_none'))
+    config['columns'][0]['numeric']['normalize']['op'] = op
+    finite = np.asarray(values)[np.isfinite(values)]
+    imputed = np.where(np.isfinite(values), values, np.median(finite))
+    median = np.median(imputed)
+    scale = np.quantile(imputed, .75) - np.quantile(imputed, .25)
+    if scale == 0:
+        scale = .5 * (max(imputed) - min(imputed))
+    probe = np.asarray([-10., 0., 2., 7., 100., 1e100])
+    expected = (probe - median) / (scale + 1e-30) if scale else np.zeros_like(probe)
+    if op == 'robust_smooth':
+        expected /= np.sqrt(1 + (expected / 3) ** 2)
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        with recipe.analyzer(SCHEMA64) as analyzer:
+            for v in values:
+                analyzer.push(make_table([v]))
+            with analyzer.finalize() as plan:
+                with plan.apply(SCHEMA64) as apply:
+                    np.testing.assert_allclose(list(apply.run(make_table(probe)).data), expected, rtol=1e-14, atol=1e-14)
+                blob = plan.to_bytes()
+                with tranfi.TransformPlan.from_bytes(blob) as restored:
+                    assert restored.to_bytes() == blob
+                    with restored.apply(SCHEMA64) as apply:
+                        np.testing.assert_allclose(list(apply.run(make_table(probe)).data), expected, rtol=1e-14, atol=1e-14)
+
+
+@pytest.mark.parametrize('values,expected', [([1., 2.], [1., -1., 0., 0.]), ([1., 2., 3.], [1., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0.])])
+def test_onehot_binary_encoding(values, expected):
+    config = json.loads(recipe_text('categorical_none_onehot_all_zero'))
+    config['columns'][0]['categorical']['encode']['op'] = 'onehot_binary'
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        with recipe.analyzer(SCHEMA64) as analyzer:
+            analyzer.push(make_table(values))
+            with analyzer.finalize() as plan:
+                with tranfi.TransformPlan.from_bytes(plan.to_bytes()) as restored:
+                    for p in [plan, restored]:
+                        with p.apply(SCHEMA64) as apply:
+                            assert list(apply.run(make_table([1., 2., 9., float('nan')])).data) == expected

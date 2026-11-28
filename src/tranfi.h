@@ -249,6 +249,13 @@ int tf_ir_plan_validate_with_host_policy(tf_ir_plan *plan, const tf_host_policy 
 /* Infer schemas through an IR plan. Best-effort, non-fatal. */
 int tf_ir_plan_infer_schema(tf_ir_plan *plan);
 
+/* Describe a plan without executing it. Optional columns_json is the array of
+ * {"column": name, "type": type} entries emitted by `schema infer`. It describes
+ * the first decoder's output, not raw source bytes. Unknown/data-dependent
+ * schemas stay unknown. Caller frees the returned JSON and error strings. */
+char *tf_infer_schema(const char *plan_json, size_t plan_len,
+                      const char *columns_json, size_t columns_len, char **error);
+
 /* Free an IR plan. */
 void tf_ir_plan_destroy(tf_ir_plan *plan);
 
@@ -259,6 +266,11 @@ tf_pipeline *tf_pipeline_create_from_ir_with_host_policy(const tf_ir_plan *plan,
 
 /* Compile a DSL string to a JSON recipe. Caller frees with tf_string_free(). */
 char *tf_compile_dsl(const char *dsl, size_t len, char **error);
+/* Parse for editing without validation, file access, or execution rewrites.
+ * Returns a JSON plan; free the result/error with tf_string_free. */
+char *tf_parse_dsl(const char *dsl, size_t len, char **error);
+/* Format existing syntax, refusing plans whose executable arguments change. */
+char *tf_format_dsl(const char *json, size_t len, char **error);
 char *tf_compile_dsl_with_host_policy(const char *dsl, size_t len,
                                       const tf_host_policy *policy, char **error);
 

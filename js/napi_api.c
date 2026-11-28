@@ -6,6 +6,7 @@
 
 #include <node_api.h>
 #include "tranfi.h"
+#include "internal.h"
 #include "dsl.h"
 #include "recipes.h"
 #include "napi_transform.h"
@@ -374,23 +375,25 @@ static napi_value napi_tranfi_error(napi_env env, napi_callback_info info) {
 }
 
 /* compileDsl(dslString: string) → string (plan JSON) */
-static napi_value napi_compile_dsl(napi_env env, napi_callback_info info) {
+static napi_value napi_dsl(napi_env env, napi_callback_info info,
+                           char *(*convert)(const char *, size_t, char **)) {
     size_t argc = 1;
     napi_value argv[1];
     NAPI_CALL(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
 
     if (argc < 1) {
-        napi_throw_error(env, NULL, "compileDsl requires DSL string");
+        napi_throw_error(env, NULL, "Expected a DSL string");
         return NULL;
     }
 
     size_t str_len;
     NAPI_CALL(env, napi_get_value_string_utf8(env, argv[0], NULL, 0, &str_len));
     char *dsl = malloc(str_len + 1);
+    if (!dsl) { napi_throw_error(env, NULL, "Out of memory encoding DSL"); return NULL; }
     NAPI_CALL(env, napi_get_value_string_utf8(env, argv[0], dsl, str_len + 1, &str_len));
 
     char *error = NULL;
-    char *json = tf_compile_dsl(dsl, str_len, &error);
+    char *json = convert(dsl, str_len, &error);
     free(dsl);
 
     if (!json) {
@@ -402,6 +405,48 @@ static napi_value napi_compile_dsl(napi_env env, napi_callback_info info) {
     napi_value result;
     NAPI_CALL(env, napi_create_string_utf8(env, json, strlen(json), &result));
     free(json);
+    return result;
+}
+
+static napi_value napi_compile_dsl(napi_env env, napi_callback_info info) {
+    return napi_dsl(env, info, tf_compile_dsl);
+}
+
+static napi_value napi_format_dsl(napi_env env, napi_callback_info info) {
+    return napi_dsl(env, info, tf_format_dsl);
+}
+
+static napi_value napi_parse_dsl(napi_env env, napi_callback_info info) {
+    return napi_dsl(env, info, tf_parse_dsl);
+}
+
+
+/* Both bindings expose the same C schema rules, without opening a pipeline. */
+static napi_value napi_infer_schema(napi_env env, napi_callback_info info) {
+    size_t argc = 2, lengths[2] = {0};
+    napi_value argv[2], result = NULL;
+    char *strings[2] = {NULL}, *error = NULL, *json = NULL;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        napi_throw_type_error(env, NULL, "inferSchema requires a plan JSON string");
+        return NULL;
+    }
+    for (size_t i = 0; i < argc; i++) {
+        napi_valuetype type;
+        if (napi_typeof(env, argv[i], &type) != napi_ok) goto invalid;
+        if (i == 1 && (type == napi_null || type == napi_undefined)) continue;
+        if (type != napi_string || napi_get_value_string_utf8(env, argv[i], NULL, 0, &lengths[i]) != napi_ok) goto invalid;
+        strings[i] = malloc(lengths[i] + 1);
+        if (!strings[i]) { napi_throw_error(env, NULL, "Cannot allocate schema metadata"); goto done; }
+        if (napi_get_value_string_utf8(env, argv[i], strings[i], lengths[i] + 1, &lengths[i]) != napi_ok) goto invalid;
+    }
+    json = tf_infer_schema(strings[0], lengths[0], strings[1], lengths[1], &error);
+    if (!json) { napi_throw_error(env, NULL, error ? error : "Schema inference failed"); goto done; }
+    if (napi_create_string_utf8(env, json, strlen(json), &result) != napi_ok) goto invalid;
+    goto done;
+invalid:
+    napi_throw_type_error(env, NULL, "Schema inference expects JSON strings");
+done:
+    free(strings[0]); free(strings[1]); free(error); free(json);
     return result;
 }
 
@@ -504,9 +549,100 @@ static napi_value napi_recipe_find_dsl(napi_env env, napi_callback_info info) {
     return result;
 }
 
+/* Synchronous push-local sink: JS owns copied column arrays, and C retains no
+ * callbacks or JS values after this call, including on allocation failure. */
+typedef struct { napi_env env; napi_value batches; uint32_t count; } js_batch_sink;
+#define BATCH_CALL(call) do { if ((call) != napi_ok) return TF_ERROR; } while (0)
+static int copy_js_batch(const tf_batch *b, void *user) {
+    js_batch_sink *sink = user;
+    napi_env env = sink->env;
+    napi_value table, schema, columns, value;
+    BATCH_CALL(napi_create_object(env, &table));
+    BATCH_CALL(napi_create_array_with_length(env, b->n_cols, &schema));
+    BATCH_CALL(napi_create_array_with_length(env, b->n_cols, &columns));
+    BATCH_CALL(napi_create_double(env, (double)b->n_rows, &value));
+    BATCH_CALL(napi_set_named_property(env, table, "rows", value));
+    BATCH_CALL(napi_create_double(env, (double)b->n_cols, &value));
+    BATCH_CALL(napi_set_named_property(env, table, "cols", value));
+    const char *dtypes[] = {"null", "bool", "int64", "float64", "utf8", "date", "timestamp"};
+    for (size_t c = 0; c < b->n_cols; c++) {
+        napi_value field, column, data, validity, buffer;
+        BATCH_CALL(napi_create_object(env, &field));
+        BATCH_CALL(napi_create_string_utf8(env, b->col_names[c], NAPI_AUTO_LENGTH, &value));
+        BATCH_CALL(napi_set_named_property(env, field, "id", value));
+        BATCH_CALL(napi_set_named_property(env, field, "name", value));
+        BATCH_CALL(napi_create_string_utf8(env, dtypes[b->col_types[c]], NAPI_AUTO_LENGTH, &value));
+        BATCH_CALL(napi_set_named_property(env, field, "dtype", value));
+        BATCH_CALL(napi_set_element(env, schema, (uint32_t)c, field));
+        uint8_t *bitmap;
+        size_t bitmap_size = (b->n_rows + 7) / 8;
+        BATCH_CALL(napi_create_arraybuffer(env, bitmap_size, (void **)&bitmap, &buffer));
+        memset(bitmap, 0, bitmap_size);
+        for (size_t row = 0; row < b->n_rows; row++)
+            if (!tf_batch_is_null(b, row, c)) bitmap[row >> 3] |= (uint8_t)(1u << (row & 7));
+        BATCH_CALL(napi_create_typedarray(env, napi_uint8_array, bitmap_size, buffer, 0, &validity));
+        tf_type type = b->col_types[c];
+        if (type == TF_TYPE_STRING || type == TF_TYPE_NULL) {
+            BATCH_CALL(napi_create_array_with_length(env, b->n_rows, &data));
+            for (size_t row = 0; row < b->n_rows; row++) {
+                if (tf_batch_is_null(b, row, c)) BATCH_CALL(napi_get_null(env, &value));
+                else BATCH_CALL(napi_create_string_utf8(env, tf_batch_get_string(b, row, c), NAPI_AUTO_LENGTH, &value));
+                BATCH_CALL(napi_set_element(env, data, (uint32_t)row, value));
+            }
+        } else {
+            size_t width = type == TF_TYPE_BOOL ? 1 : type == TF_TYPE_DATE ? 4 : 8;
+            napi_typedarray_type array_type = type == TF_TYPE_BOOL ? napi_uint8_array :
+                type == TF_TYPE_DATE ? napi_int32_array : type == TF_TYPE_FLOAT64 ? napi_float64_array : napi_bigint64_array;
+            void *copy;
+            BATCH_CALL(napi_create_arraybuffer(env, b->n_rows * width, &copy, &buffer));
+            memcpy(copy, b->columns[c], b->n_rows * width);
+            /* Null cells have no initialized native value. Never expose it. */
+            for (size_t row = 0; row < b->n_rows; row++)
+                if (tf_batch_is_null(b, row, c)) memset((uint8_t *)copy + row * width, 0, width);
+            BATCH_CALL(napi_create_typedarray(env, array_type, b->n_rows, buffer, 0, &data));
+        }
+        BATCH_CALL(napi_create_object(env, &column));
+        BATCH_CALL(napi_set_named_property(env, column, "data", data));
+        BATCH_CALL(napi_set_named_property(env, column, "validity", validity));
+        BATCH_CALL(napi_set_element(env, columns, (uint32_t)c, column));
+    }
+    BATCH_CALL(napi_set_named_property(env, table, "schema", schema));
+    BATCH_CALL(napi_set_named_property(env, table, "columns", columns));
+    BATCH_CALL(napi_set_element(env, sink->batches, sink->count++, table));
+    return TF_OK;
+}
+#undef BATCH_CALL
+static napi_value napi_batches(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    void *finish;
+    NAPI_CALL(env, napi_get_cb_info(env, info, &argc, argv, NULL, &finish));
+    if (argc < (finish ? 1u : 2u)) { napi_throw_type_error(env, NULL, "Batch operation needs a pipeline and input bytes"); return NULL; }
+    tf_pipeline *p;
+    NAPI_CALL(env, napi_get_value_external(env, argv[0], (void **)&p));
+    uint8_t *bytes = NULL;
+    size_t length = 0;
+    if (!finish) { NAPI_CALL(env, napi_get_buffer_info(env, argv[1], (void **)&bytes, &length)); }
+    js_batch_sink sink = {env, NULL, 0};
+    NAPI_CALL(env, napi_create_array(env, &sink.batches));
+    if (tf_pipeline_set_batch_sink(p, copy_js_batch, &sink) != TF_OK ||
+        tf_pipeline_set_encode_output(p, 0) != TF_OK) { napi_throw_error(env, NULL, "Cannot attach batch sink"); return NULL; }
+    int rc = finish ? tf_pipeline_finish(p) : tf_pipeline_push(p, bytes, length);
+    tf_pipeline_set_batch_sink(p, NULL, NULL);
+    if (rc != TF_OK) {
+        bool pending = false;
+        napi_is_exception_pending(env, &pending);
+        if (!pending) napi_throw_error(env, NULL, tf_pipeline_error(p));
+        return NULL;
+    }
+    return sink.batches;
+}
+
 /* Module init */
 static napi_value init(napi_env env, napi_value exports) {
     napi_property_descriptor props[] = {
+        {"pushBatches", NULL, napi_batches, NULL, NULL, NULL, napi_default, NULL},
+        {"finishBatches", NULL, napi_batches, NULL, NULL, NULL, napi_default, (void *)1},
         {"createPipeline",    NULL, napi_create_pipeline,    NULL, NULL, NULL, napi_default, NULL},
         {"push",              NULL, napi_push,               NULL, NULL, NULL, napi_default, NULL},
         {"flushInput",        NULL, napi_flush_input,        NULL, NULL, NULL, napi_default, NULL},
@@ -518,6 +654,9 @@ static napi_value init(napi_env env, napi_value exports) {
         {"free",              NULL, napi_free_pipeline,      NULL, NULL, NULL, napi_default, NULL},
         {"version",           NULL, napi_tranfi_version,     NULL, NULL, NULL, napi_default, NULL},
         {"error",             NULL, napi_tranfi_error,       NULL, NULL, NULL, napi_default, NULL},
+        {"inferSchema",       NULL, napi_infer_schema,       NULL, NULL, NULL, napi_default, NULL},
+        {"formatDsl",         NULL, napi_format_dsl,         NULL, NULL, NULL, napi_default, NULL},
+        {"parseDsl",          NULL, napi_parse_dsl,          NULL, NULL, NULL, napi_default, NULL},
         {"compileDsl",        NULL, napi_compile_dsl,        NULL, NULL, NULL, napi_default, NULL},
         {"compileToSql",      NULL, napi_compile_to_sql,     NULL, NULL, NULL, napi_default, NULL},
         {"recipeCount",       NULL, napi_recipe_count,       NULL, NULL, NULL, napi_default, NULL},
@@ -526,7 +665,7 @@ static napi_value init(napi_env env, napi_value exports) {
         {"recipeDescription", NULL, napi_recipe_description, NULL, NULL, NULL, napi_default, NULL},
         {"recipeFindDsl",     NULL, napi_recipe_find_dsl,    NULL, NULL, NULL, napi_default, NULL},
     };
-    NAPI_CALL(env, napi_define_properties(env, exports, 18, props));
+    NAPI_CALL(env, napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props));
     NAPI_CALL(env, tranfi_napi_define_transform(env, exports));
     return exports;
 }

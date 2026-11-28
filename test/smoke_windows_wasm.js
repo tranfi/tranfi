@@ -20,7 +20,7 @@ async function main() {
 
   const createTranfi = consumerRequire('tranfi/wasm')
   const tf = await createTranfi()
-  assert.equal(tf.version(), '0.2.1')
+  assert.equal(tf.version(), '0.2.6')
 
   const streamed = tf.run(
     'csv | filter "col(age) > 25" | csv',
