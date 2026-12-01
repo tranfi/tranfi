@@ -170,7 +170,25 @@ tranfi_apply_debug_sanitizer(tranfi)
 
 # WASM (Emscripten)
 if(EMSCRIPTEN)
-    add_executable(tranfi_wasm src/wasm_api.c src/transform_wasm_api.c)
+    # Build the SDK's POSIX matcher with the nullable-alternation fix in a
+    # private build directory. Never patch the installed SDK or its libc cache.
+    set(regex_source "${EMSCRIPTEN_ROOT_PATH}/system/lib/libc/musl/src/regex")
+    set(regex_build "${CMAKE_CURRENT_BINARY_DIR}/musl-regex")
+    file(MAKE_DIRECTORY "${regex_build}")
+    foreach(file tre.h regcomp.c regexec.c)
+        # Reconfigure from pristine inputs, including after a patch update.
+        configure_file("${regex_source}/${file}" "${regex_build}/${file}" COPYONLY)
+    endforeach()
+    set(regex_patch "${CMAKE_CURRENT_SOURCE_DIR}/scripts/musl-regex-boundaries.patch")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${regex_patch}")
+    execute_process(COMMAND patch --batch --fuzz=0 -p1 -i "${regex_patch}"
+                    WORKING_DIRECTORY "${regex_build}" RESULT_VARIABLE regex_status)
+    if(NOT regex_status EQUAL 0)
+        message(FATAL_ERROR "Could not apply the Tranfi POSIX regex fix to this Emscripten SDK")
+    endif()
+    add_library(tranfi_wasm_regex OBJECT "${regex_build}/regcomp.c" "${regex_build}/regexec.c")
+    target_compile_definitions(tranfi_wasm_regex PRIVATE _GNU_SOURCE "hidden=")
+    add_executable(tranfi_wasm src/wasm_api.c src/transform_wasm_api.c $<TARGET_OBJECTS:tranfi_wasm_regex>)
     target_link_libraries(tranfi_wasm tranfi_core)
     target_include_directories(tranfi_wasm PRIVATE src)
     tranfi_apply_c_common(tranfi_wasm)

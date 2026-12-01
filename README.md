@@ -863,8 +863,7 @@ so replacing `^1` with `a` turns `111` into `a11`. An empty replacement deletes 
 Regex matching treats UTF-8 characters as units, including `.` and empty matches.
 Native builds need an installed UTF-8 character locale; WASM includes one.
 
-The WASM regex backend does not correctly match alternatives containing only
-anchors, such as `^|$`.
+For example, replacing `^|$` with `!` wraps `abc` as `!abc!`.
 
 </details>
 

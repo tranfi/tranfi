@@ -73,6 +73,13 @@ for (const engine of ['native', 'wasm']) {
     ['UTF-8 character class', '[[:alpha:]]', '<&>', 'é中🙂\n', '<é><中>🙂\n'],
     ['end anchor', '1$', 'a', '111\n12\n', '11a\n12\n'],
     ['both empty anchors', '^|$', 'a', '111\n', 'a111a\n'],
+    ['reversed anchors', '$|^', '!', '111\n', '!111!\n'],
+    ['mixed alternatives', '^|x|$', '!', 'x1x\n111\n', '!1!!\n!111!\n'],
+    ['nullable anchored branch', '^x*|$', '!', '111\n', '!111!\n'],
+    ['nested alternatives', '(^|$)|x', '!', 'é中\n', '!é中!\n'],
+    ['anchor inside concatenation', '($|^)a', '!', 'abc\n', '!bc\n'],
+    ['adjacent nullable groups', '(^|x)($|y)', '!', 'x1x\n111\n', 'x1!\n111\n'],
+    ['repeated nullable group', '(^|中)+', '!', 'é中\n111\n', '!é!\n!111\n'],
     ['start or end alternative', '^1|$', 'a', '111\n', 'a11a\n'],
     ['global matches', '1', 'a', '111\n12\n', 'aaa\na2\n'],
     ['whole-match expansion', '^1|2', '<&>', '1122\n', '<1>1<2><2>\n'],
@@ -81,12 +88,7 @@ for (const engine of ['native', 'wasm']) {
     ['literal anchor text', '^1', 'a', '^111\n12\n', 'a11\n12\n', false],
     ['literal empty replacement', '1', '', '111\n12\n', '\n2\n', false]
   ]) {
-    test(`${engine}: replace ${name}`, {
-      // Reproduces directly in Emscripten's regexec, outside Tranfi: with
-      // REG_NOTBOL, ^|$ incorrectly returns REG_NOMATCH on a nonempty string.
-      todo: engine === 'wasm' && name === 'both empty anchors'
-        ? 'Emscripten libc loses the end-anchor alternative in ^|$' : false
-    }, async () => {
+    test(`${engine}: replace ${name}`, async () => {
       assert.equal(await run(await get(), 'x\n' + input,
         { column: 'x', pattern, replacement, regex }), 'x\n' + expected)
     })

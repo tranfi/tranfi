@@ -424,8 +424,7 @@ so replacing `^1` with `a` turns `111` into `a11`. An empty replacement deletes 
 Regex matching treats UTF-8 characters as units, including `.` and empty matches.
 Native builds need an installed UTF-8 character locale; WASM includes one.
 
-The WASM regex backend does not correctly match alternatives containing only
-anchors, such as `^|$`.
+For example, replacing `^|$` with `!` wraps `abc` as `!abc!`.
 
 `columns` may contain exact names or selector strings: `id:score`, `starts_with(score_)`, `ends_with(_id)`, `contains(temp)`, `matches(^score_)`, `where(numeric)`, strict `all_of(score,name)`, lenient `any_of(optional,score)`, exclusions with `!name` or `-name`, and boolean selector algebra such as `starts_with(score_)&where(numeric)`, `starts_with(score_)&!ends_with(raw)`, or `!(id:score)`. Ranges use input schema order and can be reversed. Helper matching is case-insensitive; exact names are case-sensitive. These selectors are resolved by the native schema-aware `select`, `relocate`, and `across` ops in `O(columns)` without retaining rows; SQL lowering rejects selector helpers without a known schema.
 

@@ -22,7 +22,8 @@ emmake make tranfi_wasm -j"$(nproc)"
 
 echo "Copying to js/wasm/..."
 mkdir -p "$ROOT/js/wasm"
-cp tranfi_core.js "$ROOT/js/wasm/"
+# Keep the matcher notice in standalone bundles that inline the WASM glue.
+{ echo '/*!'; cat "$ROOT/js/NOTICE"; echo '*/'; cat tranfi_core.js; } > "$ROOT/js/wasm/tranfi_core.js"
 # SINGLE_FILE mode embeds WASM in JS — no separate .wasm file
 if [ -f tranfi_core.wasm ]; then
   cp tranfi_core.wasm "$ROOT/js/wasm/"
