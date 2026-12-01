@@ -1,1 +1,7 @@
-{"type": "commonjs"}
+{
+  "type": "commonjs",
+  "browser": {
+    "node:crypto": false,
+    "node:fs": false
+  }
+}

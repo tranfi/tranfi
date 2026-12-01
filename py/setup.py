@@ -59,10 +59,11 @@ sources = [
     if f.endswith('.c') and f not in exclude
 ] + ['tranfi/_native.c']
 
-setup(
+setup(options={'bdist_wheel': {'py_limited_api': 'cp39'}},
     ext_modules=[
         Extension(
             'tranfi._native',
+            py_limited_api=True, define_macros=[('Py_LIMITED_API', '0x03090000')],
             sources=sources,
             include_dirs=[csrc],
             extra_compile_args=[
