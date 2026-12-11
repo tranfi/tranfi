@@ -45,8 +45,9 @@ npm install tranfi
 ```
 
 The npm package works without Python or a compiler. It uses packaged WebAssembly
-when the optional native build is unavailable. The Python package requires
-Python 3.9 or newer and a C compiler.
+when the optional native build is unavailable. For CPython 3.9 and newer on
+Linux x86_64 with glibc 2.34 or newer, pip can install the prebuilt wheel.
+Building the Python package from source requires a C compiler.
 
 In the browser, import `tranfi/wasm`. `TRANFI_SKIP_NATIVE_BUILD=1` skips the
 optional Node native build explicitly.
