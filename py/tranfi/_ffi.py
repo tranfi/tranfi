@@ -5,6 +5,7 @@ Loads libtranfi.so / libtranfi.dylib and exposes the C API as Python functions.
 """
 
 import ctypes
+import json
 import ctypes.util
 import os
 import sys
@@ -266,11 +267,14 @@ def _load_lib():
     _lib.tf_compile_dsl.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
                                      ctypes.POINTER(ctypes.c_char_p)]
     _lib.tf_compile_dsl.restype = ctypes.c_void_p
-    for name in ('tf_parse_dsl', 'tf_format_dsl'):
+    for name in ('tf_parse_dsl', 'tf_format_dsl', 'tf_cli_compile'):
         function = getattr(_lib, name)
         function.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
                             ctypes.POINTER(ctypes.c_char_p)]
         function.restype = ctypes.c_void_p
+
+    _lib.tf_cli_sniff.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+    _lib.tf_cli_sniff.restype = ctypes.c_char_p
 
     # tf_string_free
     _lib.tf_string_free.argtypes = [ctypes.c_void_p]
@@ -569,6 +573,15 @@ def _authoring_call(name: str, text: str) -> str:
             lib.tf_string_free(ptr)
         if error:
             lib.tf_string_free(ctypes.cast(error, ctypes.c_void_p))
+
+
+def cli_plan(request):
+    return _authoring_call('tf_cli_compile', json.dumps(request))
+
+
+def cli_sniff(sample, final):
+    value = _load_lib().tf_cli_sniff(sample, len(sample), final)
+    return value.decode('ascii') if value else None
 
 
 def parse_dsl(dsl: str) -> str:

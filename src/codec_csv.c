@@ -1580,6 +1580,14 @@ static int csv_decode(tf_decoder *self, const uint8_t *data, size_t len,
     if (buf_len == 0) return TF_OK;
     uint8_t *buf = st->line_buf.data + st->line_buf.read_pos;
 
+    /* Consume the signature only at byte zero, before quote or delimiter rules.
+     * Partial signatures remain in line_buf until the next push. */
+    if (!st->byte_offset && buf_len >= 3 && !memcmp(buf, "\xef\xbb\xbf", 3)) {
+        st->byte_offset += 3;
+        st->line_buf.read_pos += 3;
+        buf += 3;
+        buf_len -= 3;
+    }
     size_t base_offset = st->byte_offset;
     size_t line_start = 0;
     int in_quotes = 0;

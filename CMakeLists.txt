@@ -136,6 +136,7 @@ set(CORE_SOURCES
     src/op_registry.c
     src/compiler.c
     src/dsl.c
+    src/cli_plan.c
     src/recipes.c
     src/report.c
 )

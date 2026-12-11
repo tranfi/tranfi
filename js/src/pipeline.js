@@ -19,6 +19,8 @@ const CHAN_STATS = 2
 const CHAN_SAMPLES = 3
 
 const CHUNK_SIZE = 64 * 1024
+// A replayed file is still one named input, including its decoder boundary.
+const fileSourceName = Symbol('fileSourceName')
 
 const HOSTED_AUDIT_PRIVACY_OPS = new Set([
   'codec.csv.decode',
@@ -118,7 +120,7 @@ async function getBackend() {
     isWasm: true,
     ...require('../wasm/batches.js')(wasm),
     inferSchema: require('../wasm/schema.js')(wasm).inferSchema,
-    ...require('../wasm/dsl.js')(wasm),
+    ...require('../wasm/dsl.js')(wasm, true),
     createPipeline(planJson, options = {}) {
       const len = wasm.lengthBytesUTF8(planJson)
       const ptr = wasm._malloc(len + 1)
@@ -340,11 +342,18 @@ async function *yieldChunkItems(chunk, chunkSize, sourceName) {
   }
 }
 
+function fileInputStream(inputFile, chunkSize, requestedCompression = 'auto') {
+  const stream = createReadStream(inputFile, { highWaterMark: chunkSize })
+  if (resolveFileCompression(inputFile, requestedCompression) !== 'gzip') return stream
+  const unzip = createGunzip()
+  stream.on('error', error => unzip.destroy(error))
+  unzip.on('close', () => stream.destroy())
+  return stream.pipe(unzip)
+}
+
 async function *yieldFileItems(inputFile, chunkSize, requestedCompression) {
   const sourceName = String(inputFile)
-  const fileCompression = resolveFileCompression(inputFile, requestedCompression)
-  let stream = createReadStream(inputFile, { highWaterMark: chunkSize })
-  if (fileCompression === 'gzip') stream = stream.pipe(createGunzip())
+  const stream = fileInputStream(inputFile, chunkSize, requestedCompression)
   for await (const chunk of stream) {
     yield * yieldChunkItems(chunk, chunkSize, sourceName)
   }
@@ -374,8 +383,9 @@ async function *iterInputChunks({ input, inputFile, inputFiles, inputStream, chu
     let stream = inputStream
     if (requestedCompression === 'gzip') stream = inputStream.pipe(createGunzip())
     for await (const chunk of stream) {
-      yield * yieldChunkItems(chunk, chunkSize)
+      yield * yieldChunkItems(chunk, chunkSize, inputStream[fileSourceName])
     }
+    if (inputStream[fileSourceName] !== undefined) yield { flushInput: true, sourceName: inputStream[fileSourceName] }
     return
   }
 
@@ -718,6 +728,10 @@ async function recipes() {
 }
 
 module.exports = {
+  getBackend,
+  normalizeSqlDialect,
+  fileInputStream,
+  fileSourceName,
   Pipeline,
   PipelineResult,
   compileDsl,

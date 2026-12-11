@@ -605,6 +605,10 @@ static int jsonl_finite_values(const cJSON *obj) {
 static int process_jsonl_line(jsonl_decoder_state *st, const char *line, size_t len,
                               size_t line_no, tf_batch ***out, size_t *n_out,
                               size_t *out_cap, tf_side_channels *side) {
+    if (line_no == 1 && len >= 3 && !memcmp(line, "\xef\xbb\xbf", 3)) {
+        line += 3;
+        len -= 3;
+    }
     /* Skip empty lines */
     if (len == 0) return TF_OK;
 

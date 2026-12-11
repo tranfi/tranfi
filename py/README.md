@@ -78,6 +78,16 @@ tranfi -i input.csv -o output.csv 'csv | select name,age | csv'
 tranfi -R
 ```
 
+A single operation can take normal shell arguments. Files select their format
+by extension. Piped data is sampled for CSV, TSV, or JSON Lines. Output uses the
+input format unless an encoder, `--to`, or an output filename selects another.
+Use `--from text` for plain lines and `jsonl` for one JSON object per line.
+
+```bash
+tranfi -q head 1 < data.csv | tranfi -q jsonl
+tranfi -q -i data.csv -o output.csv select name,age
+```
+
 Run `tranfi -h` for the pip CLI options. Use `--allow-blocking` for known-small
 full-input operations, `--memory max:64MB` for a memory policy, and
 `--spill-dir DIR` for an existing private spill directory. `--stats-json FILE`

@@ -163,7 +163,8 @@ test-python: build-c
 test-readme: build-node build-wasm
 	@env PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 NODE="$(NODE)" $(PYTEST) test/test_readme.py -q -ra
 
-test-node: build-node build-wasm
+test-node: build-c build-node build-wasm
+	@$(PYTHON) test/test_cli_formats.py
 	@mkdir -p "$(TEST_TMPDIR)/node"
 	@cd js && env $(TEST_NODE_ENV) $(NPM) test
 

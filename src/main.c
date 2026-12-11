@@ -17,6 +17,7 @@
 #include "internal.h"
 #include "cJSON.h"
 #include "ir.h"
+#include "cli_plan.h"
 #include "dsl.h"
 #include "recipes.h"
 #include "report.h"
@@ -29,11 +30,12 @@
 #include <stdint.h>
 #include <strings.h>
 
-#define READ_BUF_SIZE (64 * 1024)
+#define READ_BUF_SIZE TF_CLI_SAMPLE_LIMIT
 #define PULL_BUF_SIZE (64 * 1024)
 
 static void usage(const char *prog) {
-    fprintf(stderr,
+    fprintf(
+        stderr,
         "Usage: %s [OPTIONS] PIPELINE\n"
         "       %s [OPTIONS] -f FILE\n"
         "\n"
@@ -44,7 +46,7 @@ static void usage(const char *prog) {
         "  %s 'csv | filter \"col(age) > 25\" | csv'          # filter rows\n"
         "  %s 'csv | select name,age | csv'                  # select columns\n"
         "  %s 'csv | rename name=full_name | csv'            # rename columns\n"
-        "  %s 'csv | head 10 | csv'                          # first N rows\n"
+        "  %s -i data.csv head 10                            # infer format and take 10 rows\n"
         "  %s 'csv | skip 5 | csv'                           # skip first 5 rows\n"
         "  %s 'csv | derive total=col(price)*col(qty) | csv' # computed columns\n"
         "  %s --allow-blocking 'csv | sort age | csv'        # sort known-small input\n"
@@ -54,6 +56,7 @@ static void usage(const char *prog) {
         "  %s --target sql --dialect duckdb 'csv | head 5 | csv' # print SQL\n"
         "\n"
         "Options:\n"
+        "  --from FORMAT, --to FORMAT  Input/output: csv, tsv, jsonl, text (table output only)\n"
         "  -f FILE   Read pipeline from file instead of argument\n"
         "  -i FILE   Read input from file instead of stdin\n"
         "  -o FILE   Write output to file instead of stdout\n"
@@ -78,8 +81,7 @@ static void usage(const char *prog) {
         "  profile, preview, schema, summary, count, cardinality,\n"
         "  distro, freq, dedup, clean, sample, head, tail, csv2json,\n"
         "  json2csv, tsv2csv, csv2tsv, histogram, hash, samples\n",
-        prog, prog, prog, prog, prog, prog, prog, prog,
-        prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 static int cli_file_output_sink(int channel, const uint8_t *data, size_t len, void *user) {
@@ -730,9 +732,31 @@ static void print_explain(const tf_ir_plan *ir, const cli_memory_policy *policy)
     }
 }
 
+/* Older scripts put global options after a complete recipe. Unknown flags
+ * belong to an operation, e.g. a descending sort column or negative bound. */
+static int trailing_cli_option(const char *arg) {
+    if (arg[0] != '-')
+        return 0;
+    if (arg[1] && !arg[2])
+        return strchr("hvRjqpfio", arg[1]) != NULL;
+    const char *names[] = {"--help",           "--version",
+                           "--recipes",        "--explain",
+                           "--allow-blocking", "--fail-on-blocking",
+                           "--memory",         "--spill-dir",
+                           "--engine",         "--target",
+                           "--dialect",        "--stats-json",
+                           "--progress",       "--raw",
+                           "--from",           "--to"};
+    size_t n = strcspn(arg, "=");
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
+        if (strlen(names[i]) == n && !strncmp(arg, names[i], n))
+            return 1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *pipeline_file = NULL;
-    const char *pipeline_text = NULL;
+    const char *single = NULL, *from = NULL, *to = NULL;
     const char *input_file = NULL;
     const char *output_file = NULL;
     int json_mode = 0;
@@ -748,9 +772,35 @@ int main(int argc, char **argv) {
 
     /* Parse options */
     int argi = 1;
-    while (argi < argc && argv[argi][0] == '-') {
+    while (argi < argc) {
+        if (argv[argi][0] != '-') {
+            /* A complete pipeline or recipe historically accepts trailing global flags. */
+            if (single || argi + 1 >= argc || !trailing_cli_option(argv[argi + 1]) ||
+                (!strpbrk(argv[argi], "| {") && !tf_recipe_find_dsl(argv[argi])))
+                break;
+            single = argv[argi++];
+            continue;
+        }
         const char *opt = argv[argi];
-        if (strcmp(opt, "-h") == 0 || strcmp(opt, "--help") == 0) {
+        if (!strcmp(opt, "--")) {
+            argi++;
+            break;
+        }
+        if (!strncmp(opt, "--from=", 7) || !strncmp(opt, "--to=", 5)) {
+            if (opt[2] == 'f')
+                from = opt + 7;
+            else
+                to = opt + 5;
+        } else if (!strcmp(opt, "--from") || !strcmp(opt, "--to")) {
+            if (++argi >= argc) {
+                fprintf(stderr, "error: %s needs a format\n", opt);
+                return 1;
+            }
+            if (!strcmp(opt, "--from"))
+                from = argv[argi];
+            else
+                to = argv[argi];
+        } else if (strcmp(opt, "-h") == 0 || strcmp(opt, "--help") == 0) {
             usage(argv[0]);
             return 0;
         } else if (strcmp(opt, "-v") == 0 || strcmp(opt, "--version") == 0) {
@@ -923,48 +973,63 @@ int main(int argc, char **argv) {
         policy.engine = CLI_ENGINE_DUCKDB;
     }
 
-    /* Get pipeline text */
-    char *file_content = NULL;
-    if (pipeline_file) {
-        file_content = read_file(pipeline_file);
-        if (!file_content) {
-            fprintf(stderr, "error: cannot read file '%s'\n", pipeline_file);
-            return 1;
-        }
-        pipeline_text = file_content;
-    } else if (argi < argc) {
-        pipeline_text = argv[argi];
-    } else {
-        fprintf(stderr, "error: no pipeline specified\n\n");
+    if ((pipeline_file && single) || ((single || pipeline_file) && argi != argc)) {
+        fprintf(stderr, "error: unexpected extra pipeline argument\n");
+        return 1;
+    }
+    char *file_content = pipeline_file ? read_file(pipeline_file) : NULL;
+    if (pipeline_file && !file_content) {
+        fprintf(stderr, "error: cannot read pipeline file '%s'\n", pipeline_file);
+        return 1;
+    }
+    if (file_content)
+        single = file_content;
+    size_t count = single ? 1 : (size_t)(argc - argi);
+    const char *const *words = single ? &single : (const char *const *)(argv + argi);
+    if (!count && !from && !to && !input_file && !output_file) {
         usage(argv[0]);
+        return 1;
+    }
+    int compile_only = json_mode || sql_mode || explain_mode;
+    if (!compile_only && input_file && strlen(input_file) > 3 &&
+        !strcasecmp(input_file + strlen(input_file) - 3, ".gz")) {
+        fprintf(stderr, "error: decompress gzip input before piping it to this CLI\n");
         free(file_content);
         return 1;
     }
-
-    /* Parse pipeline: recipe name → JSON recipe → DSL */
+    FILE *fin = NULL;
+    uint8_t read_buf[READ_BUF_SIZE];
+    size_t sampled = 0;
     char *error = NULL;
-    tf_ir_plan *ir = NULL;
-    size_t pt_len = strlen(pipeline_text);
-    /* Skip leading whitespace for detection */
-    const char *pt = pipeline_text;
-    while (*pt == ' ' || *pt == '\t' || *pt == '\n' || *pt == '\r') pt++;
-
-    if (*pt == '{') {
-        /* JSON recipe */
-        ir = tf_ir_from_json(pipeline_text, pt_len, &error);
-    } else if (!strchr(pt, '|') && !strchr(pt, ' ')) {
-        /* Single word — try built-in recipe */
-        const char *recipe_dsl = tf_recipe_find_dsl(pt);
-        if (recipe_dsl) {
-            ir = tf_dsl_parse(recipe_dsl, strlen(recipe_dsl), &error);
-        } else {
-            ir = tf_dsl_parse(pipeline_text, pt_len, &error);
+    tf_ir_plan *ir = tf_cli_resolve(count, words, from, to, input_file, output_file,
+                                    compile_only ? "csv" : NULL, &error);
+    if (!ir && !error) {
+        fin = input_file ? fopen(input_file, "rb") : stdin;
+        if (!fin) {
+            perror(input_file);
+            free(file_content);
+            return 1;
         }
-    } else {
-        ir = tf_dsl_parse(pipeline_text, pt_len, &error);
+        const char *detected = NULL;
+        while (!detected) {
+            ssize_t n = read(fileno(fin), read_buf + sampled, sizeof(read_buf) - sampled);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0) {
+                perror("read");
+                free(file_content);
+                return 1;
+            }
+            int has_line = memchr(read_buf + sampled, '\n', (size_t)n) ||
+                           memchr(read_buf + sampled, '\r', (size_t)n);
+            sampled += (size_t)n;
+            if (n && sampled < sizeof(read_buf) && !has_line)
+                continue;
+            detected = tf_cli_sniff(read_buf, sampled, !n || sampled == sizeof(read_buf));
+        }
+        ir = tf_cli_resolve(count, words, from, to, input_file, output_file, detected, &error);
     }
     free(file_content);
-
     if (!ir) {
         fprintf(stderr, "error: %s\n", error ? error : "failed to parse pipeline");
         free(error);
@@ -1065,18 +1130,27 @@ int main(int argc, char **argv) {
     }
 
     /* Open I/O files */
-    FILE *fin = stdin;
+    /* Keep the same stream when the sample came from a FIFO. */
     FILE *fout = stdout;
     FILE *fstats = NULL;
     int close_stats = 0;
 
-    if (input_file) {
+    if (!fin && input_file) {
         fin = fopen(input_file, "rb");
         if (!fin) {
             fprintf(stderr, "error: cannot open input file '%s'\n", input_file);
             tf_pipeline_free(p);
             return 1;
         }
+    }
+
+    if (!fin)
+        fin = stdin;
+    if (input_file && tf_pipeline_set_source_name(p, input_file) != TF_OK) {
+        fprintf(stderr, "error: could not set input source name\n");
+        fclose(fin);
+        tf_pipeline_free(p);
+        return 1;
     }
 
     if (output_file) {
@@ -1122,7 +1196,6 @@ int main(int argc, char **argv) {
     }
 
     /* Stream input → pipeline → output */
-    uint8_t read_buf[READ_BUF_SIZE];
     size_t nread;
     size_t total_bytes = 0;
 
@@ -1135,7 +1208,24 @@ int main(int argc, char **argv) {
         try_report = 0;
     }
 
-    while ((nread = fread(read_buf, 1, sizeof(read_buf), fin)) > 0) {
+    for (;;) {
+        if (sampled) {
+            nread = sampled;
+            sampled = 0;
+        } else {
+            ssize_t n = read(fileno(fin), read_buf, sizeof(read_buf));
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0) {
+                perror("read");
+                tf_pipeline_free(p);
+                free(out_buf);
+                return 1;
+            }
+            if (!n)
+                break;
+            nread = (size_t)n;
+        }
         if (tf_pipeline_push(p, read_buf, nread) != TF_OK) {
             fprintf(stderr, "error: %s\n",
                     tf_pipeline_error(p) ? tf_pipeline_error(p) : "push failed");
@@ -1162,6 +1252,13 @@ int main(int argc, char **argv) {
             } else {
                 fwrite(pull_buf, 1, n, fout);
             }
+        }
+
+        if (fout == stdout && !try_report && fflush(fout) != 0) {
+            perror("write");
+            tf_pipeline_free(p);
+            free(out_buf);
+            return 1;
         }
 
         /* Show progress */

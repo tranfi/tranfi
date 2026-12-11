@@ -12,6 +12,7 @@
 #include "tranfi.h"
 #include "internal.h"
 #include "dsl.h"
+#include "cli_plan.h"
 #include "recipes.h"
 #include <stdlib.h>
 #include <string.h>
@@ -188,6 +189,25 @@ char *wasm_compile_dsl(const char *dsl, int len) {
         return NULL;
     }
     return json;
+}
+
+EXPORT
+char *wasm_cli_plan(const char *request, int len) {
+    if (!wasm_validate_buffer(request, len, "invalid CLI request"))
+        return NULL;
+    char *error = NULL;
+    char *result = tf_cli_compile(request, (size_t)len, &error);
+    if (!result)
+        tf_set_last_error(error ? error : "CLI plan failed");
+    free(error);
+    return result;
+}
+
+EXPORT
+const char *wasm_cli_sniff(const unsigned char *data, int len, int final) {
+    if (!wasm_validate_buffer(data, len, "invalid CLI sample"))
+        return NULL;
+    return tf_cli_sniff(data, (size_t)len, final);
 }
 
 EXPORT

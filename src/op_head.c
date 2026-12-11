@@ -13,6 +13,7 @@
 typedef struct {
     size_t limit;
     size_t seen;
+    int emitted_schema;
 } head_state;
 
 static int head_process(tf_step *self, tf_batch *in, tf_batch **out,
@@ -21,6 +22,17 @@ static int head_process(tf_step *self, tf_batch *in, tf_batch **out,
     head_state *st = self->state;
     *out = NULL;
 
+    if (!st->limit && !st->emitted_schema) {
+        /* Header-capable encoders can describe a zero-row result. */
+        tf_batch *empty = tf_batch_create(in->n_cols, 0);
+        if (!empty || tf_batch_clone_schema(empty, in) != TF_OK) {
+            tf_batch_free(empty);
+            return TF_ERROR;
+        }
+        st->emitted_schema = 1;
+        *out = empty;
+        return TF_OK;
+    }
     if (st->seen >= st->limit) {
         /* Already past limit, discard */
         return TF_OK;

@@ -62,6 +62,18 @@ systems.
 
 ### CLI
 
+For a single operation, pass the operation and its arguments as shell words.
+Tranfi reads the format from the filename or samples piped input. A shell pipe
+starts another Tranfi process. Use a quoted DSL string to run several stages
+in one process.
+
+```bash
+tranfi -q -i data.csv head 1
+tranfi -q head 1 < data.csv | tranfi -q jsonl
+tranfi -q --allow-blocking 'head 5 | table' < data.csv
+```
+
+
 ```bash
 # Keep rows where age > 25, then the 100 oldest
 tranfi -q 'csv | filter "age > 25" | top-k 100 age | csv' < data.csv
@@ -1415,14 +1427,40 @@ own `tranfi` commands; they are not copies of the standalone executable.
 | `--explain`, `--engine` planning | yes | no | no |
 | `-p` progress | yes | yes | no |
 
+The CLI accepts CSV, TSV, JSON Lines (one object per line), and plain text.
+It also writes Markdown tables. Supply `--from FORMAT` or `--to FORMAT` before
+the operation to choose a format. An inline codec also selects the format.
+Conflicting explicit choices produce an error.
+
+Recognized input extensions are `.csv`, `.tsv`, `.jsonl`, `.ndjson`, `.txt`,
+and `.log`. For stdin and other extensions, the CLI examines up to 64 KiB
+and replays the sampled bytes. A single column defaults to CSV with a header.
+Use `--from text` for headerless lines. The output follows the explicit
+encoder, the output filename (including `.md` for a table), or the input
+format and delimiter, in that order. The `look` recipe writes a table.
+The `schema` recipe prints column names, and reports on text default to CSV
+so every result column is visible. The converter recipes keep their explicit
+formats. In particular, `csv2json` writes JSON Lines. JSON arrays (`.json`)
+have no codec in this version.
+
+Use `-j`, `--target sql`, or the standalone CLI's `--explain` to inspect a
+plan without reading the data. For an executable copy, save the JSON from
+`-j` and pass it back with `-f`. With no explicit input format or recognized
+filename, these commands assume CSV. The npm CLI decompresses named gzip
+inputs such as `events.jsonl.gz`. For the C or pip CLI, decompress upstream
+and pipe the result into Tranfi. Format inference applies to CLI invocations.
+Library pipelines continue to specify their decoder and encoder.
+
 All three reject blocking plans by default. `--target sql --dialect duckdb`
 prints SQL; it does not execute a DuckDB query. Use the Python or JavaScript
 API with `engine='duckdb'` for execution through that engine.
 
 ```
 tranfi [OPTIONS] PIPELINE
+tranfi [OPTIONS] OPERATION [ARG ...]
 
 Options:
+  --from, --to FORMAT  Choose the input or output codec
   -f FILE   Read pipeline from file
   -i FILE   Read input from file instead of stdin
   -o FILE   Write output to file instead of stdout

@@ -9,9 +9,8 @@
  *   tranfi profile < data.csv
  */
 
-const { pipeline, compileDsl, compileToSql, recipes } = require('./index.js')
-const { readFileSync, writeFileSync, existsSync, openSync, closeSync } = require('fs')
-const { resolve, dirname } = require('path')
+const { Pipeline, getBackend, fileInputStream, fileSourceName, normalizeSqlDialect, recipes } = require('./pipeline.js')
+const { readFileSync, writeFileSync, openSync, closeSync } = require('fs')
 const { version } = require('../package.json')
 
 function usage() {
@@ -24,12 +23,13 @@ Examples:
   tranfi 'csv | csv'                           # passthrough
   tranfi 'csv | filter "age > 25" | csv'       # filter rows
   tranfi 'csv | select name,age | csv'         # select columns
-  tranfi 'csv | head 10 | csv'                 # first N rows
+  tranfi -i data.csv head 10                   # infer format and take 10 rows
   tranfi 'csv | top-k 10 age | csv'            # bounded top rows by column
   tranfi 'csv | stats | jsonl'                 # aggregate stats
   tranfi profile                               # built-in recipe
 
 Options:
+  --from FORMAT, --to FORMAT  Input/output: csv, tsv, jsonl, text (table output only)
   -f FILE   Read pipeline from file
   -i FILE   Read input from file instead of stdin
   -o FILE   Write output to file instead of stdout
@@ -56,7 +56,8 @@ async function main() {
   }
 
   let pipelineFile = null
-  let pipelineText = null
+  let words = []
+  let from, to
   let inputFile = null
   let outputFile = null
   let jsonMode = false
@@ -72,10 +73,15 @@ async function main() {
     return value
   }
 
+  const valueFlags = ['-f', '--file', '-i', '--input', '-o', '--output', '--memory', '--spill-dir', '--stats-json', '--target', '--dialect', '--from', '--to']
+  const globalFlags = new Set([...valueFlags, '-h', '--help', '-v', '--version',
+    '-R', '--recipes', '-j', '--json', '-q', '--quiet', '--allow-blocking', '--fail-on-blocking'])
+
   // Parse args
   for (let i = 0; i < argv.length; i++) {
     const [arg, ...assigned] = argv[i].split('=')
     const inline = assigned.length ? assigned.join('=') : undefined
+    if (arg === '--') { words.push(...argv.slice(i + 1)); break }
     if (arg === '-h' || arg === '--help') { usage(); process.exit(0) }
     else if (arg === '-v' || arg === '--version') {
       process.stdout.write(`tranfi ${version}\n`)
@@ -94,7 +100,7 @@ async function main() {
     else if (arg === '-q' || arg === '--quiet') quiet = true
     else if (arg === '--allow-blocking') allowBlocking = true
     else if (arg === '--fail-on-blocking') failOnBlocking = true
-    else if (['-f', '--file', '-i', '--input', '-o', '--output', '--memory', '--spill-dir', '--stats-json', '--target', '--dialect'].includes(arg)) {
+    else if (valueFlags.includes(arg)) {
       const value = valueAt(i, inline, arg)
       if (inline === undefined) i++
       if (arg === '-f' || arg === '--file') pipelineFile = value
@@ -105,10 +111,17 @@ async function main() {
       else if (arg === '--stats-json') statsFile = value
       else if (arg === '--target') target = value
       else if (arg === '--dialect') dialect = value
+      else if (arg === '--from') from = value
+      else if (arg === '--to') to = value
     }
     else if (!argv[i].startsWith('-')) {
-      if (pipelineText !== null) throw new Error('only one pipeline argument is allowed')
-      pipelineText = argv[i]
+      if (words.length) throw new Error('unexpected extra pipeline argument')
+      words.push(argv[i])
+      const next = argv[i + 1]
+      if (next && globalFlags.has(next.split('=')[0]) && (/\s|[|{]/.test(argv[i]) ||
+          (await recipes()).some(recipe => recipe.name === argv[i].toLowerCase()))) continue
+      words.push(...argv.slice(i + 1))
+      break
     }
     else {
       process.stderr.write(`error: unknown option '${arg}'\n`)
@@ -119,35 +132,77 @@ async function main() {
   if (allowBlocking && failOnBlocking) throw new Error('--allow-blocking conflicts with --fail-on-blocking')
   if (!['native', 'json', 'sql'].includes(target)) throw new Error('unknown --target; expected native, json or sql')
 
-  // Get pipeline text
   if (pipelineFile) {
-    pipelineText = readFileSync(pipelineFile, 'utf-8')
+    if (words.length) throw new Error('use either -f or a pipeline argument')
+    words = [readFileSync(pipelineFile, 'utf-8')]
   }
-  if (!pipelineText) {
-    process.stderr.write('error: no pipeline specified\n\n')
+  if (!(words.length || inputFile || outputFile || from || to)) {
     usage()
-    process.exit(1)
+    throw new Error('no pipeline specified')
   }
-
-  const named = (await recipes()).find(recipe => recipe.name === pipelineText.trim())
-  if (named) pipelineText = named.dsl
-  if (target === 'sql') {
-    process.stdout.write(await compileToSql(pipelineText, { dialect }) + '\n')
+  const compileOnly = jsonMode || target !== 'native'
+  const request = { argv: words, from, to, input: inputFile, output: outputFile, target,
+    detected: compileOnly ? 'csv' : undefined }
+  if (target === 'sql') normalizeSqlDialect(dialect)
+  const backend = await getBackend()
+  const resolvePlan = () => backend.cliPlan(JSON.stringify(request))
+  let plan = resolvePlan()
+  if (compileOnly) {
+    process.stdout.write(plan + '\n')
     return
   }
 
-  if (jsonMode || target === 'json') {
-    const json = await compileDsl(pipelineText)
-    process.stdout.write(json + '\n')
-    process.exit(0)
-  }
+  const options = { allowBlocking, memory, spillDir, allowFs: true, allowRulesFile: true }
+  let iterator
+  try {
+    if (plan === 'null') {
+      const limit = 64 * 1024
+      const source = inputFile ? fileInputStream(inputFile, limit) : process.stdin
+      iterator = source[Symbol.asyncIterator]()
+      const sampled = await sniffInput(backend, iterator, limit)
+      request.detected = sampled.format
+      plan = resolvePlan()
+      options.inputStream = sampled.replay
+      if (inputFile) options.inputStream[fileSourceName] = inputFile
+    } else if (inputFile) {
+      options.inputFile = inputFile
+    } else {
+      options.inputStream = process.stdin
+    }
 
-  const p = pipeline(pipelineText)
-  const options = {
-    inputFile: inputFile || undefined,
-    inputStream: inputFile ? undefined : process.stdin,
-    allowBlocking, memory, spillDir, allowFs: true, allowRulesFile: true
+    await runPlan(plan, options, outputFile, statsFile, quiet)
+  } finally {
+    if (iterator) await iterator.return()
   }
+}
+
+async function sniffInput(backend, iterator, limit) {
+  let sample = Buffer.alloc(limit)
+  let size = 0
+  let remainder
+  let format
+  while (!format) {
+    const { value, done } = await iterator.next()
+    if (!done) {
+      const n = Math.min(value.length, limit - size)
+      value.copy(sample, size, 0, n)
+      size += n
+      if (n < value.length) remainder = value.subarray(n)
+      if (size < limit && !value.includes(10) && !value.includes(13)) continue
+    }
+    format = backend.cliSniff(sample.subarray(0, size), done || size === limit)
+  }
+  async function *replay() {
+    if (size) yield sample.subarray(0, size)
+    sample = null
+    if (remainder) yield remainder
+    yield * iterator
+  }
+  return { format, replay: replay() }
+}
+
+async function runPlan(plan, options, outputFile, statsFile, quiet) {
+  const p = new Pipeline(null, { planJson: plan })
   let result
   if (outputFile) {
     let fd

@@ -329,7 +329,7 @@ static char *resolve_codec(const char *name, int is_first, int is_last) {
         return strdup(name);
     }
 
-    if (strcmp(name, "csv") == 0) {
+    if (strcmp(name, "csv") == 0 || strcmp(name, "tsv") == 0) {
         if (is_first) return strdup("codec.csv.decode");
         if (is_last)  return strdup("codec.csv.encode");
         return NULL; /* ambiguous */
@@ -1775,8 +1775,8 @@ static cJSON *build_mapping_args_with_audit(const token_list *tokens, char **err
 
 static cJSON *build_head_args(const token_list *tokens, char **error) {
     /* head N, head n=N, slice-head n=N */
-    if (tokens->count < 2) {
-        set_error(error, "head requires a count argument");
+    if (tokens->count != 2) {
+        set_error(error, "head requires exactly one count argument");
         return NULL;
     }
     const char *raw = tokens->items[1];
@@ -5121,22 +5121,7 @@ static void rewrite_sort_head_to_bounded_topk(tf_ir_plan *plan) {
     }
 }
 
-static tf_ir_plan *dsl_parse(const char *text, size_t len, char **error, int optimize) {
-    if (error) *error = NULL;
-
-    if (!text || len == 0) {
-        set_error(error, "empty pipeline");
-        return NULL;
-    }
-
-    /* Split into stages */
-    token_list stages;
-    if (split_stages(text, len, &stages) != 0 || stages.count == 0) {
-        set_error(error, "empty pipeline");
-        tl_free(&stages);
-        return NULL;
-    }
-
+static tf_ir_plan *parse_stages(token_list stages, token_list *command, char **error, int optimize) {
     tf_ir_plan *plan = tf_ir_plan_create();
     if (!plan) {
         set_error(error, "out of memory");
@@ -5144,10 +5129,13 @@ static tf_ir_plan *dsl_parse(const char *text, size_t len, char **error, int opt
         return NULL;
     }
 
-    for (size_t i = 0; i < stages.count; i++) {
-        /* Tokenize this stage */
+    for (size_t i = 0; i < (command ? 1 : stages.count); i++) {
+        /* Shell arguments already have boundaries, including empty and quoted values. */
         token_list tokens;
-        if (tokenize_stage(stages.items[i], &tokens) != 0 || tokens.count == 0) {
+        if (command) {
+            tokens = *command;
+            tl_init(command);
+        } else if (tokenize_stage(stages.items[i], &tokens) != 0 || tokens.count == 0) {
             set_errorf(error, "empty stage at position %zu", i);
             tl_free(&tokens);
             goto fail;
@@ -5155,7 +5143,7 @@ static tf_ir_plan *dsl_parse(const char *text, size_t len, char **error, int opt
 
         const char *raw_op = tokens.items[0];
         int is_first = (i == 0);
-        int is_last = (i == stages.count - 1);
+        int is_last = command || (i == stages.count - 1);
 
         /* Resolve op name */
         char *resolved = resolve_codec(raw_op, is_first, is_last);
@@ -5168,6 +5156,10 @@ static tf_ir_plan *dsl_parse(const char *text, size_t len, char **error, int opt
         /* Check if it's a codec (starts with "codec." or resolved from shorthand) */
         if (strncmp(op_name, "codec.", 6) == 0) {
             args = build_codec_args(&tokens);
+            if (args && !strcmp(raw_op, "tsv") && dsl_set_string_arg(args, "delimiter", "\t") != TF_OK) {
+                cJSON_Delete(args);
+                args = NULL;
+            }
             if (!args) { set_oom_error_if_unset(error); free(resolved); tl_free(&tokens); goto fail; }
         } else if (strcmp(op_name, "filter") == 0) {
             args = build_expr_audit_args(&tokens, error, "filter");
@@ -5420,6 +5412,49 @@ fail:
     tf_ir_plan_free(plan);
     tl_free(&stages);
     return NULL;
+}
+
+static tf_ir_plan *dsl_parse(const char *text, size_t len, char **error, int optimize) {
+    if (error) *error = NULL;
+
+    if (!text || len == 0) {
+        set_error(error, "empty pipeline");
+        return NULL;
+    }
+
+    /* Split into stages */
+    token_list stages;
+    if (split_stages(text, len, &stages) != 0 || stages.count == 0) {
+        set_error(error, "empty pipeline");
+        tl_free(&stages);
+        return NULL;
+    }
+
+    return parse_stages(stages, NULL, error, optimize);
+}
+
+tf_ir_plan *tf_dsl_parse_argv(size_t argc, const char *const *argv, char **error) {
+    token_list command = {0}, stages = {0};
+    const char *op = resolve_op_alias(argv[0]);
+    /* Commas are list separators for column selectors; replacement strings,
+     * regexes and expressions are literal argv values. */
+    int selectors = !strcmp(op, "select") || !strcmp(op, "relocate") ||
+                    !strcmp(op, "reorder") || !strcmp(op, "sort") ||
+                    !strcmp(op, "unique") || !strcmp(op, "dedup");
+    for (size_t i = 0; i < argc; ++i) {
+        size_t len = strlen(argv[i]);
+        int rc = i && selectors && dsl_token_has_top_level_comma(argv[i], len)
+            ? tl_push_top_level_comma_split(&command, argv[i], len)
+            : tl_push(&command, argv[i], len);
+        if (rc != 0) {
+            tl_free(&command);
+            set_oom_error_if_unset(error);
+            return NULL;
+        }
+    }
+    tf_ir_plan *plan = parse_stages(stages, &command, error, 0);
+    tl_free(&command);
+    return plan;
 }
 
 tf_ir_plan *tf_dsl_parse(const char *text, size_t len, char **error) {

@@ -8,6 +8,7 @@
 #include "tranfi.h"
 #include "internal.h"
 #include "dsl.h"
+#include "cli_plan.h"
 #include "recipes.h"
 #include "napi_transform.h"
 #include <stdlib.h>
@@ -408,6 +409,31 @@ static napi_value napi_dsl(napi_env env, napi_callback_info info,
     return result;
 }
 
+static napi_value napi_cli_plan(napi_env env, napi_callback_info info) {
+    return napi_dsl(env, info, tf_cli_compile);
+}
+
+static napi_value napi_cli_sniff(napi_env env, napi_callback_info info) {
+    size_t argc = 2, length;
+    napi_value args[2], result;
+    void *data;
+    bool final;
+    NAPI_CALL(env, napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 2) {
+        napi_throw_type_error(env, NULL, "expected sample and EOF flag");
+        return NULL;
+    }
+    NAPI_CALL(env, napi_get_buffer_info(env, args[0], &data, &length));
+    NAPI_CALL(env, napi_get_value_bool(env, args[1], &final));
+    const char *fmt = tf_cli_sniff(data, length, final);
+    if (fmt) {
+        NAPI_CALL(env, napi_create_string_utf8(env, fmt, NAPI_AUTO_LENGTH, &result));
+    } else {
+        NAPI_CALL(env, napi_get_null(env, &result));
+    }
+    return result;
+}
+
 static napi_value napi_compile_dsl(napi_env env, napi_callback_info info) {
     return napi_dsl(env, info, tf_compile_dsl);
 }
@@ -656,6 +682,8 @@ static napi_value init(napi_env env, napi_value exports) {
         {"error",             NULL, napi_tranfi_error,       NULL, NULL, NULL, napi_default, NULL},
         {"inferSchema",       NULL, napi_infer_schema,       NULL, NULL, NULL, napi_default, NULL},
         {"formatDsl",         NULL, napi_format_dsl,         NULL, NULL, NULL, napi_default, NULL},
+        {"cliPlan",           NULL, napi_cli_plan,           NULL, NULL, NULL, napi_default, NULL},
+        {"cliSniff",          NULL, napi_cli_sniff,          NULL, NULL, NULL, napi_default, NULL},
         {"parseDsl",          NULL, napi_parse_dsl,          NULL, NULL, NULL, napi_default, NULL},
         {"compileDsl",        NULL, napi_compile_dsl,        NULL, NULL, NULL, napi_default, NULL},
         {"compileToSql",      NULL, napi_compile_to_sql,     NULL, NULL, NULL, napi_default, NULL},

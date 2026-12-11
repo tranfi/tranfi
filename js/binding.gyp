@@ -94,6 +94,7 @@
         "csrc/op_registry.c",
         "csrc/compiler.c",
         "csrc/dsl.c",
+        "csrc/cli_plan.c",
         "csrc/recipes.c",
         "csrc/report.c"
       ],

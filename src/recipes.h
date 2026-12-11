@@ -13,6 +13,21 @@
 
 #include <stddef.h>
 
+/* CLI wrappers select codecs around the same transforms as the explicit recipe DSL. */
+typedef enum {
+    TF_RECIPE_INHERIT, TF_RECIPE_REPORT, TF_RECIPE_SCHEMA,
+    TF_RECIPE_TABLE, TF_RECIPE_CONVERTER
+} tf_recipe_format_policy;
+
+typedef struct {
+    const char *name;
+    const char *dsl;
+    const char *description;
+    tf_recipe_format_policy formats;
+} tf_recipe_entry;
+
+const tf_recipe_entry *tf_recipe_find(const char *name);
+
 /* Number of built-in recipes. */
 size_t tf_recipe_count(void);
 

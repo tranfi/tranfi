@@ -19,4 +19,6 @@
  */
 tf_ir_plan *tf_dsl_parse(const char *text, size_t len, char **error);
 
+tf_ir_plan *tf_dsl_parse_argv(size_t argc, const char *const *argv, char **error);
+
 #endif /* TF_DSL_H */
