@@ -6,6 +6,7 @@
  */
 
 #include "internal.h"
+#include "op_options.h"
 #include "cJSON.h"
 #include <ctype.h>
 #include <errno.h>
@@ -23,18 +24,6 @@ typedef struct {
     json_flatten_field *fields;
     size_t              n_fields;
 } json_flatten_state;
-
-static tf_type parse_output_type(const char *s) {
-    if (!s || strcmp(s, "string") == 0 || strcmp(s, "str") == 0 || strcmp(s, "json") == 0)
-        return TF_TYPE_STRING;
-    if (strcmp(s, "int") == 0 || strcmp(s, "int64") == 0)
-        return TF_TYPE_INT64;
-    if (strcmp(s, "float") == 0 || strcmp(s, "float64") == 0 || strcmp(s, "number") == 0)
-        return TF_TYPE_FLOAT64;
-    if (strcmp(s, "bool") == 0 || strcmp(s, "boolean") == 0)
-        return TF_TYPE_BOOL;
-    return TF_TYPE_NULL;
-}
 
 static int parse_strict_int64(const char *s, int64_t *out) {
     if (!s) return 0;
@@ -221,7 +210,7 @@ static int parse_field_spec(const char *spec, char **path, char **name, tf_type 
     char *second = strchr(first + 1, ':');
     if (second) *second = '\0';
     const char *type_s = second ? second + 1 : "string";
-    tf_type parsed = parse_output_type(type_s);
+    tf_type parsed = tf_json_output_type(type_s);
     if (copy[0] == '\0' || first[1] == '\0' || parsed == TF_TYPE_NULL) {
         free(copy);
         return 0;
@@ -246,8 +235,7 @@ static int init_field_from_json(const cJSON *item, json_flatten_field *field) {
     cJSON *path_j = cJSON_GetObjectItemCaseSensitive(item, "path");
     cJSON *name_j = cJSON_GetObjectItemCaseSensitive(item, "name");
     if (!cJSON_IsString(name_j)) name_j = cJSON_GetObjectItemCaseSensitive(item, "result");
-    cJSON *type_j = cJSON_GetObjectItemCaseSensitive(item, "type");
-    tf_type type = parse_output_type(cJSON_IsString(type_j) ? type_j->valuestring : "string");
+    tf_type type = tf_json_field_type(item);
     if (!cJSON_IsString(path_j) || !cJSON_IsString(name_j) ||
         path_j->valuestring[0] == '\0' || name_j->valuestring[0] == '\0' ||
         type == TF_TYPE_NULL) return 0;

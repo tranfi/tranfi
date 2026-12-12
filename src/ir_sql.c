@@ -7,6 +7,8 @@
  */
 
 #include "internal.h"
+#include "op_options.h"
+#include "datetime_options.h"
 #include "expr.h"
 #include "cJSON.h"
 #include <stdlib.h>
@@ -494,31 +496,20 @@ static int jbool(const cJSON *obj, const char *key, int def) {
   return def;
 }
 
-static const char *sql_type_for_cast(const char *tf_type) {
-  if (!tf_type) return "VARCHAR";
-  if (strcmp(tf_type, "int") == 0 || strcmp(tf_type, "int64") == 0) return "BIGINT";
-  if (strcmp(tf_type, "float") == 0 || strcmp(tf_type, "float64") == 0) return "DOUBLE";
-  if (strcmp(tf_type, "bool") == 0 || strcmp(tf_type, "boolean") == 0) return "BOOLEAN";
-  if (strcmp(tf_type, "string") == 0 || strcmp(tf_type, "str") == 0) return "VARCHAR";
-  if (strcmp(tf_type, "date") == 0) return "DATE";
-  if (strcmp(tf_type, "timestamp") == 0 || strcmp(tf_type, "datetime") == 0) return "TIMESTAMP";
-  return "VARCHAR";
-}
-
-static const char *cast_on_error_policy(const cJSON *args) {
-  const cJSON *j = args ? cJSON_GetObjectItemCaseSensitive(args, "on_error") : NULL;
-  if (!j) j = args ? cJSON_GetObjectItemCaseSensitive(args, "onError") : NULL;
-  if (!j || !cJSON_IsString(j) || !j->valuestring) return "coerce";
-  if (strcmp(j->valuestring, "null") == 0 || strcmp(j->valuestring, "nulling") == 0) return "null";
-  if (strcmp(j->valuestring, "fail") == 0 || strcmp(j->valuestring, "error") == 0 ||
-      strcmp(j->valuestring, "strict") == 0) return "fail";
-  return "coerce";
+static const char *sql_type_for_cast(tf_type type) {
+  switch (type) {
+    case TF_TYPE_INT64: return "BIGINT";
+    case TF_TYPE_FLOAT64: return "DOUBLE";
+    case TF_TYPE_BOOL: return "BOOLEAN";
+    case TF_TYPE_STRING: return "VARCHAR";
+    case TF_TYPE_DATE: return "DATE";
+    case TF_TYPE_TIMESTAMP: return "TIMESTAMP";
+    default: return NULL;
+  }
 }
 
 static int append_cast_expr(strbuf *sb, const char *column,
-                            const char *tf_type, const char *policy) {
-  if (!sb || !column) return TF_ERROR;
-  const char *sql_type = sql_type_for_cast(tf_type);
+                            const char *sql_type, cast_error_policy policy) {
   strbuf qcol;
   sb_init(&qcol);
   sql_quote_ident(&qcol, column);
@@ -527,7 +518,7 @@ static int append_cast_expr(strbuf *sb, const char *column,
     return TF_ERROR;
   }
 
-  if (strcmp(policy, "null") == 0) {
+  if (policy == CAST_ON_ERROR_NULL) {
     sb_append(sb, "TRY_CAST(");
     sb_append(sb, qcol.data);
     sb_appendf(sb, " AS %s)", sql_type);
@@ -535,7 +526,7 @@ static int append_cast_expr(strbuf *sb, const char *column,
     return sb->failed ? TF_ERROR : TF_OK;
   }
 
-  if (strcmp(policy, "fail") == 0) {
+  if (policy == CAST_ON_ERROR_FAIL) {
     sb_append(sb, "CAST(");
     sb_append(sb, qcol.data);
     sb_appendf(sb, " AS %s)", sql_type);
@@ -880,16 +871,21 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
   if (strcmp(op, "cast") == 0) {
     cJSON *mapping = cJSON_GetObjectItemCaseSensitive(args, "mapping");
     if (!mapping) { *error = strdup("cast: missing 'mapping'"); return -1; }
-    const char *policy = cast_on_error_policy(args);
+    cast_error_policy policy = tf_cast_policy(args);
     strbuf rep;
     sb_init(&rep);
     int first = 1;
     cJSON *item = NULL;
     cJSON_ArrayForEach(item, mapping) {
-      if (!cJSON_IsString(item)) continue;
+      const char *type = sql_type_for_cast(tf_cast_type(cJSON_GetStringValue(item)));
+      if (!type || policy == CAST_ON_ERROR_INVALID) {
+        sb_free(&rep);
+        *error = strdup("cast: invalid target or on_error policy");
+        return -1;
+      }
       if (!first) sb_append(&rep, ", ");
       first = 0;
-      if (append_cast_expr(&rep, item->string, item->valuestring, policy) != TF_OK) {
+      if (append_cast_expr(&rep, item->string, type, policy) != TF_OK) {
         sb_free(&rep);
         *error = strdup("sql: out of memory");
         return -1;
@@ -1288,16 +1284,15 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
   if (strcmp(op, "pivot") == 0) {
     const char *name_col = jstr(args, "name_column");
     const char *val_col = jstr(args, "value_column");
-    const char *agg = jstr(args, "agg");
     cJSON *categories = args ? cJSON_GetObjectItemCaseSensitive(args, "categories") : NULL;
     if (!name_col || !val_col) { *error = strdup("pivot: missing args"); return -1; }
-    if (!agg) agg = "first";
-    const char *sql_agg = "FIRST";
-    if (strcmp(agg, "sum") == 0) sql_agg = "SUM";
-    else if (strcmp(agg, "avg") == 0) sql_agg = "AVG";
-    else if (strcmp(agg, "count") == 0) sql_agg = "COUNT";
-    else if (strcmp(agg, "min") == 0) sql_agg = "MIN";
-    else if (strcmp(agg, "max") == 0) sql_agg = "MAX";
+    static const char *const aggs[] = {
+      [PIVOT_FIRST]="FIRST", [PIVOT_SUM]="SUM", [PIVOT_COUNT]="COUNT",
+      [PIVOT_AVG]="AVG", [PIVOT_MIN]="MIN", [PIVOT_MAX]="MAX"
+    };
+    pivot_agg agg = tf_pivot_agg(args);
+    if (agg == PIVOT_INVALID) { *error = strdup("pivot: invalid agg"); return -1; }
+    const char *sql_agg = aggs[agg];
     strbuf qn, qv;
     sb_init(&qn); sb_init(&qv);
     sql_quote_ident(&qn, name_col);
@@ -1661,25 +1656,30 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
   /* ---- datetime ---- */
   if (strcmp(op, "datetime") == 0) {
     const char *column = jstr(args, "column");
-    cJSON *extract = cJSON_GetObjectItemCaseSensitive(args, "extract");
     if (!column) { *error = strdup("datetime: missing 'column'"); return -1; }
-    strbuf qcol;
-    sb_init(&qcol);
-    sql_quote_ident(&qcol, column);
-    strbuf der;
-    sb_init(&der);
-    if (extract && cJSON_IsArray(extract)) {
-      int n = cJSON_GetArraySize(extract);
-      for (int i = 0; i < n; i++) {
-        cJSON *part = cJSON_GetArrayItem(extract, i);
-        if (!cJSON_IsString(part)) continue;
-        const char *p = part->valuestring;
-        sb_appendf(&der, ", EXTRACT(%s FROM %s::TIMESTAMP) AS ", p, qcol.data);
-        sql_quote_joined_ident(&der, column, "_", p);
-      }
+    datetime_options options;
+    const char *detail = tf_datetime_options(args, &options);
+    if (detail) { *error = strdup(detail); return -1; }
+    if (options.missing != DATETIME_MISSING_ERROR) {
+      *error = strdup("datetime: SQL requires missing=error because column names bind before execution");
+      return -1;
     }
-    sb_appendf(sb, "%s AS (SELECT *%s FROM %s)", cte_name, der.data, prev);
-    sb_free(&qcol); sb_free(&der);
+    sb_appendf(sb, "%s AS (SELECT *", cte_name);
+    for (int i = 0; i < DT_COUNT; i++) {
+      if (!options.parts[i]) continue;
+      const char *part = tf_datetime_names[i];
+      sb_appendf(sb, ", EXTRACT(%s FROM CASE WHEN typeof(", part);
+      sql_quote_ident(sb, column);
+      sb_append(sb, ") IN ('VARCHAR','DATE','TIMESTAMP','TIMESTAMP_S','TIMESTAMP_MS','TIMESTAMP_NS',"
+                    "'TIMESTAMP WITH TIME ZONE') THEN TRY_CAST(");
+      sql_quote_ident(sb, column);
+      sb_append(sb, " AS TIMESTAMP) ELSE ");
+      if (options.on_type_error == DATETIME_TYPE_NULL) sb_append(sb, "NULL");
+      else sb_append(sb, "error('datetime: input must be string, date, or timestamp')");
+      sb_append(sb, " END) AS ");
+      sql_quote_joined_ident(sb, column, "_", part);
+    }
+    sb_appendf(sb, " FROM %s)", prev);
     return 0;
   }
 
@@ -1735,6 +1735,19 @@ char *tf_ir_to_sql(const tf_ir_plan *plan, char **error) {
   }
 
   if (error) *error = NULL;
+
+  /* Direct tf_ir_plan_to_sql callers may supply raw JSON plans. Check options
+   * before skipping the codecs, without mutating the caller's const plan. */
+  if (!plan->validated) {
+    for (size_t i = 0; i < plan->n_nodes; i++) {
+      const tf_ir_node *node = &plan->nodes[i];
+      char detail[256];
+      if (tf_ir_check_options(node->op, node->args, detail, sizeof(detail)) != TF_OK) {
+        if (error) *error = strdup(detail);
+        return NULL;
+      }
+    }
+  }
 
   /* The viewer bounds input as well as formatting it. Stripping that
    * encoder would silently turn a preview into an unrestricted query. */

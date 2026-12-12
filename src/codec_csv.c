@@ -21,6 +21,7 @@
  */
 
 #include "internal.h"
+#include "codec_options.h"
 #include "date_utils.h"
 #include "utf8.h"
 #include "cJSON.h"
@@ -464,12 +465,6 @@ static int parse_csv_fields(const char *line, size_t line_len, char delim,
  * CSV Decoder
  * ================================================================ */
 
-typedef enum {
-    CSV_MODE_PERMISSIVE = 0,
-    CSV_MODE_REPAIR,
-    CSV_MODE_STRICT,
-} csv_decode_mode;
-
 typedef struct {
     char      delimiter;
     int       has_header;
@@ -539,22 +534,6 @@ static const char *csv_mode_name(csv_decode_mode mode) {
         case CSV_MODE_PERMISSIVE:
         default: return "permissive";
     }
-}
-
-static int parse_csv_mode(const char *s, csv_decode_mode *out) {
-    if (!s || strcmp(s, "permissive") == 0 || strcmp(s, "lenient") == 0) {
-        *out = CSV_MODE_PERMISSIVE;
-        return 1;
-    }
-    if (strcmp(s, "repair") == 0) {
-        *out = CSV_MODE_REPAIR;
-        return 1;
-    }
-    if (strcmp(s, "strict") == 0 || strcmp(s, "fail") == 0 || strcmp(s, "error") == 0) {
-        *out = CSV_MODE_STRICT;
-        return 1;
-    }
-    return 0;
 }
 
 static int csv_line_is_blank(const char *line, size_t line_len) {
@@ -1826,8 +1805,8 @@ tf_decoder *tf_csv_decoder_create(const cJSON *args) {
             st->mode = CSV_MODE_REPAIR;
 
         cJSON *mode = cJSON_GetObjectItemCaseSensitive(args, "mode");
-        if (cJSON_IsString(mode)) {
-            if (!parse_csv_mode(mode->valuestring, &st->mode)) {
+        if (mode) {
+            if (!cJSON_IsString(mode) || !parse_csv_mode(mode->valuestring, &st->mode)) {
                 tf_set_last_error("csv: mode must be permissive, repair, or strict");
                 free(st);
                 return NULL;
@@ -1852,9 +1831,7 @@ tf_decoder *tf_csv_decoder_create(const cJSON *args) {
         st->safe_integers = cJSON_IsTrue(safe_integers);
         cJSON *type_errors = cJSON_GetObjectItemCaseSensitive(args, "type_errors");
         if (type_errors) {
-            if (!cJSON_IsString(type_errors) ||
-                (strcmp(type_errors->valuestring, "error") != 0 &&
-                 strcmp(type_errors->valuestring, "null") != 0)) {
+            if (!valid_csv_type_errors(cJSON_GetStringValue(type_errors))) {
                 tf_set_last_error("csv: type_errors must be error or null"); free(st); return NULL;
             }
             st->type_errors_fail = strcmp(type_errors->valuestring, "error") == 0;

@@ -8,6 +8,7 @@
  */
 
 #include "internal.h"
+#include "op_options.h"
 #include "spill.h"
 #include "date_utils.h"
 #include "cJSON.h"
@@ -25,10 +26,6 @@
 #define PIVOT_DEFAULT_RUN_ROWS 8192
 #define PIVOT_DEFAULT_OUTPUT_ROWS 1024
 #define PIVOT_MIN_RUN_ROWS 16
-
-typedef enum {
-    PIVOT_FIRST, PIVOT_SUM, PIVOT_COUNT, PIVOT_AVG, PIVOT_MIN, PIVOT_MAX,
-} pivot_agg;
 
 typedef struct {
     double *sums;
@@ -131,17 +128,6 @@ static int pivot_resolve_name(pivot_state *st, const char *name,
 
 TF_WARN_UNUSED static int pivot_write_error(tf_side_channels *side, const char *msg) {
     return tf_side_write_error(side, msg);
-}
-
-static pivot_agg parse_pivot_agg(const char *s) {
-    if (!s) return PIVOT_FIRST;
-    if (strcmp(s, "first") == 0) return PIVOT_FIRST;
-    if (strcmp(s, "sum") == 0) return PIVOT_SUM;
-    if (strcmp(s, "count") == 0) return PIVOT_COUNT;
-    if (strcmp(s, "avg") == 0 || strcmp(s, "mean") == 0) return PIVOT_AVG;
-    if (strcmp(s, "min") == 0) return PIVOT_MIN;
-    if (strcmp(s, "max") == 0) return PIVOT_MAX;
-    return PIVOT_FIRST;
 }
 
 static int pivot_accum_init(pivot_accum *a, size_t n) {
@@ -465,6 +451,7 @@ static int pivot_emit_row(const pivot_state *st, tf_batch *ob, size_t out_row,
         }
         double v = 0.0;
         switch (st->agg) {
+            case PIVOT_INVALID: return TF_ERROR;
             case PIVOT_FIRST: v = a->firsts[k]; break;
             case PIVOT_SUM:   v = a->sums[k]; break;
             case PIVOT_COUNT:
@@ -1678,8 +1665,8 @@ tf_step *tf_pivot_create(const cJSON *args) {
     st->value_column = strdup(val_j->valuestring);
     if (!st->name_column || !st->value_column) { pivot_state_free(st); return NULL; }
 
-    cJSON *agg_j = cJSON_GetObjectItemCaseSensitive(args, "agg");
-    st->agg = cJSON_IsString(agg_j) ? parse_pivot_agg(agg_j->valuestring) : PIVOT_FIRST;
+    st->agg = tf_pivot_agg(args);
+    if (st->agg == PIVOT_INVALID) { pivot_state_free(st); return NULL; }
 
     if (parse_positive_size(args, "max_categories", &st->max_categories) < 0) {
         pivot_state_free(st);

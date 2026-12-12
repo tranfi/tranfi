@@ -317,6 +317,8 @@ is currently the only implemented SQL dialect.
 <details markdown="1">
 <summary>SQL compatibility details</summary>
 
+When the CSV decoder specifies `infer=false`, Python, Node and browser DuckDB adapters use `all_varchar=true` so unmapped identifiers retain their spelling. For standalone SQL, bind `input_data` with the same option.
+
 Python and Node DuckDB adapters SQL-quote local `input_file` / `inputFile` paths before `read_csv(...)`, including paths with apostrophes.
 
 The CLI exposes the same lowerer as an explicit compile target. Native streaming remains the default; SQL is selected deliberately. Today the implemented dialect is DuckDB, and `--dialect sqlite` / `--dialect postgres` fail clearly until those dialects have their own compatibility rules.
@@ -325,7 +327,7 @@ Python `compile_to_sql(..., dialect="duckdb")`, Node `compileToSql(dsl, { dialec
 
 Native `hash` preserves its DJB2-XOR values. It concatenates field bytes and skips nulls, so tuples such as `(ab,c)` and `(a,bc)` can collide. DuckDB uses its own `hash` function on the listed columns or the entire row when no names are given. The all-column form requires DuckDB support for `*COLUMNS(*)` argument expansion. Hash values are engine-specific.
 
-SQL `join`/`semi-join`/`anti-join` lowering preserves full mapped key names for `on=left_col=right_col` instead of truncating generated identifiers. SQL `cast` lowering preserves native `on_error=coerce|null|fail` behavior, numeric `window`/`rolling-*` lowering uses native non-null logical windows instead of plain row frames, and DuckDB result formatting preserves Tranfi-style booleans, nulls, dates, and fractional timestamp strings. Literal `grep` lowering uses typed string `contains()` rather than SQL `LIKE`, so `%`, `_`, and `\` stay literal and non-string columns keep native no-match semantics.
+SQL `join`/`semi-join`/`anti-join` lowering preserves full mapped key names for `on=left_col=right_col` instead of truncating generated identifiers. SQL `cast` lowering validates targets and uses the selected `on_error=coerce|null|fail` policy, numeric `window`/`rolling-*` lowering uses native non-null logical windows instead of plain row frames, and DuckDB result formatting preserves Tranfi-style booleans, nulls, dates, and fractional timestamp strings. Literal `grep` lowering uses typed string `contains()` rather than SQL `LIKE`, so `%`, `_`, and `\` stay literal and non-string columns keep native no-match semantics.
 
 `sample` is native/WASM-only for now: it uses Tranfi's deterministic reservoir algorithm and seed semantics, so SQL rejects it instead of delegating to dialect-specific random sampling. `stats` and its `scan` shorthand are also native/WASM-only until SQL planning can reproduce Tranfi's report schema; SQL rejects them instead of returning dialect-specific summary tables such as DuckDB `SUMMARIZE`.
 
@@ -854,7 +856,7 @@ become null; later batches do not change the schema.
 | `trim` | `trim name,city` (`trim` with no columns is native/WASM only) | `SELECT * REPLACE (TRIM(name) AS name, TRIM(city) AS city)` |
 | `fill-null` | `fill-null age=0 city=unknown [audit audit_limit=1000] [audit_columns=a,b] [audit_redact=a,b]` | `COALESCE(age, 0)` |
 | `fill-down` | `fill-down city` | `LAST_VALUE(city IGNORE NULLS) OVER (...)` |
-| `cast` | `cast age=int score=float [on_error=coerce\|fail\|null] [audit audit_limit=1000] [audit_columns=a,b] [audit_redact=a,b]` | `CAST(age AS INT)` |
+| `cast` | `cast age=int score=float [on_error=coerce\|fail\|null] [audit audit_limit=1000] [audit_columns=a,b] [audit_redact=a,b]` | `CAST(age AS BIGINT)` |
 | `clip` | `clip score 0 100` / `clip score min=0 max=100` | `GREATEST(0, LEAST(100, score))` |
 | `replace` | `replace name Alice Alicia [audit audit_limit=1000] [audit_columns=a,b] [audit_redact=a,b]` | `REPLACE(name, 'Alice', 'Alicia')` |
 | `hash` | `hash name,city` | - |
@@ -881,7 +883,7 @@ become null; later batches do not change the schema.
 | `group-agg` | `group-agg city sum:price:total` / `group-agg city count:*:rows count:price:n` / `group-agg city sum:price:total sorted=true` | `SELECT city, SUM(price) AS total, COUNT(*) AS rows GROUP BY city` |
 | `frequency` | `frequency city` / `frequency city mode=approx max_values=1000` / `frequency city max_values=10000 overflow=other other=REST audit audit_limit=1000 [audit_include_row=false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N]` (approx/overflow/audit native/WASM only) | explicit-column SQL emits exact native-shaped `value,count`; multi-column keys are serialized with the native separator |
 | `grep` | `grep error` / `grep -r "^err"` | literal `contains(CAST(col AS VARCHAR), ...)` / regex match |
-| `datetime` | `datetime date year,month,day [missing=null\|ignore\|error] [on_type_error=null\|fail]` | `EXTRACT(YEAR FROM date)` |
+| `datetime` | `datetime date year,month,day [missing=null\|ignore\|error] [on_type_error=null\|fail]` | `EXTRACT(YEAR FROM date)`, SQL requires `missing=error` |
 | `date-trunc` | `date-trunc ts month [result=month_start] [missing=null\|ignore\|error] [on_type_error=null\|fail]` | `DATE_TRUNC('month', ts)` |
 | `join` | `join lookup.csv on=city max_lookup_rows=10000 max_lookup_bytes=1048576 max_state_bytes=33554432 max_matches_per_row=10 max_output_rows=100000` / `join lookup.csv on city` | `JOIN lookup ON city = city` |
 | `semi-join` / `anti-join` | `semi-join lookup.csv on city` / `anti-join lookup.csv on=city` / `semi-join lookup.csv on city sorted=true` | `WHERE EXISTS (...)` / `WHERE NOT EXISTS (...)` |
@@ -1061,6 +1063,24 @@ This is `memory_class=row_local`, `emit_class=mixed`, native/WASM only, and deli
 
 </details>
 
+### Cast targets and column names
+
+Use `csv infer=false | cast price=float64 | csv` to convert only the measurement
+and keep identifiers like `001` as text. Accepted targets are `int`/`int64`,
+`float`/`float64`, `string`/`str`, `bool`/`boolean`, `date` and
+`timestamp`/`datetime`. Names are case-sensitive.
+
+**Compatibility change.** An unsupported target such as `f64` now fails
+validation before the CLI samples stdin or opens output files. Earlier builds
+could write empty fields or generate a SQL string cast. A mapping must name
+at least one column, with one target per column. Specify `on_error` at most
+once. It controls malformed values for valid targets.
+
+Cast preserves column order and unmapped types in known schemas. A missing
+column fails during schema inspection when the input is known, or when the
+first batch with that schema reaches Cast. No columns can be checked if the
+decoder never emits a schema.
+
 <details markdown="1">
 <summary>Audit events and cast error policies</summary>
 
@@ -1070,7 +1090,7 @@ This is `memory_class=row_local`, `emit_class=mixed`, native/WASM only, and deli
 
 `replace ... audit audit_limit=N` emits bounded `value_changed` records with row number, column, pattern/replacement metadata, before/after strings, and resulting row data governed by the shared audit privacy controls; redacted/hash-protected columns also redact/hash before/after and pattern/replacement metadata.
 
-`cast ... audit audit_limit=N` emits bounded `value_changed` records for successful type casts and `coercion_failed` records for invalid, trailing-character, out-of-range, non-canonical boolean, unsupported, or invalid-target coercions; records include source/target types, expected type, `on_error`, actual source string when available, before/after values, row number, and resulting row data governed by the shared audit privacy controls.
+`cast ... audit audit_limit=N` emits bounded `value_changed` records for successful type casts and `coercion_failed` records for invalid, trailing-character, out-of-range, non-canonical boolean, or unsupported value conversions; records include source/target types, expected type, `on_error`, actual source string when available, before/after values, row number, and resulting row data governed by the shared audit privacy controls.
 
 `cast on_error=coerce` is the compatibility default and preserves legacy fallback values such as `0`, partial numeric parses, or `false` while reporting failures when audit is enabled; `on_error=null` writes null for failed coercions; `on_error=fail` aborts at the first failed coercion. Cast step stats include `coercion_failures`, `coercion_nulled`, and `audit_emitted`. `normalize ... audit audit_limit=N` emits bounded `value_changed` records with method/stat context; before/after, row data, and min/max/mean/stddev stats for redacted or hash-protected columns follow the shared audit privacy controls.
 
@@ -1212,6 +1232,10 @@ Use unsorted `group-agg ... max_groups=N` for a cardinality cap, `group-agg ... 
 
 <details markdown="1">
 <summary>Pivoting with bounded categories</summary>
+
+Pivot accepts `first` (default), `sum`, `count`, `avg`/`mean`, `min` and `max`.
+Unknown aggregations fail validation. SQL and native execution use the same
+aggregation names.
 
 `pivot name_column value_column [agg] categories=a,b sorted=true` is the bounded native pivot mode. Declared `categories` fix the output schema for native, WASM, and SQL planning; `sorted=true` additionally means rows for each pass-through key are consecutive, so Tranfi retains only the current wide row and emits completed groups when the key changes, then emits the final group at `finish()`. SQL lowering preserves declared category order by emitting an ordered DuckDB `IN (...)` list.
 

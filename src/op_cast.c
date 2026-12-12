@@ -5,6 +5,7 @@
  */
 
 #include "internal.h"
+#include "op_options.h"
 #include "date_utils.h"
 #include "cJSON.h"
 #include <errno.h>
@@ -14,12 +15,6 @@
 
 /* Cast is row-local. Audit records are opt-in and capped so parse/coercion
  * diagnostics cannot become an unbounded second output stream. */
-typedef enum {
-    CAST_ON_ERROR_COERCE = 0,
-    CAST_ON_ERROR_FAIL,
-    CAST_ON_ERROR_NULL,
-} cast_error_policy;
-
 typedef struct {
     char    **col_names;
     tf_type  *target_types;
@@ -51,23 +46,6 @@ static const char *cast_error_policy_name(cast_error_policy p) {
     }
 }
 
-static int parse_cast_error_policy(const char *s, cast_error_policy *out) {
-    if (!s || !s[0] || strcmp(s, "coerce") == 0 || strcmp(s, "legacy") == 0 ||
-        strcmp(s, "default") == 0) {
-        *out = CAST_ON_ERROR_COERCE;
-        return 1;
-    }
-    if (strcmp(s, "fail") == 0 || strcmp(s, "error") == 0 || strcmp(s, "strict") == 0) {
-        *out = CAST_ON_ERROR_FAIL;
-        return 1;
-    }
-    if (strcmp(s, "null") == 0 || strcmp(s, "nulling") == 0) {
-        *out = CAST_ON_ERROR_NULL;
-        return 1;
-    }
-    return 0;
-}
-
 static const char *cast_type_name(tf_type t) {
     switch (t) {
         case TF_TYPE_BOOL: return "bool";
@@ -81,14 +59,64 @@ static const char *cast_type_name(tf_type t) {
     }
 }
 
-static tf_type parse_type(const char *s) {
-    if (strcmp(s, "int") == 0 || strcmp(s, "int64") == 0) return TF_TYPE_INT64;
-    if (strcmp(s, "float") == 0 || strcmp(s, "float64") == 0) return TF_TYPE_FLOAT64;
-    if (strcmp(s, "string") == 0 || strcmp(s, "str") == 0) return TF_TYPE_STRING;
-    if (strcmp(s, "bool") == 0 || strcmp(s, "boolean") == 0) return TF_TYPE_BOOL;
-    if (strcmp(s, "date") == 0) return TF_TYPE_DATE;
-    if (strcmp(s, "timestamp") == 0 || strcmp(s, "datetime") == 0) return TF_TYPE_TIMESTAMP;
-    return TF_TYPE_NULL;
+static int compare_names(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int diagnostic_length(const char *s) {
+    size_t n = strnlen(s, 48);
+    while (n && ((unsigned char)s[n] & 0xc0) == 0x80) n--;
+    return (int)n;
+}
+
+int tf_cast_check_options(const cJSON *args, char *error, size_t size) {
+    const cJSON *mapping = cJSON_GetObjectItemCaseSensitive(args, "mapping");
+    if (!cJSON_IsObject(mapping) || !mapping->child) {
+        snprintf(error, size, "cast: mapping must be a nonempty object");
+        return TF_ERROR;
+    }
+    if (tf_cast_policy(args) == CAST_ON_ERROR_INVALID) {
+        snprintf(error, size, "cast: on_error must be coerce, fail, or null and specified only once");
+        return TF_ERROR;
+    }
+    size_t count = 0;
+    const cJSON *entry;
+    cJSON_ArrayForEach(entry, mapping) {
+        const char *column = entry->string;
+        if (!column || !*column) {
+            snprintf(error, size, "cast: column name cannot be empty");
+            return TF_ERROR;
+        }
+        const char *type = cJSON_GetStringValue(entry);
+        if (tf_cast_type(type) == TF_TYPE_NULL) {
+            if (!type) type = "<non-string>";
+            snprintf(error, size, "cast: invalid target '%.*s' for column '%.*s'. Expected "
+                     "int/int64, float/float64, string/str, bool/boolean, date, timestamp/datetime",
+                     diagnostic_length(type), type, diagnostic_length(column), column);
+            return TF_ERROR;
+        }
+        count++;
+    }
+    if (count == 1) return TF_OK;
+
+    /* cJSON preserves duplicate keys. Check without reordering the recipe. */
+    const char **names = tf_mallocarray_checked(count, sizeof(*names));
+    if (!names) {
+        snprintf(error, size, "cast: out of memory checking column names");
+        return TF_ERROR;
+    }
+    size_t i = 0;
+    cJSON_ArrayForEach(entry, mapping) names[i++] = entry->string;
+    qsort(names, count, sizeof(*names), compare_names);
+    for (i = 1; i < count; i++) {
+        if (!strcmp(names[i - 1], names[i])) {
+            snprintf(error, size, "cast: duplicate column '%.*s'", diagnostic_length(names[i]), names[i]);
+            free(names);
+            return TF_ERROR;
+        }
+    }
+    free(names);
+    return TF_OK;
 }
 
 static int only_ascii_ws(const char *s) {
@@ -214,7 +242,15 @@ static int cast_process(tf_step *self, tf_batch *in, tf_batch **out,
     for (size_t c = 0; c < in->n_cols; c++) out_types[c] = in->col_types[c];
     for (size_t k = 0; k < st->n; k++) {
         int ci = tf_batch_col_index(in, st->col_names[k]);
-        if (ci >= 0) out_types[ci] = st->target_types[k];
+        if (ci < 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "cast: column '%.*s' not found",
+                     diagnostic_length(st->col_names[k]), st->col_names[k]);
+            tf_set_last_error(msg);
+            free(out_types);
+            return TF_ERROR;
+        }
+        out_types[ci] = st->target_types[k];
     }
 
     cast_audit_event *audit_events = NULL;
@@ -348,7 +384,7 @@ static int cast_process(tf_step *self, tf_batch *in, tf_batch **out,
                 } else failure_reason = "unsupported_conversion";
                 write_rc = tf_batch_set_timestamp(ob, r, c, v);
             } else {
-                failure_reason = dst_t == TF_TYPE_NULL ? "invalid_target_type" : "unsupported_conversion";
+                failure_reason = "unsupported_conversion";
                 write_rc = tf_batch_set_null(ob, r, c);
             }
             if (write_rc != TF_OK) goto fail;
@@ -454,10 +490,12 @@ static void cast_destroy(tf_step *self) {
 }
 
 tf_step *tf_cast_create(const cJSON *args) {
-    if (!args) return NULL;
+    char error[256];
+    if (tf_cast_check_options(args, error, sizeof(error)) != TF_OK) {
+        tf_set_last_error(error);
+        return NULL;
+    }
     cJSON *mapping = cJSON_GetObjectItemCaseSensitive(args, "mapping");
-    if (!mapping || !cJSON_IsObject(mapping)) return NULL;
-
     int n = cJSON_GetArraySize(mapping);
     cast_state *st = calloc(1, sizeof(cast_state));
     if (!st) return NULL;
@@ -466,30 +504,16 @@ tf_step *tf_cast_create(const cJSON *args) {
     st->target_types = tf_callocarray_checked(n > 0 ? (size_t)n : 1, sizeof(tf_type));
     st->n = (size_t)n;
     st->audit_limit = 1000;
-    st->on_error = CAST_ON_ERROR_COERCE;
+    st->on_error = tf_cast_policy(args);
     if (!st->col_names || !st->target_types) { cast_state_free(st); return NULL; }
 
     int i = 0;
     cJSON *entry = NULL;
     cJSON_ArrayForEach(entry, mapping) {
-        if (!entry->string || !entry->string[0]) { cast_state_free(st); return NULL; }
         st->col_names[i] = tf_strdup_checked(entry->string);
-        st->target_types[i] = cJSON_IsString(entry) ? parse_type(entry->valuestring) : TF_TYPE_NULL;
+        st->target_types[i] = tf_cast_type(entry->valuestring);
         if (!st->col_names[i]) { cast_state_free(st); return NULL; }
         i++;
-    }
-
-    cJSON *on_error_j = cJSON_GetObjectItemCaseSensitive(args, "on_error");
-    if (!on_error_j) on_error_j = cJSON_GetObjectItemCaseSensitive(args, "onError");
-    if (!on_error_j) on_error_j = cJSON_GetObjectItemCaseSensitive(args, "on_coercion_error");
-    if (!on_error_j) on_error_j = cJSON_GetObjectItemCaseSensitive(args, "onCoercionError");
-    if (on_error_j) {
-        if (!cJSON_IsString(on_error_j) ||
-            !parse_cast_error_policy(on_error_j->valuestring, &st->on_error)) {
-            tf_set_last_error("cast: on_error must be coerce, fail, or null");
-            cast_state_free(st);
-            return NULL;
-        }
     }
 
     cJSON *audit_j = cJSON_GetObjectItemCaseSensitive(args, "audit");

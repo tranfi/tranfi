@@ -10,6 +10,7 @@
  */
 
 #include "internal.h"
+#include "codec_options.h"
 #include "date_utils.h"
 #include "cJSON.h"
 #include <stdlib.h>
@@ -26,13 +27,6 @@
  * JSONL Decoder
  * ================================================================ */
 
-typedef enum {
-    JSONL_ERROR_SKIP = 0,
-    JSONL_ERROR_FAIL,
-    JSONL_ERROR_WARN,
-    JSONL_ERROR_QUARANTINE,
-} jsonl_error_action;
-
 static const char *jsonl_error_action_name(jsonl_error_action action) {
     switch (action) {
         case JSONL_ERROR_FAIL: return "fail";
@@ -41,26 +35,6 @@ static const char *jsonl_error_action_name(jsonl_error_action action) {
         case JSONL_ERROR_SKIP:
         default: return "skip";
     }
-}
-
-static int parse_jsonl_error_action(const char *s, jsonl_error_action *out) {
-    if (!s || strcmp(s, "skip") == 0 || strcmp(s, "ignore") == 0) {
-        *out = JSONL_ERROR_SKIP;
-        return 1;
-    }
-    if (strcmp(s, "fail") == 0 || strcmp(s, "error") == 0 || strcmp(s, "stop") == 0) {
-        *out = JSONL_ERROR_FAIL;
-        return 1;
-    }
-    if (strcmp(s, "warn") == 0 || strcmp(s, "warning") == 0) {
-        *out = JSONL_ERROR_WARN;
-        return 1;
-    }
-    if (strcmp(s, "quarantine") == 0 || strcmp(s, "dead-letter") == 0 || strcmp(s, "dead_letter") == 0) {
-        *out = JSONL_ERROR_QUARANTINE;
-        return 1;
-    }
-    return 0;
 }
 
 typedef struct {
@@ -899,8 +873,8 @@ tf_decoder *tf_jsonl_decoder_create(const cJSON *args) {
         }
         st->strict_schema = cJSON_IsTrue(strict);
         cJSON *on_error = cJSON_GetObjectItemCaseSensitive(args, "on_error");
-        if (cJSON_IsString(on_error)) {
-            if (!parse_jsonl_error_action(on_error->valuestring, &st->on_error)) {
+        if (on_error) {
+            if (!cJSON_IsString(on_error) || !parse_jsonl_error_action(on_error->valuestring, &st->on_error)) {
                 tf_set_last_error("jsonl: on_error must be skip, fail, warn, or quarantine");
                 free(st);
                 return NULL;

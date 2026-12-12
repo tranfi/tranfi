@@ -1766,6 +1766,29 @@ def test_fill_null_audit_side_channel():
     assert '"row":3' not in result.stats_text
 
 
+@pytest.mark.parametrize('data', [b'', b'code,x\n', b'code,x\n001,\n', b'code,x\n001,2.5\n'])
+def test_cast_rejects_unknown_target_before_rows(data):
+    for policy in ('coerce', 'null', 'fail'):
+        steps = [tf.codec.csv(infer=False), tf.ops.cast(x='typo', on_error=policy), tf.codec.csv_encode()]
+        with pytest.raises(RuntimeError, match="cast.*typo.*'x'"):
+            tf.pipeline(steps).run(input=data)
+
+
+def test_datetime_negative_epoch_text():
+    output = tf.pipeline('csv infer=false | datetime x | csv').run(input=b'x\n-1\n').output_text
+    assert output.splitlines()[1] == '-1,1969,12,31,23,59,59,3,-1'
+
+
+def test_cast_rejects_missing_column_in_schema_only_batch():
+    with pytest.raises(RuntimeError, match="cast.*column 'xx' not found"):
+        tf.pipeline('csv n_max=0 | cast xx=string | csv').run(input=b'x\n')
+
+
+def test_cast_rejects_missing_column():
+    with pytest.raises(RuntimeError, match="cast.*column 'xx' not found"):
+        tf.pipeline('csv | cast xx=string | csv').run(input=b'x\n1\n')
+
+
 def test_cast_audit_side_channel():
     p = tf.pipeline([
         tf.codec.csv(batch_size=2),

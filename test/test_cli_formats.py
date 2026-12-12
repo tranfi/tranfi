@@ -292,6 +292,29 @@ class CliFormats(unittest.TestCase):
         self.cases(['--target', 'sql', '--dialect', 'sqlite', 'head', '1'],
                    b'', b'not implemented', fail=True)
 
+    def test_bad_cast_before_input_or_output(self):
+        for host, cmd, extra in self.hosts():
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as tmp:
+                dest, stats = Path(tmp) / 'data.csv', Path(tmp) / 'stats.json'
+                for path in (dest, stats):
+                    path.write_bytes(b'keep')
+                args = ['-q', '-o', str(dest), '--stats-json', str(stats), 'cast', 'x=f64']
+                type(self).invocations += 1
+                with subprocess.Popen(cmd + args, env={**os.environ, **extra}, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+                    try:
+                        p.wait(timeout=5)  # No input, not even EOF.
+                    finally:
+                        if p.poll() is None:
+                            p.kill()
+                    stdout, stderr = p.communicate()
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertEqual(stdout, b'')
+                    for word in (b'cast', b"'x'", b'f64', b'float64'):
+                        self.assertIn(word, stderr)
+                for path in (dest, stats):
+                    self.assertEqual(path.read_bytes(), b'keep')
+
     def test_compile_with_open_stdin(self):
         for host, cmd, extra in self.hosts():
             variants = [(['-j'], b'codec.csv.decode'), (['--target', 'sql'], b'LIMIT 1')]

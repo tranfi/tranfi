@@ -1,6 +1,6 @@
 
 var createTransformAPI = require('./transform.js')
-const { rowsToCsv } = require('../src/engines/duckdb_csv.js')
+const { rowsToCsv, csvOptions } = require('../src/engines/duckdb_csv.js')
 // DuckDBDataProtocol.BROWSER_FILEREADER in the optional DuckDB-WASM peer.
 const BROWSER_FILEREADER = 2
 
@@ -690,6 +690,7 @@ async function createTranfi() {
      */
     async runDuckDB(db, dsl, data) {
       const sql = this.compileToSql(dsl)
+      const options = csvOptions(this.parseDsl(dsl))
       // DuckDB transfers the input buffer to its worker. Keep caller-owned
       // bytes intact and give concurrent queries distinct virtual files.
       const id = globalThis.crypto.getRandomValues(new Uint32Array(4)).join('_')
@@ -705,7 +706,7 @@ async function createTranfi() {
           throw new Error('data must be a string, Uint8Array, or File')
         }
         try {
-          await conn.query(`CREATE TEMP VIEW input_data AS SELECT * FROM read_csv('${file}', header=true)`)
+          await conn.query(`CREATE TEMP VIEW input_data AS SELECT * FROM read_csv('${file}', ${options})`)
           const result = await conn.query(sql)
           const rows = result.toArray().map(row => row.toJSON())
           const outputText = rowsToCsv(rows, result.schema.fields.map(f => f.name))

@@ -359,6 +359,11 @@ tf.pipeline([tf.codec.jsonl(), tf.ops.sort(['name']), tf.codec.csv_encode()])
 | Drop blank rows | `skip_empty_rows=True` | Otherwise blank physical rows after the header become all-null rows |
 | Read CSV shards | `skip_repeated_header=True` | Skips matching headers only at explicit file boundaries |
 
+To preserve identifiers like `001`, use `csv infer=false | cast price=float64 | csv`.
+The corresponding Cast step is `tf.ops.cast(price='float64')`. Invalid targets such as
+`f64` fail plan validation under every error policy. A missing source column
+fails when the input schema becomes known.
+
 </details>
 
 <details markdown="1">

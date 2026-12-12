@@ -57,8 +57,7 @@ for (const engine of ['native', 'wasm']) {
       }
       // n_max:0 requests a schema-only batch. Ordinary header-only CSV emits none.
       await assert.rejects(() => run(tf, 'x\n', args, { n_max: 0 }), /replace.*column.*xx/i)
-      // Cast currently makes static types unknown. Validate a known input schema
-      // directly; runtime validation above still covers Cast -> Replace.
+      await assert.rejects(async () => tf.inferSchema(plan(args), [{ column: 'x', type: 'int' }]), /replace.*column.*xx/i)
       const known = { steps: plan(args).steps.filter(step => step.op !== 'cast') }
       await assert.rejects(async () => tf.inferSchema(known, [{ column: 'x', type: 'string' }]), /replace.*column.*xx/i)
     })

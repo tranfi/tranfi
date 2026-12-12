@@ -935,6 +935,11 @@ inferred column type, use `codec.csv({ typeErrors: 'error' })` or
 `csv type_errors=error`. The default remains inference with incompatible values
 converted to null. Missing fields follow the existing null policy.
 
+To preserve identifiers like `001`, use `csv infer=false | cast price=float64 | csv`.
+The corresponding Cast step is `ops.cast({ price: 'float64' })`. Invalid targets such as
+`f64` fail plan validation under every error policy. A missing source column
+fails when the input schema becomes known.
+
 Use `codec.jsonlEncode({ safeIntegers: true })` or `jsonl safe_integers=true`
 before JavaScript JSON parsing to encode int64 values outside the safe integer
 range as decimal strings. Other numbers and the default JSONL format are unchanged.

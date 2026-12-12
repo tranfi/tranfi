@@ -5168,6 +5168,80 @@ static void test_ir_schema_passthrough(void) {
     tf_ir_plan_free(plan);
 }
 
+static void test_invalid_operator_options(void) {
+    static const struct { const char *dsl, *op, *args, *detail; } cases[] = {
+        {"cast x=f64", "cast", "{\"mapping\":{\"x\":\"f64\"}}", "f64"},
+        {"cast x=float x=int", "cast", "{\"mapping\":{\"x\":\"float\",\"x\":\"int\"}}", "duplicate"},
+        {"cast x=int on_error=oops", "cast", "{\"mapping\":{\"x\":\"int\"},\"onError\":\"oops\"}", "on_error"},
+        {"pivot k v typo", "pivot", "{\"name_column\":\"k\",\"value_column\":\"v\",\"agg\":\"typo\"}", "pivot"},
+        {"stats typo", "stats", "{\"stats\":[\"typo\"]}", "typo"},
+        {"datetime x typo", "datetime", "{\"column\":\"x\",\"extract\":[\"typo\"]}", "datetime"},
+        {"datetime x missing=bad", "datetime", "{\"column\":\"x\",\"missing\":\"bad\"}", "missing"},
+        {"datetime x on_type_error=bad", "datetime", "{\"column\":\"x\",\"on_type_error\":false}", "on_type_error"},
+        {"json-extract $.x x type=oops", "json-extract", "{\"path\":\"$.x\",\"result\":\"x\",\"type\":1}", "json-extract"},
+        {"json-flatten $.x:x:oops", "json-flatten", "{\"fields\":[\"$.x:x:oops\"]}", "json-flatten"},
+        {"replace x a b regex=oops", "replace", "{\"column\":\"x\",\"pattern\":\"a\",\"replacement\":\"b\",\"regex\":\"false\"}", "replace"},
+        {"csv infer=oops", "codec.csv.decode", "{\"infer\":\"false\"}", "infer"},
+        {"csv mode=unknown", "codec.csv.decode", "{\"mode\":\"unknown\"}", "mode"},
+        {"csv type_errors=typo", "codec.csv.decode", "{\"type_errors\":true}", "type_errors"},
+        {"jsonl on_error=typo", "codec.jsonl.decode", "{\"on_error\":7}", "on_error"},
+        {NULL, "cast", "{\"mapping\":{}}", "mapping"},
+        {NULL, "cast", "{\"mapping\":{\"x\":\"int\"},\"mapping\":{\"x\":\"bogus\"}}", "duplicate"},
+        {NULL, "stats", "[]", "object"},
+        {NULL, "cast", "{\"mapping\":{\"\":\"int\"}}", "column"},
+        {NULL, "cast", "{\"mapping\":{\"x\":null}}", "x"},
+        {NULL, "cast", "{\"mapping\":{\"x\":\"int\",\"y\":false}}", "y"},
+        {NULL, "cast", "{\"mapping\":{\"x\":\"int\"},\"on_error\":\"fail\",\"onError\":\"null\"}", "on_error"},
+        {NULL, "pivot", "{\"name_column\":\"k\",\"value_column\":\"v\",\"agg\":true}", "agg"},
+        {NULL, "datetime", "{\"column\":\"x\",\"extract\":\"year\"}", "extract"},
+        {NULL, "json-flatten", "{\"fields\":[{\"path\":\"$.x\",\"name\":\"x\",\"type\":false}]}", "json-flatten"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char buf[512], *error = NULL;
+        const char *detail = cases[i].detail;
+        int codec = !strncmp(cases[i].op, "codec.", 6);
+        if (cases[i].dsl) {
+            snprintf(buf, sizeof(buf), "%s%s | csv", codec ? "" : "csv | ", cases[i].dsl);
+            assert(!tf_compile_dsl(buf, strlen(buf), &error));
+            assert(error && strstr(error, detail));
+            free(error); error = NULL;
+            assert(!tf_compile_to_sql(buf, strlen(buf), &error));
+            assert(error && strstr(error, detail));
+            free(error); error = NULL;
+        }
+        snprintf(buf, sizeof(buf), "{\"steps\":[%s{\"op\":\"%s\",\"args\":%s},{\"op\":\"codec.csv.encode\"}]}",
+                 codec ? "" : "{\"op\":\"codec.csv.decode\"},",
+                 cases[i].op, cases[i].args);
+        tf_ir_plan *plan = tf_ir_plan_from_json(buf, strlen(buf), &error);
+        assert(plan && !error);
+        /* Direct SQL lowering accepts an unvalidated plan. */
+        assert(!tf_ir_plan_to_sql(plan, &error));
+        assert(error && strstr(error, detail));
+        free(error);
+        assert(tf_ir_plan_validate(plan) == TF_ERROR);
+        assert(plan->error && strstr(plan->error, detail));
+        tf_ir_plan_destroy(plan);
+        assert(!tf_pipeline_create(buf, strlen(buf)));
+        assert(tf_last_error() && strstr(tf_last_error(), detail));
+    }
+}
+
+static void test_cast_policy_aliases(void) {
+    const char *keys[] = {"on_error", "onError", "on_coercion_error", "onCoercionError"};
+    for (size_t i = 0; i < 4; i++) {
+        char json[384], *error = NULL;
+        snprintf(json, sizeof(json), "{\"steps\":[{\"op\":\"codec.csv.decode\"},"
+                 "{\"op\":\"cast\",\"args\":{\"mapping\":{\"x\":\"float64\"},\"%s\":\"null\"}},"
+                 "{\"op\":\"codec.csv.encode\"}]}", keys[i]);
+        tf_ir_plan *plan = tf_ir_plan_from_json(json, strlen(json), &error);
+        assert(plan && !error);
+        char *sql = tf_ir_plan_to_sql(plan, &error);
+        assert(sql && !error && strstr(sql, "TRY_CAST(\"x\" AS DOUBLE)"));
+        free(sql);
+        tf_ir_plan_destroy(plan);
+    }
+}
+
 static void test_ir_seeded_schema_description(void) {
     const char *dsl = "csv | rename x=z | filter \"z > 0\" | select z,y | csv";
     const char *columns = "[{\"column\":\"x\",\"type\":\"int\"},{\"column\":\"y\",\"type\":\"float\"}]";
@@ -14373,6 +14447,8 @@ int main(int argc, char **argv) {
 
     printf("\nSchema Inference:\n");
     TEST(test_ir_schema_passthrough);
+    TEST(test_invalid_operator_options);
+    TEST(test_cast_policy_aliases);
     TEST(test_ir_seeded_schema_description);
     TEST(test_ir_schema_select_known);
     TEST(test_ir_schema_rename_known);

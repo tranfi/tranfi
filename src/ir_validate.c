@@ -11,6 +11,9 @@
  */
 
 #include "internal.h"
+#include "op_options.h"
+#include "codec_options.h"
+#include "datetime_options.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
@@ -436,6 +439,62 @@ static void apply_dynamic_contract(tf_ir_node *node) {
     }
 }
 
+static int valid_flatten_field(const cJSON *field) {
+    if (cJSON_IsString(field)) {
+        const char *path = field->valuestring;
+        const char *name = strchr(path, ':');
+        if (!name || name == path || !name[1] || name[1] == ':') return 0;
+        const char *type = strchr(name + 1, ':');
+        return !type || tf_json_output_type(type + 1) != TF_TYPE_NULL;
+    }
+    const char *path = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(field, "path"));
+    const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(field, "name"));
+    if (!name) name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(field, "result"));
+    return path && *path && name && *name && tf_json_field_type(field) != TF_TYPE_NULL;
+}
+
+static const char *check_operator_options(const char *op, const cJSON *args) {
+    if (!strcmp(op, "pivot")) {
+        if (tf_pivot_agg(args) == PIVOT_INVALID)
+            return "pivot: agg must be first, sum, count, avg, mean, min, or max";
+        const cJSON *cats = cJSON_GetObjectItemCaseSensitive(args, "categories");
+        if (cats && (!cJSON_IsArray(cats) || !cats->child))
+            return "pivot: categories must be a non-empty array";
+        const cJSON *item;
+        cJSON_ArrayForEach(item, cats)
+            if (!cJSON_IsString(item) || !*item->valuestring)
+                return "pivot: categories must be non-empty strings";
+    } else if (!strcmp(op, "datetime")) {
+        datetime_options options;
+        return tf_datetime_options(args, &options);
+    } else if (!strcmp(op, "json-extract")) {
+        if (tf_json_field_type(args) == TF_TYPE_NULL)
+            return "json-extract: type must be string, int, float, or bool";
+    } else if (!strcmp(op, "json-flatten")) {
+        const cJSON *fields = cJSON_GetObjectItemCaseSensitive(args, "fields");
+        if (!cJSON_IsArray(fields) || !fields->child)
+            return "json-flatten: fields must be a non-empty array";
+        const cJSON *field;
+        cJSON_ArrayForEach(field, fields)
+            if (!valid_flatten_field(field))
+                return "json-flatten: expected path, name and optional string, int, float, or bool type";
+    } else if (!strcmp(op, "codec.csv.decode")) {
+        const cJSON *mode = cJSON_GetObjectItemCaseSensitive(args, "mode");
+        csv_decode_mode parsed;
+        if (mode && (!cJSON_IsString(mode) || !parse_csv_mode(mode->valuestring, &parsed)))
+            return "csv: mode must be permissive, repair, or strict";
+        const cJSON *policy = cJSON_GetObjectItemCaseSensitive(args, "type_errors");
+        if (policy && !valid_csv_type_errors(cJSON_GetStringValue(policy)))
+            return "csv: type_errors must be error or null";
+    } else if (!strcmp(op, "codec.jsonl.decode")) {
+        const cJSON *policy = cJSON_GetObjectItemCaseSensitive(args, "on_error");
+        jsonl_error_action parsed;
+        if (policy && (!cJSON_IsString(policy) || !parse_jsonl_error_action(policy->valuestring, &parsed)))
+            return "jsonl: on_error must be skip, fail, warn, or quarantine";
+    }
+    return NULL;
+}
+
 /* Also used before CLI inference, when the input codec may still be unknown. */
 int tf_ir_check_options(const char *op, const cJSON *args, char *error, size_t size) {
     if (!strcmp(op, "stats") || !strcmp(op, "scan")) {
@@ -452,7 +511,21 @@ int tf_ir_check_options(const char *op, const cJSON *args, char *error, size_t s
             }
         }
     }
-    if (strncmp(op, "codec.", 6)) return TF_OK;
+    const int cast = !strcmp(op, "cast");
+    const int replace = !strcmp(op, "replace");
+    if (strncmp(op, "codec.", 6) && !cast && !replace && strcmp(op, "pivot") &&
+        strcmp(op, "datetime") && strcmp(op, "json-extract") && strcmp(op, "json-flatten") &&
+        strcmp(op, "stats") && strcmp(op, "scan")) return TF_OK;
+    if (args && !cJSON_IsObject(args)) {
+        snprintf(error, size, "%s arguments must be an object", op);
+        return TF_ERROR;
+    }
+    if (cast && tf_cast_check_options(args, error, size) != TF_OK) return TF_ERROR;
+    const char *detail = check_operator_options(op, args);
+    if (detail) {
+        snprintf(error, size, "%s", detail);
+        return TF_ERROR;
+    }
     const tf_op_entry *entry = tf_op_registry_find(op);
     if (!entry) return TF_OK;  /* Unknown ops have their own diagnostic. */
     const cJSON *arg;
@@ -462,25 +535,36 @@ int tf_ir_check_options(const char *op, const cJSON *args, char *error, size_t s
             snprintf(error, size, "%s arguments must be an object", op);
             return TF_ERROR;
         }
+        if (cJSON_GetObjectItemCaseSensitive(args, key) != arg) {
+            snprintf(error, size, "%s: duplicate option '%s'", op, key);
+            return TF_ERROR;
+        }
+        /* Normalize accepted aliases before checking their declared types. */
+        static const struct { const char *alias, *key; } aliases[] = {
+            {"maxColumns", "max_columns"}, {"skipRepeatedHeader", "skip_repeated_header"},
+            {"trimWs", "trim_ws"}, {"skipEmptyRows", "skip_empty_rows"}, {"skipRows", "skip_rows"},
+            {"maxRows", "max_rows"}, {"nMax", "n_max"}, {"auditLimit", "audit_limit"},
+            {"auditColumns", "audit_columns"}, {"auditHashColumns", "audit_hash_columns"},
+            {"auditIncludeRow", "audit_include_row"}, {"auditMaxBytes", "audit_max_bytes"},
+            {"auditMaxCellBytes", "audit_max_cell_bytes"}, {"auditRedact", "audit_redact"}
+        };
+        if (cast && tf_cast_policy_key(key)) key = "on_error";
+        if (!strcmp(op, "codec.csv.decode") || cast || replace) {
+            for (size_t j = 0; j < sizeof(aliases) / sizeof(*aliases); j++)
+                if (!strcmp(key, aliases[j].alias)) { key = aliases[j].key; break; }
+        }
         size_t i = 0;
         while (i < entry->n_args && strcmp(entry->args[i].name, key)) i++;
         if (i == entry->n_args) {
-            /* Historical spellings accepted by the CSV decoder. */
-            static const char *const aliases[] = {
-                "maxColumns", "skipRepeatedHeader", "trimWs", "skipEmptyRows", "skipRows",
-                "maxRows", "nMax", "auditLimit", "auditColumns", "auditHashColumns",
-                "auditIncludeRow", "auditMaxBytes", "auditMaxCellBytes", "auditRedact"
-            };
-            if (!strcmp(op, "codec.csv.decode")) {
-                for (i = 0; i < sizeof(aliases) / sizeof(*aliases); i++)
-                    if (!strcmp(key, aliases[i])) break;
-                if (i < sizeof(aliases) / sizeof(*aliases)) continue;
-            }
             snprintf(error, size, "%s: unknown option '%s'", op, key);
             return TF_ERROR;
         }
         if (!strcmp(entry->args[i].type, "bool") && !cJSON_IsBool(arg)) {
             snprintf(error, size, "%s: %s must be boolean", op, key);
+            return TF_ERROR;
+        }
+        if (!strcmp(entry->args[i].type, "string") && !cJSON_IsString(arg)) {
+            snprintf(error, size, "%s: %s must be a string", op, key);
             return TF_ERROR;
         }
         if (!strcmp(key, "delimiter") && (!cJSON_IsString(arg) || strlen(arg->valuestring) != 1)) {

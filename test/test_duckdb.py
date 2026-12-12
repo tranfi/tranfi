@@ -421,6 +421,10 @@ class TestParityColumnOps:
         data = b'name,val\nAlice,10\nBob,20\nCharlie,30\n'
         assert_parity('csv | cast val=float | csv', data=data, ordered=True)
 
+    def test_cast_only_the_measurement(self):
+        data = b'code,x\n1.00,2.5\n1,4\n'
+        assert_parity('csv infer=false | cast x=float64 | csv', data=data, ordered=True)
+
     def test_cast_int_on_error_null_and_default_coerce(self):
         data = b'val\nbad\n12x\n10\n'
         assert_parity('csv batch_size=10 | cast val=int on_error=null | csv',
@@ -639,6 +643,10 @@ class TestParityReshape:
         dsl = 'csv | pivot metric value sum | sort id | csv'
         assert_parity(dsl, data=CSV_PIVOT, ordered=True)
 
+    def test_pivot_mean(self):
+        data = b'id,metric,value\n1,a,2\n1,a,6\n'
+        assert_parity('csv | pivot metric value mean | csv', data=data, ordered=True)
+
     def test_pivot_missing_cells(self):
         data = b'id,metric,value\n1,revenue,100\n2,cost,80\n3,revenue,150\n3,cost,60\n'
         assert_parity('csv | pivot metric value sum | sort id | csv', data=data, ordered=True)
@@ -715,6 +723,21 @@ class TestParitySequential:
 
 class TestParityDateTime:
     """Parity tests for datetime operators."""
+
+    @pytest.mark.parametrize('parts', ['', 'day,year,day', 'weekday,epoch'])
+    def test_datetime_default_and_order(self, parts):
+        data = b'date\n2024-02-29\n1969-12-31\n'
+        assert_parity(f'csv | datetime date {parts} | csv', data=data, ordered=True)
+
+    def test_datetime_type_policy(self):
+        data = b'x\n23\n'
+        for engine in ('native', 'duckdb'):
+            with pytest.raises(Exception, match='datetime.*must be string, date, or timestamp'):
+                tf.pipeline('csv | datetime x year | csv', engine=engine).run(input=data)
+        assert_parity('csv | datetime x year on_type_error=null | csv', data=data, ordered=True)
+        for missing in ('ignore', 'null'):
+            with pytest.raises(RuntimeError, match='datetime.*missing=error'):
+                tf.compile_to_sql(f'csv | datetime x year missing={missing} | csv')
 
     def test_datetime_extract(self):
         dsl = 'csv | datetime date year,month,day | csv'

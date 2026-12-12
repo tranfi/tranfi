@@ -3,6 +3,25 @@ const assert = require('node:assert/strict')
 const node = require('../js/src')
 const createWasm = require('../js/wasm')
 for (const engine of ['native', 'wasm']) {
+  test(engine + ': Cast validates targets before reading data and propagates known columns', async () => {
+    const tf = engine === 'wasm' ? await createWasm() : node
+    const bad = 'csv infer=false | cast x=f64 | csv'
+    const message = /cast.*f64.*'x'.*float64/
+    assert.equal(JSON.parse(await tf.parseDsl(bad)).steps[1].args.mapping.x, 'f64')
+    await assert.rejects(async () => tf.compileDsl(bad), message)
+    await assert.rejects(async () => tf.compileToSql(bad), message)
+    const source = [{ column: 'code', type: 'string' }, { column: 'x', type: 'string' }]
+    const plan = { steps: [{ op: 'codec.csv.decode', args: { infer: false } },
+      { op: 'cast', args: { mapping: { x: 'f64' } } }, { op: 'codec.csv.encode' }] }
+    await assert.rejects(async () => tf.inferSchema(plan, source), message)
+    plan.steps[1].args.mapping = { x: 'float64' }
+    const result = await tf.inferSchema(plan, source)
+    assert.deepEqual(result.steps[1].output, { known: true, columns: [source[0], { column: 'x', type: 'float' }] })
+    assert.equal((await tf.inferSchema(plan)).steps[1].output.known, false)
+    plan.steps[1].args.mapping = { missing: 'float' }
+    await assert.rejects(async () => tf.inferSchema(plan, source), /cast.*column 'missing' not found/)
+  })
+
   test(engine + ': header-only inspection preserves quoted names without inventing types', async () => {
     const tf = engine === 'wasm' ? await createWasm() : node
     const result = await tf.describe(new Blob(['\uFEFFx;"full\nname";"quote""d"\r\n']), { delimiter: ';' })

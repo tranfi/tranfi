@@ -18,6 +18,8 @@
 #include "dsl.h"
 #include "ir.h"
 #include "internal.h"
+#include "op_options.h"
+#include "datetime_options.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
@@ -1730,10 +1732,7 @@ static cJSON *build_mapping_args_with_audit(const token_list *tokens, char **err
              strncmp(tokens->items[i], "on-coercion-error=", 18) == 0)) {
             const char *value = strchr(tokens->items[i], '=');
             value = value ? value + 1 : "";
-            if (strcmp(value, "coerce") != 0 && strcmp(value, "legacy") != 0 &&
-                strcmp(value, "default") != 0 && strcmp(value, "fail") != 0 &&
-                strcmp(value, "error") != 0 && strcmp(value, "strict") != 0 &&
-                strcmp(value, "null") != 0 && strcmp(value, "nulling") != 0) {
+            if (tf_cast_policy_value(value) == CAST_ON_ERROR_INVALID) {
                 cJSON_Delete(args);
                 cJSON_Delete(mapping);
                 set_error(error, "cast: on_error must be coerce, fail, or null");
@@ -2607,12 +2606,6 @@ fail:
     return NULL;
 }
 
-static int valid_datetime_extract(const char *s) {
-    return strcmp(s, "year") == 0 || strcmp(s, "month") == 0 || strcmp(s, "day") == 0 ||
-           strcmp(s, "hour") == 0 || strcmp(s, "minute") == 0 || strcmp(s, "second") == 0 ||
-           strcmp(s, "weekday") == 0 || strcmp(s, "epoch") == 0;
-}
-
 static int valid_date_trunc_unit(const char *s) {
     return strcmp(s, "year") == 0 || strcmp(s, "month") == 0 || strcmp(s, "day") == 0 ||
            strcmp(s, "hour") == 0 || strcmp(s, "minute") == 0 || strcmp(s, "second") == 0;
@@ -2630,7 +2623,7 @@ static int add_datetime_extracts(cJSON *extract, const char *spec, char **error)
             set_oom_error_if_unset(error);
             return TF_ERROR;
         }
-        if (value[0] == '\0' || !valid_datetime_extract(value)) {
+        if (value[0] == '\0' || tf_datetime_index(value) < 0) {
             free(value);
             set_error(error, "datetime extract must be year, month, day, hour, minute, second, weekday, or epoch");
             return TF_ERROR;
@@ -3249,13 +3242,6 @@ static cJSON *build_flatten_args(const token_list *tokens, char **error) {
 }
 
 
-static int json_flatten_type_valid(const char *type) {
-    return strcmp(type, "string") == 0 || strcmp(type, "str") == 0 || strcmp(type, "json") == 0 ||
-           strcmp(type, "int") == 0 || strcmp(type, "int64") == 0 ||
-           strcmp(type, "float") == 0 || strcmp(type, "float64") == 0 || strcmp(type, "number") == 0 ||
-           strcmp(type, "bool") == 0 || strcmp(type, "boolean") == 0;
-}
-
 static int json_flatten_add_field_spec(cJSON *fields, const char *spec, char **error) {
     char *copy = strdup(spec ? spec : "");
     if (!copy) { set_oom_error_if_unset(error); return -1; }
@@ -3276,7 +3262,7 @@ static int json_flatten_add_field_spec(cJSON *fields, const char *spec, char **e
         set_error(error, "json-flatten field specs require non-empty path and name");
         return -1;
     }
-    if (!json_flatten_type_valid(type)) {
+    if (tf_json_output_type(type) == TF_TYPE_NULL) {
         free(copy);
         set_error(error, "json-flatten field type must be string, int, float, or bool");
         return -1;
@@ -3409,10 +3395,7 @@ static cJSON *build_json_extract_args(const token_list *tokens, char **error) {
         return NULL;
     }
 
-    if (!(strcmp(type, "string") == 0 || strcmp(type, "str") == 0 || strcmp(type, "json") == 0 ||
-          strcmp(type, "int") == 0 || strcmp(type, "int64") == 0 ||
-          strcmp(type, "float") == 0 || strcmp(type, "float64") == 0 || strcmp(type, "number") == 0 ||
-          strcmp(type, "bool") == 0 || strcmp(type, "boolean") == 0)) {
+    if (tf_json_output_type(type) == TF_TYPE_NULL) {
         set_error(error, "json-extract type must be string, int, float, or bool");
         return NULL;
     }

@@ -7,6 +7,7 @@
 
 #include "ir.h"
 #include "internal.h"
+#include "op_options.h"
 #include "cJSON.h"
 #include <string.h>
 #include <strings.h>
@@ -669,6 +670,24 @@ static int infer_schema_frequency(const tf_ir_node *node,
 
 static int schema_col_index(const tf_schema *schema, const char *name);
 
+static int infer_schema_cast(const tf_ir_node *node, const tf_schema *in, tf_schema *out) {
+    if (!in->known) return infer_schema_passthrough(node, in, out);
+    if (tf_schema_copy_checked(out, in) != TF_OK) return TF_ERROR;
+    const cJSON *entry;
+    cJSON_ArrayForEach(entry, cJSON_GetObjectItemCaseSensitive(node->args, "mapping")) {
+        int idx = schema_col_index(in, entry->string);
+        if (idx < 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "column '%s' not found", entry->string);
+            registry_set_schema_error("cast", msg);
+            tf_schema_free(out);
+            return TF_ERROR;
+        }
+        out->col_types[idx] = tf_cast_type(cJSON_GetStringValue(entry));
+    }
+    return TF_OK;
+}
+
 static int infer_schema_pivot(const tf_ir_node *node,
                               const tf_schema *in, tf_schema *out) {
     if (!node || !node->args || !in || !in->known) {
@@ -861,15 +880,6 @@ static int infer_schema_shift(const tf_ir_node *node,
     return infer_schema_append_source_column(node, in, out, suffix);
 }
 
-static tf_type json_extract_type_from_arg(const cJSON *args) {
-    cJSON *type = cJSON_GetObjectItemCaseSensitive(args, "type");
-    const char *s = cJSON_IsString(type) ? type->valuestring : "string";
-    if (strcmp(s, "int") == 0 || strcmp(s, "int64") == 0) return TF_TYPE_INT64;
-    if (strcmp(s, "float") == 0 || strcmp(s, "float64") == 0 || strcmp(s, "number") == 0) return TF_TYPE_FLOAT64;
-    if (strcmp(s, "bool") == 0 || strcmp(s, "boolean") == 0) return TF_TYPE_BOOL;
-    return TF_TYPE_STRING;
-}
-
 static int infer_schema_json_extract(const tf_ir_node *node,
                                      const tf_schema *in, tf_schema *out) {
     if (!in->known) {
@@ -882,7 +892,7 @@ static int infer_schema_json_extract(const tf_ir_node *node,
 
     if (registry_schema_copy_input_plus(out, in, 1) != TF_OK) return TF_ERROR;
     if (registry_schema_set_col(out, in->n_cols, res->valuestring,
-                                json_extract_type_from_arg(node->args)) != TF_OK) {
+                                tf_json_field_type(node->args)) != TF_OK) {
         tf_schema_free(out);
         return TF_ERROR;
     }
@@ -914,14 +924,6 @@ static int infer_schema_json_schema(const tf_ir_node *node,
     return TF_OK;
 }
 
-static tf_type json_flatten_type_from_string(const char *type_s) {
-    if (!type_s || strcmp(type_s, "string") == 0 || strcmp(type_s, "str") == 0 || strcmp(type_s, "json") == 0) return TF_TYPE_STRING;
-    if (strcmp(type_s, "int") == 0 || strcmp(type_s, "int64") == 0) return TF_TYPE_INT64;
-    if (strcmp(type_s, "float") == 0 || strcmp(type_s, "float64") == 0 || strcmp(type_s, "number") == 0) return TF_TYPE_FLOAT64;
-    if (strcmp(type_s, "bool") == 0 || strcmp(type_s, "boolean") == 0) return TF_TYPE_BOOL;
-    return TF_TYPE_NULL;
-}
-
 static int json_flatten_parse_string_field(const char *spec, char **name, tf_type *type) {
     if (!spec) return TF_ERROR;
     char *copy = strdup(spec);
@@ -931,7 +933,7 @@ static int json_flatten_parse_string_field(const char *spec, char **name, tf_typ
     *first = '\0';
     char *second = strchr(first + 1, ':');
     if (second) *second = '\0';
-    tf_type parsed = json_flatten_type_from_string(second ? second + 1 : "string");
+    tf_type parsed = tf_json_output_type(second ? second + 1 : "string");
     if (first[1] == '\0' || parsed == TF_TYPE_NULL) {
         free(copy);
         return TF_ERROR;
@@ -949,8 +951,7 @@ static int json_flatten_field_schema(const cJSON *item, char **name, tf_type *ty
     if (!cJSON_IsObject(item)) return TF_ERROR;
     cJSON *name_j = cJSON_GetObjectItemCaseSensitive(item, "name");
     if (!cJSON_IsString(name_j)) name_j = cJSON_GetObjectItemCaseSensitive(item, "result");
-    cJSON *type_j = cJSON_GetObjectItemCaseSensitive(item, "type");
-    tf_type parsed = json_flatten_type_from_string(cJSON_IsString(type_j) ? type_j->valuestring : "string");
+    tf_type parsed = tf_json_field_type(item);
     if (!cJSON_IsString(name_j) || name_j->valuestring[0] == '\0' || parsed == TF_TYPE_NULL) return TF_ERROR;
     *name = strdup(name_j->valuestring);
     *type = parsed;
@@ -1337,6 +1338,7 @@ static tf_arg_desc fill_null_args[] = {
 };
 
 static tf_arg_desc cast_args[] = {
+    {"on_error", "string", false, "\"coerce\""},
     {"mapping", "map", true, NULL},
     {"audit", "bool", false, "false"},
     {"audit_limit", "int", false, "1000"},
@@ -2207,8 +2209,8 @@ static tf_op_entry builtin_ops[] = {
         .schema_class = TF_SCHEMA_PARAMETRIC,
         .state_estimate = "O(batch_rows * columns)",
         .args = cast_args,
-        .n_args = 9,
-        .infer_schema = infer_schema_unknown,  /* type changes at runtime */
+        .n_args = sizeof(cast_args) / sizeof(*cast_args),
+        .infer_schema = infer_schema_cast,
         .create_native = (void *(*)(const cJSON *))tf_cast_create,
     },
     {

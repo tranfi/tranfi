@@ -4609,6 +4609,13 @@ if (hasDuckDB) {
       `DuckDB fill-null parity failed\nnative=${native.outputText}\nduck=${duck.outputText}`)
   })
 
+  await test('duckdb keeps unmapped identifiers as text with infer=false', async () => {
+    const input = 'code,x\n1.00,2.5\n1,4\n'
+    const dsl = 'csv infer=false | cast x=float64 | csv'
+    const result = await pipeline(dsl, { engine: 'duckdb' }).run({ input })
+    assert(result.outputText === input, result.outputText)
+  })
+
   await test('duckdb nullable casts preserve CSV strings until conversion', async () => {
     const data = 'val\nbad\n12x\n10\n'
     for (const suffix of ['', ' on_error=null']) {

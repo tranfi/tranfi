@@ -40,6 +40,26 @@ test('DuckDB runs isolate files and release them after success or failure', asyn
   assert.equal(closed, 3)
 })
 
+test('DuckDB-WASM keeps text fields until explicit casts', async () => {
+  const tf = await createTranfi()
+  let view
+  const db = {
+    async registerFileBuffer() {},
+    async dropFile() {},
+    async connect() {
+      return {
+        async query(sql) {
+          if (!view) view = sql
+          else return { schema: { fields: [] }, toArray: () => [] }
+        },
+        async close() {}
+      }
+    }
+  }
+  await tf.runDuckDB(db, 'csv infer=false | cast x=float64 | csv', 'code,x\n1.00,2.5\n1,4\n')
+  assert.match(view, /all_varchar=true/i)
+})
+
 test('streamed preview records preserve dates and integers beyond JSON precision', async () => {
   const tf = await createTranfi(), parts = []
   const bytes = new TextEncoder().encode('date,timestamp,id\n2020-02-03,2020-02-03T04:05:06Z,9007199254740993\n')

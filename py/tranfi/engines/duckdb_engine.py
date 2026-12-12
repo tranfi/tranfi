@@ -1,9 +1,10 @@
 """DuckDB engine — executes tranfi pipelines via SQL transpilation."""
 
+import json
 import os
 import tempfile
 import math
-from .._ffi import compile_to_sql
+from .._ffi import compile_to_sql, parse_dsl
 from ..pipeline import PipelineResult
 from ..memory_policy import memory_for_engine
 
@@ -120,6 +121,9 @@ class DuckDBEngine:
             )
 
         sql = compile_to_sql(dsl)
+        decoder = json.loads(parse_dsl(dsl))['steps'][0]
+        text = decoder['op'] == 'codec.csv.decode' and decoder.get('args', {}).get('infer') is False
+        csv_options = 'header=true, all_varchar=true' if text else 'header=true'
         conn = duckdb.connect(':memory:')
 
         tmp_path = None
@@ -155,7 +159,7 @@ class DuckDBEngine:
             # The relation name may also occur in column names or string literals.
             conn.execute(
                 "CREATE TEMP VIEW input_data AS SELECT * FROM "
-                f"read_csv('{_sql_string(source)}', auto_detect=true, header=true)"
+                f"read_csv('{_sql_string(source)}', auto_detect=true, {csv_options})"
             )
             result = conn.execute(sql)
             description = result.description

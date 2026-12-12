@@ -6,6 +6,7 @@
  */
 
 #include "internal.h"
+#include "op_options.h"
 #include "cJSON.h"
 #include <ctype.h>
 #include <errno.h>
@@ -18,18 +19,6 @@ typedef struct {
     char   *result;
     tf_type type;
 } json_extract_state;
-
-static tf_type parse_output_type(const char *s) {
-    if (!s || strcmp(s, "string") == 0 || strcmp(s, "str") == 0 || strcmp(s, "json") == 0)
-        return TF_TYPE_STRING;
-    if (strcmp(s, "int") == 0 || strcmp(s, "int64") == 0)
-        return TF_TYPE_INT64;
-    if (strcmp(s, "float") == 0 || strcmp(s, "float64") == 0 || strcmp(s, "number") == 0)
-        return TF_TYPE_FLOAT64;
-    if (strcmp(s, "bool") == 0 || strcmp(s, "boolean") == 0)
-        return TF_TYPE_BOOL;
-    return TF_TYPE_NULL;
-}
 
 static int parse_strict_int64(const char *s, int64_t *out) {
     if (!s) return 0;
@@ -202,8 +191,7 @@ tf_step *tf_json_extract_create(const cJSON *args) {
     cJSON *column_j = cJSON_GetObjectItemCaseSensitive(args, "column");
     const char *column = cJSON_IsString(column_j) && column_j->valuestring[0] != '\0'
         ? column_j->valuestring : "_line";
-    cJSON *type_j = cJSON_GetObjectItemCaseSensitive(args, "type");
-    tf_type type = parse_output_type(cJSON_IsString(type_j) ? type_j->valuestring : "string");
+    tf_type type = tf_json_field_type(args);
     if (type == TF_TYPE_NULL) return NULL;
 
     json_extract_state *st = calloc(1, sizeof(json_extract_state));

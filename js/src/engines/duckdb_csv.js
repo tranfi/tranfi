@@ -30,4 +30,12 @@ function formatDuckValue(value) {
     String(Math.abs(exponent)).padStart(2, '0')
 }
 
-module.exports = { rowsToCsv }
+// DuckDB otherwise infers the entire file before an explicit Cast can run.
+function csvOptions(planJson) {
+  const decoder = JSON.parse(planJson).steps[0]
+  return decoder.op === 'codec.csv.decode' && decoder.args?.infer === false
+    ? 'header=true, all_varchar=true'
+    : 'header=true'
+}
+
+module.exports = { rowsToCsv, csvOptions }

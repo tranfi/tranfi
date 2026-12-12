@@ -9,9 +9,9 @@ const { writeFile, unlink } = require('fs/promises')
 const { tmpdir } = require('os')
 const { join } = require('path')
 const { randomBytes } = require('crypto')
-const { PipelineResult, compileToSql } = require('../pipeline.js')
+const { PipelineResult, compileToSql, parseDsl } = require('../pipeline.js')
 const { memoryForEngine } = require('../memory_policy.js')
-const { rowsToCsv } = require('./duckdb_csv.js')
+const { rowsToCsv, csvOptions } = require('./duckdb_csv.js')
 
 class DuckDBEngine {
   async run(dsl, { input, inputFile, memory, spillDir } = {}) {
@@ -26,6 +26,7 @@ class DuckDBEngine {
     }
 
     const sql = await compileToSql(dsl)
+    const options = csvOptions(await parseDsl(dsl))
 
     const db = new duckdb.Database(':memory:')
     const conn = db.connect()
@@ -52,7 +53,7 @@ class DuckDBEngine {
         await writeFile(tmpPath, input)
       }
       // Bind the relation without rewriting identifiers or literals in the query.
-      await runSql(conn, `CREATE TEMP VIEW input_data AS SELECT * FROM read_csv('${sqlString(inputFile || tmpPath)}', auto_detect=true, header=true)`)
+      await runSql(conn, `CREATE TEMP VIEW input_data AS SELECT * FROM read_csv('${sqlString(inputFile || tmpPath)}', auto_detect=true, ${options})`)
       const output = await queryCsv(conn, sql)
 
       return new PipelineResult(
