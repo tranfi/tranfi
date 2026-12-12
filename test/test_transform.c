@@ -332,6 +332,32 @@ static void test_sha256(void) {
                      "b00361a396177a9cb410ff61f20015ad");
 }
 
+static void test_json_object_key_order(void) {
+    /* Exercise odd and even heaps both at construction and after extracting keys. */
+    const char input[] =
+        "[{\"b\":1,\"c\":2,\"a\":3},"
+        "{\"d\":4,\"b\":2,\"a\":1,\"c\":3},"
+        "{\"d\":4,\"e\":5,\"b\":2,\"a\":1,\"c\":3}]";
+    const char expected[] =
+        "[{\"a\":3,\"b\":1,\"c\":2},"
+        "{\"a\":1,\"b\":2,\"c\":3,\"d\":4},"
+        "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5}]";
+    tf_transform_limits_v1 limits;
+    tf_transform_error *error = NULL;
+    cJSON *value = NULL;
+    uint8_t *canonical = NULL;
+    size_t len = 0;
+    assert(tf_transform_limits_init_safe_v1(&limits, sizeof(limits)) == TF_TRANSFORM_OK);
+    assert(tf_transform_json_parse_bounded(
+        (const uint8_t *)input, strlen(input), &limits, &value,
+        &error, TF_TRANSFORM_INVALID_RECIPE) == TF_TRANSFORM_OK);
+    assert(tf_transform_json_print_canonical(value, &limits, &canonical, &len, &error)
+           == TF_TRANSFORM_OK);
+    assert(len == strlen(expected) && memcmp(canonical, expected, len) == 0);
+    tf_transform_bytes_free(&canonical, &len);
+    cJSON_Delete(value);
+}
+
 static void test_recipe_vectors_and_canonical_json(void) {
     char *text = read_file("test/vectors/prepared_transform_v1.json");
     cJSON *root = cJSON_Parse(text);
@@ -3177,6 +3203,22 @@ static uint8_t *wrap_tftr_test(
     return result;
 }
 
+static void test_duplicate_plan_key_rejected(void) {
+    const char payload[] = "{\"steps\":[{\"a\":0,\"b\":1,\"b\":2,\"c\":3}]}";
+    const char expected[] = "duplicate JSON object key";
+    size_t len, message_len;
+    tf_transform_plan *plan = NULL;
+    tf_transform_error *error = NULL;
+    uint8_t *bytes = wrap_tftr_test((const uint8_t *)payload, strlen(payload),
+        1, 0, 52, strlen(payload), "TFTR", &len);
+    assert(tf_transform_plan_import(bytes, len, NULL, &plan, &error) == TF_TRANSFORM_CORRUPT_PLAN);
+    const uint8_t *message = tf_transform_error_message(error, &message_len);
+    assert(plan == NULL && message && message_len == strlen(expected));
+    assert(memcmp(message, expected, message_len) == 0);
+    tf_transform_error_destroy(&error);
+    free(bytes);
+}
+
 static void test_median_negative_zero_import_rejected(void) {
     const double values[] = {-0.0, 0.0, 1.0};
     tf_transform_plan *plan = fit_f64_plan(
@@ -5290,6 +5332,8 @@ static void test_string_category_schema(const char *categories) {
 }
 
 int main(void) {
+    test_json_object_key_order();
+    test_duplicate_plan_key_rejected();
     test_string_category_schema(NULL);
     test_string_category_schema("[{\"t\":\"str\",\"v\":\"North\"},{\"t\":\"str\",\"v\":\"South\"},"
                                 "{\"t\":\"str\",\"v\":\"é\"}]");

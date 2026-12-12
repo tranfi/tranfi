@@ -205,7 +205,7 @@ static tf_transform_code sort_object_items(
             items[end] = items[0];
             root = 0;
         }
-        while (root <= (end - 1) / 2 && end > 1) {
+        while (root < end / 2) {
             size_t child = root * 2 + 1;
             if (child + 1 < end) {
                 int compared;

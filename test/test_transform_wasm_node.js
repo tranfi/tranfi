@@ -1203,6 +1203,26 @@ async function main() {
     closeAll(recipe, analyzer)
   }
 
+  {
+    for (const [text, pattern] of [
+      ['{"b":1,"c":2,"a":3}', /invalid recipe header/],
+      ['{"d":4,"e":5,"b":2,"a":1,"c":3}', /invalid recipe header/],
+      ['{"a":0,"b":1,"b":2,"c":3}', /duplicate JSON object key/],
+      ['{"c":0,"a":1,"b":2,"b":3}', /duplicate JSON object key/],
+    ]) {
+      assert.throws(
+        () => wasm.TransformRecipe.fromJSON(text),
+        (error) => error instanceof native.TranfiTransformError &&
+          error.code === 101 && pattern.test(error.message)
+      )
+      assert.throws(
+        () => native.TransformRecipe.fromJSON(text),
+        (error) => error instanceof native.TranfiTransformError &&
+          error.code === 101 && pattern.test(error.message)
+      )
+    }
+  }
+
   console.log('prepared-transform WASM Node tests passed')
 }
 

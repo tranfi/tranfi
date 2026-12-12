@@ -3,6 +3,7 @@
 from array import array
 import ctypes
 import importlib
+from itertools import permutations
 import json
 import math
 import os
@@ -670,6 +671,22 @@ def test_zero_rows_and_operational_limit():
                     assert caught.value.code == 100
                     result = apply.run(make_table([3.0]))
                     assert list(result.data) == [3.0]
+
+
+@pytest.mark.parametrize('keys', sorted(set(permutations('abbc')) | set(permutations('abbcd'))))
+def test_duplicate_recipe_keys_are_rejected_before_schema_validation(keys):
+    text = '{' + ','.join(f'"{key}":{i}' for i, key in enumerate(keys)) + '}'
+    with pytest.raises(tranfi.TranfiTransformError, match='duplicate JSON object key') as caught:
+        tranfi.TransformRecipe.from_json(text)
+    assert caught.value.code == 101
+
+
+@pytest.mark.parametrize('keys', sorted(permutations('abc')))
+def test_unsorted_odd_key_count_objects_do_not_overflow(keys):
+    text = '{' + ','.join(f'"{key}":{i}' for i, key in enumerate(keys)) + '}'
+    with pytest.raises(tranfi.TranfiTransformError, match='invalid recipe header') as caught:
+        tranfi.TransformRecipe.from_json(text)
+    assert caught.value.code == 101
 
 
 def test_python_unicode_schema_parity():
