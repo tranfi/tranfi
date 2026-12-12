@@ -178,6 +178,9 @@ char       *tf_ir_to_sql(const tf_ir_plan *plan, char **error);
 
 /* ---- IR passes ---- */
 
+/* Shared operator eligibility. The host still selects the physical plan. */
+int tf_ir_is_spillable_join(const tf_ir_node *node);
+int tf_ir_is_spillable_set(const tf_ir_node *node);
 int tf_ir_validate(tf_ir_plan *plan);
 int tf_ir_validate_with_host_policy(tf_ir_plan *plan, const tf_host_policy *policy);
 int tf_ir_infer_schema(tf_ir_plan *plan);

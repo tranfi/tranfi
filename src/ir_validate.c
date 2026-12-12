@@ -278,15 +278,8 @@ static int node_number_arg_positive(const tf_ir_node *node, const char *name) {
     return cJSON_IsNumber(item) && item->valuedouble > 0.0;
 }
 
-static int node_op_is_row_set_spillable(const tf_ir_node *node) {
+int tf_ir_is_spillable_set(const tf_ir_node *node) {
     return node && node->op &&
-           (strcmp(node->op, "intersect") == 0 || strcmp(node->op, "setdiff") == 0 ||
-            strcmp(node->op, "intersect-all") == 0 || strcmp(node->op, "setdiff-all") == 0 ||
-            strcmp(node->op, "union") == 0);
-}
-
-static int node_op_is_sorted_set_bounded(const tf_ir_node *node) {
-    return node && node->op && node_bool_arg_true(node, "sorted") &&
            (strcmp(node->op, "intersect") == 0 || strcmp(node->op, "setdiff") == 0 ||
             strcmp(node->op, "intersect-all") == 0 || strcmp(node->op, "setdiff-all") == 0 ||
             strcmp(node->op, "union") == 0);
@@ -301,7 +294,7 @@ static int node_op_is_filtering_join(const tf_ir_node *node) {
            (strcmp(how->valuestring, "semi") == 0 || strcmp(how->valuestring, "anti") == 0);
 }
 
-static int node_op_is_join_spillable(const tf_ir_node *node) {
+int tf_ir_is_spillable_join(const tf_ir_node *node) {
     if (!node || !node->op) return 0;
     if (strcmp(node->op, "semi-join") == 0 || strcmp(node->op, "anti-join") == 0) return 1;
     if (strcmp(node->op, "join") != 0) return 0;
@@ -385,7 +378,7 @@ static void apply_dynamic_contract(tf_ir_node *node) {
             node->state_estimate = "O(current_group + aggregate_accumulators)";
         }
     }
-    if (node_op_is_sorted_set_bounded(node)) {
+    if (tf_ir_is_spillable_set(node) && node_bool_arg_true(node, "sorted")) {
         node->caps |= TF_CAP_STREAMING | TF_CAP_BOUNDED_MEMORY | TF_CAP_DETERMINISTIC;
         if (node->caps & (TF_CAP_FS | TF_CAP_NET)) node->caps &= ~TF_CAP_BROWSER_SAFE;
         else node->caps |= TF_CAP_BROWSER_SAFE;
@@ -398,7 +391,7 @@ static void apply_dynamic_contract(tf_ir_node *node) {
                 ? "O(current_lookup_run + current_left_run)"
                 : "O(previous_left_key + current_lookup_key)");
     }
-    if (node_op_is_join_spillable(node) && node_bool_arg_true(node, "sorted") &&
+    if (tf_ir_is_spillable_join(node) && node_bool_arg_true(node, "sorted") &&
         !node_string_arg_nonempty(node, "spill_dir")) {
         int filtering = node_op_is_filtering_join(node);
         node->caps |= TF_CAP_STREAMING | TF_CAP_BOUNDED_MEMORY | TF_CAP_DETERMINISTIC;
@@ -411,7 +404,7 @@ static void apply_dynamic_contract(tf_ir_node *node) {
             ? "O(current_lookup_run)"
             : "O(current_lookup_run + max_matches_per_row)";
     }
-    if (node_op_is_join_spillable(node) && node_string_arg_nonempty(node, "spill_dir")) {
+    if (tf_ir_is_spillable_join(node) && node_string_arg_nonempty(node, "spill_dir")) {
         int filtering = node_op_is_filtering_join(node);
         node->caps |= TF_CAP_STREAMING | TF_CAP_BOUNDED_MEMORY | TF_CAP_FS | TF_CAP_DETERMINISTIC;
         node->caps &= ~TF_CAP_BROWSER_SAFE;
@@ -429,7 +422,7 @@ static void apply_dynamic_contract(tf_ir_node *node) {
         node->schema_class = TF_SCHEMA_STABLE;
         node->state_estimate = "O(1) aggregate counters";
     }
-    if (node_op_is_row_set_spillable(node) && node_string_arg_nonempty(node, "spill_dir")) {
+    if (tf_ir_is_spillable_set(node) && node_string_arg_nonempty(node, "spill_dir")) {
         node->caps |= TF_CAP_STREAMING | TF_CAP_BOUNDED_MEMORY | TF_CAP_FS | TF_CAP_DETERMINISTIC;
         node->caps &= ~TF_CAP_BROWSER_SAFE;
         node->memory_class = TF_MEM_EXTERNAL;
@@ -594,7 +587,7 @@ static int tf_ir_validate_impl(tf_ir_plan *plan, const tf_host_policy *policy) {
                 return TF_ERROR;
             }
         }
-        if (node_op_is_join_spillable(node) && !node_op_is_filtering_join(node) &&
+        if (tf_ir_is_spillable_join(node) && !node_op_is_filtering_join(node) &&
             (node_bool_arg_true(node, "sorted") || node_string_arg_nonempty(node, "spill_dir")) &&
             !node_number_arg_positive(node, "max_matches_per_row")) {
             set_plan_error(plan,

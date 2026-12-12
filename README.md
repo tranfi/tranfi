@@ -1068,7 +1068,11 @@ If any counted column is redacted or hash-protected, the composite source value 
 
 `scan [stats...]` emits one profile row per input column at `finish()` using bounded online state. With no arguments it reports `count`, `missing`, `complete_rate`, `distinct`, numeric min/max/avg/stddev/quantiles, a compact histogram, and a bounded numeric reservoir sample where applicable. Requested online substates for `distinct`, `hist`, and `sample` are all-or-error under allocation pressure, so Tranfi fails cleanly rather than emitting partial profile columns.
 
-`distinct` is a bounded HyperLogLog estimate, not an exact distinct-count guarantee; use exact `frequency`, `unique`, or `dedup` modes when exact cardinality matters and the key state is bounded or spilled. It is the data-quality/profile shorthand for `stats` plus profile defaults: `memory_class=bounded_state`, `emit_class=on_flush`, `schema_class=parametric`, native/WASM only, and no whole-input retention. `stats` also accepts the profile counters explicitly, for example `stats count,missing,complete_rate`.
+`stats` also accepts the profile counters explicitly, for example `stats count,missing,complete_rate`. Both operations use the same numerical rules.
+
+- `sum` and `avg` use compensated summation. Numeric results such as `min`, `max` and `sum` use binary64, so some integers beyond 2^53 round to a neighboring value. Partial sums can still overflow.
+- For one to five numeric observations, `p25`, `median` and `p75` use linear interpolation at zero-based rank `(n - 1) * q`. Larger samples use the online P² estimator, whose result can depend on input order.
+- `distinct` uses a bounded HyperLogLog estimate. For exact counts, use exact `frequency`, `unique` or `dedup` with bounded or spilled key state.
 
 </details>
 

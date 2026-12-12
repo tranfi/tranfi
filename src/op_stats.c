@@ -22,6 +22,7 @@
  */
 
 #include "internal.h"
+#include "quantile.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
@@ -33,12 +34,11 @@
 
 typedef struct {
     double q[5];       /* marker heights */
-    int    n[5];       /* marker positions */
+    int64_t n[5];      /* marker positions */
     double np[5];      /* desired positions */
     double dn[5];      /* increment for desired positions */
     double tau;        /* target quantile */
-    int    nobs;
-    double init[5];    /* first 5 observations for init */
+    int64_t nobs;
 } p2_quantile;
 
 static void p2_init(p2_quantile *p, double tau) {
@@ -56,10 +56,10 @@ static int dbl_cmp(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
-static void p2_interpolate(double *q, int *n, int i, int d) {
+static void p2_interpolate(double *q, int64_t *n, int i, int d) {
     double df = (double)d;
     double qi = q[i-1], qm = q[i], qp = q[i+1];
-    int ni = n[i-1], nm = n[i], np = n[i+1];
+    int64_t ni = n[i-1], nm = n[i], np = n[i+1];
 
     double v1 = (double)(nm - ni + d) * (qp - qm) / (double)(np - nm);
     double v2 = (double)(np - nm - d) * (qm - qi) / (double)(nm - ni);
@@ -77,11 +77,10 @@ static void p2_interpolate(double *q, int *n, int i, int d) {
 static void p2_update(p2_quantile *p, double y) {
     p->nobs++;
     if (p->nobs <= 5) {
-        p->init[p->nobs - 1] = y;
+        p->q[p->nobs - 1] = y;
         if (p->nobs == 5) {
-            qsort(p->init, 5, sizeof(double), dbl_cmp);
+            qsort(p->q, 5, sizeof(double), dbl_cmp);
             for (int i = 0; i < 5; i++) {
-                p->q[i] = p->init[i];
                 p->n[i] = i + 1;
             }
             p->np[0] = 1;
@@ -124,16 +123,18 @@ static void p2_update(p2_quantile *p, double y) {
 }
 
 static double p2_value(const p2_quantile *p) {
-    if (p->nobs < 5) {
-        /* Not enough data; sort what we have and pick quantile */
-        if (p->nobs == 0) return NAN;
-        double tmp[5];
-        memcpy(tmp, p->init, p->nobs * sizeof(double));
-        qsort(tmp, p->nobs, sizeof(double), dbl_cmp);
-        size_t idx = (size_t)(p->tau * (p->nobs - 1));
-        return tmp[idx];
-    }
-    return p->q[2]; /* middle marker */
+    if (!p->nobs) return NAN;
+    if (p->nobs > 5) return p->q[2];
+    /* The five initial markers still contain every observation. Their
+     * middle marker is the median even for the other two quantiles. */
+    double values[5];
+    size_t n = (size_t)p->nobs;
+    memcpy(values, p->q, n * sizeof(double));
+    if (n < 5) qsort(values, n, sizeof(double), dbl_cmp);
+    unsigned rank = (unsigned)(4 * p->tau * (n - 1));
+    unsigned i = rank / 4;
+    if (rank % 4 == 0) return values[i];
+    return tf_interpolate_quarters(values[i], values[i + 1], rank % 4);
 }
 
 /* ---- HyperLogLog ---- */
@@ -338,6 +339,8 @@ typedef struct {
     size_t total;
     size_t count;
     double sum;
+    double correction;
+    double residual;
     double min;
     double max;
     int    has_numeric;
@@ -405,10 +408,35 @@ static int stats_init(stats_state *st, const tf_batch *in) {
     return TF_OK;
 }
 
-static void accum_numeric(stats_state *st, size_t c, double val) {
+/* Return the roundoff of an addition (Neumaier). Compensate the correction
+ * too: in 1e100, 1e16, 1, -1e16, -1e100 the correction itself cancels. */
+static double add_with_error(double *total, double value) {
+    double prev = *total;
+    double sum = prev + value;
+    *total = sum;
+    if (!isfinite(sum)) return 0.0;
+    return fabs(prev) >= fabs(value) ? (prev - sum) + value : (value - sum) + prev;
+}
+
+static void accum_sum(col_accum *a, double value) {
+    double error = add_with_error(&a->sum, value);
+    if (error != 0.0) a->residual += add_with_error(&a->correction, error);
+}
+
+static void accum_numeric(stats_state *st, size_t c, double val, int64_t integer) {
     col_accum *a = &st->accums[c];
     a->has_numeric = 1;
-    if (st->layout.index[TF_STAT_SUM] || st->layout.index[TF_STAT_AVG]) a->sum += val;
+    if (st->layout.index[TF_STAT_SUM] || st->layout.index[TF_STAT_AVG]) {
+        if (integer > INT64_C(9007199254740992) || integer < -INT64_C(9007199254740992)) {
+            /* Preserve all 64 input bits before cancellation. Each piece
+             * converts exactly, including at the signed integer limits. */
+            const int64_t base = INT64_C(1) << 32;
+            accum_sum(a, (double)(integer / base) * (double)base);
+            accum_sum(a, (double)(integer % base));
+        } else {
+            accum_sum(a, val);
+        }
+    }
     if (st->layout.index[TF_STAT_MIN] && val < a->min) a->min = val;
     if (st->layout.index[TF_STAT_MAX] && val > a->max) a->max = val;
 
@@ -464,14 +492,21 @@ static int stats_process(tf_step *self, tf_batch *in, tf_batch **out,
                 if (text) hll_update(&st->hll[c], text);
             }
             double val;
+            int64_t integer = 0;
             switch (in->col_types[c]) {
-                case TF_TYPE_INT64: val = (double)tf_batch_get_int64(in, r, c); break;
+                case TF_TYPE_INT64:
+                    integer = tf_batch_get_int64(in, r, c);
+                    val = (double)integer;
+                    break;
                 case TF_TYPE_FLOAT64: val = tf_batch_get_float64(in, r, c); break;
                 case TF_TYPE_DATE: val = (double)tf_batch_get_date(in, r, c); break;
-                case TF_TYPE_TIMESTAMP: val = (double)tf_batch_get_timestamp(in, r, c); break;
+                case TF_TYPE_TIMESTAMP:
+                    integer = tf_batch_get_timestamp(in, r, c);
+                    val = (double)integer;
+                    break;
                 default: continue;
             }
-            accum_numeric(st, c, val);
+            accum_numeric(st, c, val, integer);
         }
     }
 
@@ -518,15 +553,20 @@ static int stats_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
                 STATS_WRITE(tf_batch_set_null(ob, c, ci));
             }
         }
+        /* Combine the two leading terms first. They can cancel, leaving
+         * only a residual too small to add directly to the correction. */
+        double sum = a->sum;
+        double error = add_with_error(&sum, a->correction);
+        sum += error + a->residual;
         ci = layout->index[TF_STAT_SUM];
         if (ci) {
-            if (a->has_numeric) STATS_WRITE(tf_batch_set_float64(ob, c, ci, a->sum));
+            if (a->has_numeric) STATS_WRITE(tf_batch_set_float64(ob, c, ci, sum));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
         }
         ci = layout->index[TF_STAT_AVG];
         if (ci) {
             if (a->has_numeric && a->count > 0)
-                STATS_WRITE(tf_batch_set_float64(ob, c, ci, a->sum / (double)a->count));
+                STATS_WRITE(tf_batch_set_float64(ob, c, ci, sum / (double)a->count));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
         }
         ci = layout->index[TF_STAT_MIN];

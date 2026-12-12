@@ -142,28 +142,10 @@ static void step_stats_free(tf_step_run_stats *stats, size_t n) {
     free(stats);
 }
 
+#ifndef __EMSCRIPTEN__
 static int node_has_spill_dir(const tf_ir_node *node) {
     cJSON *spill = node && node->args ? cJSON_GetObjectItemCaseSensitive(node->args, "spill_dir") : NULL;
     return cJSON_IsString(spill) && spill->valuestring && spill->valuestring[0];
-}
-
-
-static int node_op_is_join_spillable(const tf_ir_node *node) {
-    if (!node || !node->op) return 0;
-    if (strcmp(node->op, "semi-join") == 0 || strcmp(node->op, "anti-join") == 0) return 1;
-    if (strcmp(node->op, "join") != 0) return 0;
-    if (!node->args) return 1;
-    cJSON *how = cJSON_GetObjectItemCaseSensitive(node->args, "how");
-    if (!cJSON_IsString(how) || !how->valuestring) return 1;
-    return strcmp(how->valuestring, "inner") == 0 || strcmp(how->valuestring, "left") == 0 ||
-           strcmp(how->valuestring, "semi") == 0 || strcmp(how->valuestring, "anti") == 0;
-}
-
-static int node_op_is_row_set_spillable(const tf_ir_node *node) {
-    return node && node->op &&
-           (strcmp(node->op, "intersect") == 0 || strcmp(node->op, "setdiff") == 0 ||
-            strcmp(node->op, "intersect-all") == 0 || strcmp(node->op, "setdiff-all") == 0 ||
-            strcmp(node->op, "union") == 0);
 }
 
 static int node_op_uses_native_spill(const tf_ir_node *node) {
@@ -173,9 +155,10 @@ static int node_op_uses_native_spill(const tf_ir_node *node) {
             strcmp(node->op, "dedup") == 0 ||
             strcmp(node->op, "group-agg") == 0 ||
             strcmp(node->op, "pivot") == 0 ||
-            node_op_is_join_spillable(node) ||
-            node_op_is_row_set_spillable(node));
+            tf_ir_is_spillable_join(node) ||
+            tf_ir_is_spillable_set(node));
 }
+#endif
 
 static const char *runtime_step_execution_target(const tf_ir_node *node) {
 #ifdef __EMSCRIPTEN__

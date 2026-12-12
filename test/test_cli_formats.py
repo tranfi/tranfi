@@ -244,6 +244,25 @@ class CliFormats(unittest.TestCase):
                         self.assertEqual(p.returncode, 0, stderr)
                         self.assertIn(needle, stdout)
 
+    def test_small_sample_stats(self):
+        for rows, expected in [
+                ([7], b'7,7,7'),
+                ([2, 1], b'1.5,1.25,1.75'),
+                ([3, 1, 2], b'2,1.5,2.5'),
+                ([3, 2, 4, 1], b'2.5,1.75,3.25'),
+                ([5, 1, 4, 2, 3], b'3,2,4')]:
+            data = 'x\n' + ''.join(f'{v}\n' for v in rows)
+            self.cases(['csv batch_size=1 | stats p25,median,p75 | csv'], data.encode(),
+                       b'column,median,p25,p75\nx,' + expected + b'\n')
+        self.cases(['scan', 'sum,avg'], b'x\n1e16\n1\n-1e16\n',
+                   b'column,sum,avg\nx,1,0.3333333333333333\n')
+        self.cases(['scan', 'sum,avg'], b'x\n1e100\n1e16\n1\n-1e16\n-1e100\n',
+                   b'column,sum,avg\nx,1,0.2\n')
+        self.cases(['scan', 'sum,avg'], b'x\n1e100\n1e16\n1\n-1e100\n-1e16\n',
+                   b'column,sum,avg\nx,1,0.2\n')
+        self.cases(['csv batch_size=1 | stats sum,avg | csv'],
+                   b'x\n9007199254740993\n-9007199254740992\n', b'column,sum,avg\nx,1,0.5\n')
+
     def test_table_display(self):
         self.cases(['--allow-blocking', 'table', 'max_width=2', 'max_rows=2'],
                    'éñç,v\né🙂z,1\n東,2\nskip,3\n'.encode(),

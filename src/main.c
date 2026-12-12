@@ -476,25 +476,6 @@ static int node_op_is_pivot_spillable(const tf_ir_node *node) {
            (node_array_arg_nonempty_main(node, "categories") || node_positive_arg_main(node, "max_categories"));
 }
 
-
-static int node_op_is_join_spillable(const tf_ir_node *node) {
-    if (!node || !node->op) return 0;
-    if (strcmp(node->op, "semi-join") == 0 || strcmp(node->op, "anti-join") == 0) return 1;
-    if (strcmp(node->op, "join") != 0) return 0;
-    if (!node->args) return 1;
-    cJSON *how = cJSON_GetObjectItemCaseSensitive(node->args, "how");
-    if (!cJSON_IsString(how) || !how->valuestring) return 1;
-    return strcmp(how->valuestring, "inner") == 0 || strcmp(how->valuestring, "left") == 0 ||
-           strcmp(how->valuestring, "semi") == 0 || strcmp(how->valuestring, "anti") == 0;
-}
-
-static int node_op_is_row_set_spillable(const tf_ir_node *node) {
-    return node && node->op &&
-           (strcmp(node->op, "intersect") == 0 || strcmp(node->op, "setdiff") == 0 ||
-            strcmp(node->op, "intersect-all") == 0 || strcmp(node->op, "setdiff-all") == 0 ||
-            strcmp(node->op, "union") == 0);
-}
-
 static int blocking_node_has_native_spill(const tf_ir_node *node) {
     return node && node->op && (strcmp(node->op, "sort") == 0 || node_op_is_pivot_spillable(node));
 }
@@ -502,8 +483,8 @@ static int blocking_node_has_native_spill(const tf_ir_node *node) {
 static int key_state_node_has_native_spill(const tf_ir_node *node) {
     return ((node_op_is_unique(node) ||
              (node && node->op && strcmp(node->op, "group-agg") == 0) ||
-             node_op_is_join_spillable(node) ||
-             node_op_is_row_set_spillable(node)) &&
+             tf_ir_is_spillable_join(node) ||
+             tf_ir_is_spillable_set(node)) &&
             !node_arg_true(node, "sorted"));
 }
 
