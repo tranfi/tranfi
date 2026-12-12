@@ -128,6 +128,7 @@ set(CORE_SOURCES
     src/op_normalize.c
     src/op_acf.c
     src/codec_table.c
+    src/codec_view.c
     src/ir.c
     src/ir_serialize.c
     src/ir_sql.c

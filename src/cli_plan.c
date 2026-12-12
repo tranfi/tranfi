@@ -177,15 +177,89 @@ static int add_codec(tf_ir_plan *plan, const char *format, int input, cJSON *del
     return rc;
 }
 
+/* A viewer consumes just one decoder batch. It cannot be appended to a
+ * general pipeline, which may have side effects or need to see EOF. */
+static tf_ir_plan *view_plan(size_t argc, const char *const *argv, const char *in,
+                             int terminal_width, char **error) {
+    int rows = 0, width = 0, vertical = 0;
+    const char *space = " \t\r\n\v\f";
+    for (size_t i = 0; i < argc; ++i) {
+        const char *p = argv[i];
+        if (!i) p += strspn(p, space) + 4;
+        if (i && (!*p || strpbrk(p, space))) goto invalid;
+        while (*p) {
+            p += strspn(p, space);
+            if (!*p) break;
+            size_t len = strcspn(p, space);
+            if (len == 8 && !strncmp(p, "vertical", len) && !vertical) {
+                vertical = 1;
+            } else {
+                int is_width = len > 6 && !strncmp(p, "width=", 6);
+                size_t start = is_width ? 6 : 0;
+                int number = 0;
+                for (size_t j = start; j < len; ++j) {
+                    if (!isdigit((unsigned char)p[j]) || number > TF_VIEW_MAX_WIDTH) goto invalid;
+                    number = number * 10 + p[j] - '0';
+                }
+                if (is_width) {
+                    if (width || number < TF_VIEW_MIN_WIDTH || number > TF_VIEW_MAX_WIDTH) goto invalid;
+                    width = number;
+                } else {
+                    if (rows || !number || number > TF_VIEW_MAX_ROWS) goto invalid;
+                    rows = number;
+                }
+            }
+            p += len;
+        }
+    }
+    if (!in) return NULL;
+    if (!rows) rows = 10;
+    if (!width) {
+        width = terminal_width > 0 ? terminal_width : 80;
+        if (width < TF_VIEW_MIN_WIDTH) width = TF_VIEW_MIN_WIDTH;
+        if (width > TF_VIEW_MAX_WIDTH) width = TF_VIEW_MAX_WIDTH;
+    }
+    tf_ir_plan *plan = tf_ir_plan_create();
+    cJSON *args = cJSON_CreateObject();
+    if (!plan || !args || add_codec(plan, in, 1, NULL) ||
+        tf_json_add_number(plan->nodes[0].args, "batch_size", rows) != TF_OK ||
+        tf_json_add_number(plan->nodes[0].args, "max_record_bytes", 1024 * 1024) != TF_OK ||
+        (same(plan->nodes[0].op, "codec.csv.decode") &&
+         tf_json_add_bool(plan->nodes[0].args, "infer", 0) != TF_OK) ||
+        tf_json_add_number(args, "rows", rows) != TF_OK ||
+        tf_json_add_number(args, "width", width) != TF_OK ||
+        tf_json_add_bool(args, "vertical", vertical) != TF_OK ||
+        tf_ir_plan_add_node(plan, "codec.view.encode", args)) {
+        tf_ir_plan_free(plan);
+        plan = NULL;
+        *error = strdup("could not construct view");
+    }
+    cJSON_Delete(args);
+    return plan;
+invalid:
+    *error = strdup("usage: view [1..100] [vertical] [width=16..512]");
+    return NULL;
+}
+
 tf_ir_plan *tf_cli_resolve(size_t argc, const char *const *argv, const char *from, const char *to,
                            const char *input, const char *output, const char *detected,
-                           char **error) {
+                           int terminal_width, char **error) {
     *error = NULL;
     if (!check_format(from, 1, error) || !check_format(to, 0, error))
         return NULL;
     const char *word = argc ? argv[0] : "";
     while (isspace((unsigned char)*word))
         word++;
+    if (!strncmp(word, "view", 4) && (!word[4] || isspace((unsigned char)word[4]))) {
+        if (to) {
+            *error = strdup("view determines its own output format; omit --to");
+            return NULL;
+        }
+        const char *in = from ? from : extension(input, 1);
+        if (!in) in = detected;
+        if (!check_format(in, 1, error)) return NULL;
+        return view_plan(argc, argv, in, output ? 0 : terminal_width, error);
+    }
     const tf_recipe_entry *recipe = argc == 1 ? tf_recipe_find(word) : NULL;
     tf_ir_plan *body = NULL, *plan = NULL;
     if (!argc)
@@ -341,9 +415,10 @@ char *tf_cli_compile(const char *request, size_t length, char **error) {
         }
         argv[i++] = arg->valuestring;
     }
+    const cJSON *width = cJSON_GetObjectItemCaseSensitive(obj, "terminal_width");
     plan = tf_cli_resolve(count, argv, string_field(obj, "from"), string_field(obj, "to"),
                           string_field(obj, "input"), string_field(obj, "output"),
-                          string_field(obj, "detected"), error);
+                          string_field(obj, "detected"), cJSON_IsNumber(width) ? width->valueint : 0, error);
     if (!plan) {
         if (!*error)
             result = strdup("null");

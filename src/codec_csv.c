@@ -1630,6 +1630,7 @@ static int csv_decode(tf_decoder *self, const uint8_t *data, size_t len,
                     return TF_ERROR;
             }
             line_start = i + 1;
+            if (self->first_batch_only && *n_out) { line_start = buf_len; break; }
             at_field_start = 1;
         } else {
             at_field_start = 0;
@@ -1670,7 +1671,8 @@ static int csv_flush(tf_decoder *self, tf_batch ***out, size_t *n_out, tf_side_c
         st->byte_offset += remaining;
     }
 
-    if (st->schema_ready && st->limit_rows && st->n_max == 0 && !st->batch) {
+    if (st->schema_ready && !st->batch && ((st->limit_rows && st->n_max == 0) ||
+        (self->first_batch_only && !st->data_rows_read))) {
         tf_batch *schema_only = make_schema_only_batch(st);
         if (!schema_only) return TF_ERROR;
         st->types_frozen = 1;
@@ -2005,7 +2007,7 @@ tf_decoder *tf_csv_decoder_create(const cJSON *args) {
         return NULL;
     }
 
-    tf_decoder *dec = malloc(sizeof(tf_decoder));
+    tf_decoder *dec = calloc(1, sizeof(tf_decoder));
     if (!dec) {
         tf_arena_free(st->field_arena);
         for (size_t i = 0; i < st->n_null_literals; i++) free(st->null_literals[i]);

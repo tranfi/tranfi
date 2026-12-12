@@ -279,6 +279,7 @@ static int text_decode(tf_decoder *self, const uint8_t *data, size_t len,
             st->line_number++;
             st->byte_offset = new_offset;
             pos += segment_len + 1;
+            if (self->first_batch_only && *n_out) break;
         } else {
             if (segment_len > 0 &&
                 tf_buffer_write(&st->line_buf, start, segment_len) != TF_OK)
@@ -378,7 +379,7 @@ tf_decoder *tf_text_decoder_create(const cJSON *args) {
 
     tf_buffer_init(&st->line_buf);
 
-    tf_decoder *dec = malloc(sizeof(tf_decoder));
+    tf_decoder *dec = calloc(1, sizeof(tf_decoder));
     if (!dec) { free(st); return NULL; }
     dec->decode = text_decode;
     dec->flush = text_flush;

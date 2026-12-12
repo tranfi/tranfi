@@ -608,6 +608,7 @@ static int route_flushed_batch(tf_pipeline *p, size_t source_step, tf_batch *flu
 
 int tf_pipeline_push(tf_pipeline *p, const uint8_t *data, size_t len) {
     if (!p || p->finished || p->finish_started) return TF_ERROR;
+    if (p->decoder->first_batch_only && p->batches_in) return TF_OK;
 
     p->bytes_in += len;
 

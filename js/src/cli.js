@@ -24,6 +24,7 @@ Examples:
   tranfi 'csv | filter "age > 25" | csv'       # filter rows
   tranfi 'csv | select name,age | csv'         # select columns
   tranfi -i data.csv head 10                   # infer format and take 10 rows
+  tranfi view 5 vertical width=72              # display up to 5 rows and exit
   tranfi 'csv | top-k 10 age | csv'            # bounded top rows by column
   tranfi 'csv | stats | jsonl'                 # aggregate stats
   tranfi profile                               # built-in recipe
@@ -145,6 +146,7 @@ async function main() {
   }
   const compileOnly = jsonMode || target !== 'native'
   const request = { argv: words, from, to, input: inputFile, output: outputFile, target,
+    terminal_width: compileOnly || outputFile ? undefined : process.stdout.columns,
     detected: compileOnly ? 'csv' : undefined }
   if (target === 'sql') normalizeSqlDialect(dialect)
   const backend = await getBackend()

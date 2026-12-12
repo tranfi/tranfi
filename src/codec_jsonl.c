@@ -817,6 +817,7 @@ static int jsonl_decode(tf_decoder *self, const uint8_t *data, size_t len,
                     return TF_ERROR;
             }
             line_start = i + 1;
+            if (self->first_batch_only && *n_out) { line_start = buf_len; break; }
         }
     }
 
@@ -915,7 +916,7 @@ tf_decoder *tf_jsonl_decoder_create(const cJSON *args) {
 
     tf_buffer_init(&st->line_buf);
 
-    tf_decoder *dec = malloc(sizeof(tf_decoder));
+    tf_decoder *dec = calloc(1, sizeof(tf_decoder));
     if (!dec) { free(st); return NULL; }
     dec->decode = jsonl_decode;
     dec->flush = jsonl_flush;

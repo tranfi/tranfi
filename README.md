@@ -694,7 +694,8 @@ differ: `csv | ... | jsonl` converts a CSV pipeline's result to JSON Lines.
 | `text` | Logs and other line-oriented text | One string column, `_line`; no field parsing or type detection |
 | `table` | Human-readable output | Markdown table; options: `max_width=40`, `max_rows=0` |
 
-For a short preview, run `tranfi -q --allow-blocking 'head 10 | table max_width=24'`.
+For a quick terminal preview, run `tranfi -q view` or `tranfi -q view 3 vertical`.
+For Markdown in a pipeline, use `tranfi -q --allow-blocking 'head 10 | table max_width=24'`.
 The table encoder keeps the displayed cells until it knows the column widths.
 `max_rows=0` shows every row. A positive limit caps the rows held for display.
 It does not stop upstream processing. Pipe characters, backslashes, tabs, line
@@ -1483,7 +1484,27 @@ When stdout is a terminal, the standalone C CLI formats a final `stats` or
 `scan` with default CSV output as a report. Its row total includes missing
 values. Each column's `count` counts non-null entries. Use `--raw` to see the
 encoded output. Files, pipes and explicit CSV encoder options keep their
-requested format. For a table on any host, use `--allow-blocking --to table preview`.
+requested format. For a Markdown table on any host, use `--allow-blocking --to table preview`.
+
+#### Terminal viewer
+
+`tranfi -q view [N] [vertical] [width=W]` reads a single batch of CSV, TSV,
+JSONL or text. It exits when the batch fills or input ends. The default is
+10 rows and the range is 1–100. The `(limit)` marker means the batch filled.
+There may be more rows. The viewer can read ahead in the current chunk and
+doesn't validate the rest of the stream. Each input record is limited to 1 MiB.
+CSV and TSV keep leading zeros. A null appears as `∅`.
+
+Use `view 5 width=60` for a compact table or `view 2 vertical` to print
+name/value pairs for each record. Width follows the terminal where available,
+defaults to 80 when redirected, and accepts 16–512 cells. The viewer marks
+clipped values with `…` and reports hidden columns. Vertical mode shows up
+to 256 columns. Alignment accounts for common combining marks and wide
+characters. Complex emoji and ambiguous widths can vary by terminal.
+
+`view` is a standalone CLI command. For machine-readable output, use
+`preview` or a pipeline with `head`. The viewer cannot be combined with
+`--to` or an SQL target.
 
 Use `-j`, `--target sql`, or the standalone CLI's `--explain` to inspect a
 plan without reading the data. For an executable copy, save the JSON from

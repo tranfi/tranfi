@@ -1709,6 +1709,12 @@ static tf_arg_desc table_encode_args[] = {
     {"max_rows", "int", false, "0"},
 };
 
+static tf_arg_desc view_args[] = {
+    {"rows", "int", true, NULL},
+    {"width", "int", true, NULL},
+    {"vertical", "bool", false, "false"},
+};
+
 
 const char *tf_memory_class_name(tf_memory_class cls) {
     switch (cls) {
@@ -3009,6 +3015,20 @@ static tf_op_entry builtin_ops[] = {
         .n_args = 4,
         .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_acf_create,
+    },
+    {
+        .name = "codec.view.encode",
+        .kind = TF_OP_ENCODER,
+        .tier = TF_TIER_CORE,
+        .caps = TF_CAP_BROWSER_SAFE | TF_CAP_DETERMINISTIC | TF_CAP_STREAMING | TF_CAP_BOUNDED_MEMORY,
+        .memory_class = TF_MEM_BOUNDED_STATE,
+        .emit_class = TF_EMIT_PER_BATCH,
+        .schema_class = TF_SCHEMA_STABLE,
+        .state_estimate = "one bounded preview batch",
+        .args = view_args,
+        .n_args = sizeof(view_args) / sizeof(*view_args),
+        .infer_schema = infer_schema_sink,
+        .create_native = (void *(*)(const cJSON *))tf_view_encoder_create,
     },
     {
         .name = "codec.table.encode",

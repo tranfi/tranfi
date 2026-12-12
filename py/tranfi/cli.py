@@ -9,6 +9,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import stat
 import sys
@@ -103,6 +104,7 @@ examples:
   tranfi 'csv | filter "age > 25" | csv'       # filter rows
   tranfi 'csv | select name,age | csv'         # select columns
   tranfi -i data.csv head 10                   # infer format and take 10 rows
+  tranfi view 5 vertical width=72              # display up to 5 rows and exit
   tranfi 'csv | top-k 10 age | csv'            # bounded top rows by column
   tranfi 'csv | stats | jsonl'                 # aggregate stats
   tranfi profile                               # built-in recipe
@@ -160,6 +162,11 @@ examples:
     request = dict(argv=words, input=args.input, output=args.output,
                    detected='csv' if compile_only else None, target=args.target)
     request.update({'from': args.source_format, 'to': args.output_format})
+    if not compile_only and not args.output and sys.stdout.isatty():
+        try:
+            request['terminal_width'] = os.get_terminal_size(sys.stdout.fileno()).columns
+        except OSError:
+            pass
     if not compile_only and args.input and args.input.lower().endswith('.gz'):
         parser.error('decompress gzip input before piping it to this CLI')
     with ExitStack() as stack:
@@ -195,7 +202,10 @@ def run_plan(stack, args, plan_json, fin, sample):
 
         # Stream input
         total_bytes = 0
-        while True:
+        view = ('codec.view.encode' in plan_json and
+                json.loads(plan_json)['steps'][-1]['op'] == 'codec.view.encode')
+        displayed = False
+        while not displayed:
             chunk = bytes(sample) if sample else fin.read1(CHUNK_SIZE)
             sample.clear()
             if not chunk:
@@ -209,6 +219,7 @@ def run_plan(stack, args, plan_json, fin, sample):
                 if not data:
                     break
                 fout.write(data)
+                displayed = view
                 if not args.output:
                     fout.flush()
 

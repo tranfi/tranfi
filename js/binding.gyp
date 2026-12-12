@@ -27,6 +27,7 @@
         "csrc/codec_jsonl.c",
         "csrc/codec_text.c",
         "csrc/codec_table.c",
+        "csrc/codec_view.c",
         "csrc/op_filter.c",
         "csrc/op_select.c",
         "csrc/op_rename.c",

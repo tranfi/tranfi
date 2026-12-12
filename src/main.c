@@ -27,6 +27,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <sys/ioctl.h>
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
@@ -42,6 +45,7 @@ static void usage(const char *prog) {
         "       %s [OPTIONS] -f FILE\n"
         "\n"
         "Streaming ETL with a pipe-style DSL.\n"
+        "Use view [N] [vertical] [width=W] to display the first N rows and exit.\n"
         "\n"
         "Examples:\n"
         "  %s 'csv | csv'                                    # passthrough\n"
@@ -1009,9 +1013,15 @@ int main(int argc, char **argv) {
     FILE *fin = NULL;
     uint8_t read_buf[READ_BUF_SIZE];
     size_t sampled = 0;
+    int terminal_width = 0;
+#ifdef TIOCGWINSZ
+    struct winsize size;
+    if (!compile_only && !output_file && !ioctl(STDOUT_FILENO, TIOCGWINSZ, &size))
+        terminal_width = size.ws_col;
+#endif
     char *error = NULL;
     tf_ir_plan *ir = tf_cli_resolve(count, words, from, to, input_file, output_file,
-                                    compile_only ? "csv" : NULL, &error);
+                                    compile_only ? "csv" : NULL, terminal_width, &error);
     if (!ir && !error) {
         fin = input_file ? fopen(input_file, "rb") : stdin;
         if (!fin) {
@@ -1036,7 +1046,7 @@ int main(int argc, char **argv) {
                 continue;
             detected = tf_cli_sniff(read_buf, sampled, !n || sampled == sizeof(read_buf));
         }
-        ir = tf_cli_resolve(count, words, from, to, input_file, output_file, detected, &error);
+        ir = tf_cli_resolve(count, words, from, to, input_file, output_file, detected, terminal_width, &error);
     }
     free(file_content);
     if (!ir) {
@@ -1221,7 +1231,9 @@ int main(int argc, char **argv) {
     uint8_t pull_buf[PULL_BUF_SIZE];
     size_t n;
     for (;;) {
-        if (sampled) {
+        if (p->decoder->first_batch_only && p->batches_in) {
+            nread = 0;
+        } else if (sampled) {
             nread = sampled;
             sampled = 0;
         } else {

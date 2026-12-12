@@ -4421,6 +4421,7 @@ static void test_registry_find_all_ops(void) {
     const char *ops[] = {
         "codec.csv.decode", "codec.csv.encode",
         "codec.jsonl.decode", "codec.jsonl.encode",
+        "codec.text.decode", "codec.text.encode", "codec.table.encode", "codec.view.encode",
         "filter", "select", "relocate", "rename", "head",
         "skip", "derive", "source-name", "across", "stats", "scan", "unique", "sort",
         "reorder", "dedup", "validate", "assert", "quarantine", "schema", "schema-infer", "trim", "fill-null",
@@ -4581,6 +4582,8 @@ static void test_registry_contract_metadata(void) {
                     TF_SCHEMA_PARAMETRIC);
     assert_contract("codec.table.encode", TF_MEM_BLOCKING, TF_EMIT_ON_FLUSH,
                     TF_SCHEMA_STABLE);
+    assert_contract("codec.view.encode", TF_MEM_BOUNDED_STATE, TF_EMIT_PER_BATCH,
+                    TF_SCHEMA_STABLE);
     assert_contract("intersect-all", TF_MEM_KEY_STATE, TF_EMIT_PER_BATCH,
                     TF_SCHEMA_STABLE);
     assert_contract("setdiff-all", TF_MEM_KEY_STATE, TF_EMIT_PER_BATCH,
@@ -4593,7 +4596,7 @@ static void test_registry_contract_metadata(void) {
 
 static void test_registry_count_and_iterate(void) {
     size_t count = tf_op_registry_count();
-    assert(count == 91);  /* 7 codecs + 84 transforms */
+    assert(count == 92);  /* 8 codecs + 84 transforms */
     for (size_t i = 0; i < count; i++) {
         const tf_op_entry *e = tf_op_registry_get(i);
         assert(e != NULL);
@@ -10565,8 +10568,14 @@ static void test_registry_new_ops(void) {
 }
 
 static void test_registry_count_updated(void) {
-    size_t count = tf_op_registry_count();
-    assert(count == 91);  /* 7 codecs + 84 transforms */
+    size_t decoders = 0, encoders = 0, transforms = 0;
+    for (size_t i = 0; i < tf_op_registry_count(); ++i) {
+        const tf_op_entry *entry = tf_op_registry_get(i);
+        decoders += entry->kind == TF_OP_DECODER;
+        encoders += entry->kind == TF_OP_ENCODER;
+        transforms += entry->kind == TF_OP_TRANSFORM;
+    }
+    assert(decoders == 3 && encoders == 5 && transforms == 84);
 }
 
 /* ================================================================

@@ -1736,6 +1736,12 @@ char *tf_ir_to_sql(const tf_ir_plan *plan, char **error) {
 
   if (error) *error = NULL;
 
+  /* The viewer bounds input as well as formatting it. Stripping that
+   * encoder would silently turn a preview into an unrestricted query. */
+  if (!strcmp(plan->nodes[plan->n_nodes - 1].op, "codec.view.encode")) {
+    if (error) *error = strdup("view is unavailable for SQL");
+    return NULL;
+  }
   strbuf sb;
   sb_init(&sb);
 

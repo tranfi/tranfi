@@ -436,9 +436,11 @@ function pullOneChunk(backend, handle, channel, chunkSize) {
 }
 
 async function drainMain(backend, handle, chunkSize, outputChunks, onOutput, collectOutput) {
+  let emitted = false
   for (;;) {
     const chunk = pullOneChunk(backend, handle, CHAN_MAIN, chunkSize)
-    if (chunk.length === 0) break
+    if (chunk.length === 0) return emitted
+    emitted = true
     if (onOutput) await onOutput(chunk)
     if (collectOutput) outputChunks.push(chunk)
   }
@@ -534,6 +536,8 @@ class Pipeline {
     planJson = injectSourceNameStep(planJson, sourceColumn)
     if (hostedAuditDefaults) planJson = applyHostedAuditDefaults(planJson)
     planJson = prepareNativePlan(planJson, { allowBlocking, memory, spillDir })
+    const view = planJson.includes('codec.view.encode') &&
+      JSON.parse(planJson).steps.at(-1).op === 'codec.view.encode'
     const handle = backend.createPipeline(planJson, effectiveHostPolicy({ allowFs, allowRulesFile, workspaceRoot, spillDir, allowBlocking: true }))
     const outputChunks = []
 
@@ -547,7 +551,8 @@ class Pipeline {
           continue
         }
         backend.push(handle, item.chunk)
-        await drainMain(backend, handle, chunkSize, outputChunks, onOutput, collectOutput)
+        const emitted = await drainMain(backend, handle, chunkSize, outputChunks, onOutput, collectOutput)
+        if (view && emitted) break
       }
 
       await finishAndDrainMain(backend, handle, chunkSize, outputChunks, onOutput, collectOutput)

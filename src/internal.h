@@ -361,6 +361,8 @@ typedef struct tf_step_run_stats {
 /* ---- Decoder interface (bytes → batches) ---- */
 
 typedef struct tf_decoder {
+    /* A direct view consumes one batch and discards any read-ahead. */
+    int first_batch_only;
     /*
      * Decode bytes. May produce 0..N batches.
      * *out is set to a malloc'd array of tf_batch*, *n_out to its length.
@@ -541,6 +543,10 @@ tf_step *tf_acf_create(const cJSON *args);
 /* ---- Table encoder ---- */
 
 tf_encoder *tf_table_encoder_create(const cJSON *args);
+#define TF_VIEW_MIN_WIDTH 16
+#define TF_VIEW_MAX_WIDTH 512
+#define TF_VIEW_MAX_ROWS 100
+tf_encoder *tf_view_encoder_create(const cJSON *args);
 
 /* ---- Expression evaluator ---- */
 

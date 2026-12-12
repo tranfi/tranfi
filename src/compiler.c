@@ -113,6 +113,7 @@ int tf_compile_native(const tf_ir_plan *plan,
         goto fail;
     }
 
+    decoder->first_batch_only = !strcmp(plan->nodes[plan->n_nodes - 1].op, "codec.view.encode");
     *out_decoder = decoder;
     *out_steps = steps;
     *out_n_steps = n_steps;

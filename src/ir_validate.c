@@ -555,6 +555,17 @@ static int tf_ir_validate_impl(tf_ir_plan *plan, const tf_host_policy *policy) {
             set_plan_error(plan, detail);
             return TF_ERROR;
         }
+        if (!strcmp(node->op, "codec.view.encode")) {
+            size_t rows, width, batch;
+            if (i != 1 || !has_decoder ||
+                tf_json_get_size_arg(node->args, "rows", 1, TF_VIEW_MAX_ROWS, &rows, "view") != 1 ||
+                tf_json_get_size_arg(node->args, "width", TF_VIEW_MIN_WIDTH, TF_VIEW_MAX_WIDTH, &width, "view") != 1 ||
+                tf_json_get_size_arg(plan->nodes[0].args, "batch_size", 1, TF_VIEW_MAX_ROWS, &batch, "view") != 1 ||
+                rows != batch || cJSON_GetObjectItemCaseSensitive(plan->nodes[0].args, "max_batch_bytes")) {
+                set_plan_error(plan, "view requires a single decoder batch matching its row limit and a valid width");
+                return TF_ERROR;
+            }
+        }
         /* 5. Required args present */
         for (size_t a = 0; a < entry->n_args; a++) {
             if (!entry->args[a].required) continue;

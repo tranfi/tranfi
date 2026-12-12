@@ -59,6 +59,72 @@ class CliFormats(unittest.TestCase):
                     actual = json.loads(plan)['steps'][1]
                     self.assertEqual((actual['op'], actual['args']), step)
 
+    def test_view(self):
+        first = b'name      age\n--------  ---\nNew York  25\n1 row (limit)\n'
+        for data in (CSV, TSV, JSONL):
+            self.cases(['view', '1', 'width=32'], data, first,
+                       step=('codec.view.encode', dict(rows=1, width=32, vertical=False)))
+        self.cases(['view 1 vertical'], CSV, b'[1]\nname  New York\nage   25\n1 row (limit)\n')
+        self.cases(['view'], b'name,age\n', b'name  age\n----  ---\n0 rows\n')
+        self.cases(['view'], b'', b'0 rows\n')
+        self.cases(['view'], b'id\n001\n', b'id\n---\n001\n1 row\n')
+        self.cases(['view'], 'city,id\n東京,1\ne\u0301,2\n'.encode(),
+                   'city  id\n----  --\n東京  1\ne\u0301     2\n2 rows\n'.encode())
+        self.cases(['view', '1'], b'k\n"a\nb"\nother\n', b'k\n----\na\\nb\n1 row (limit)\n')
+        self.cases(['view', 'width=16'], b'x,longname,extra\n12345678901234567,x,y\n',
+                   'x\n----------------\n123456789012345…\n+2 columns\n1 row\n'.encode())
+        self.cases(['--from', 'text', 'view', '1'], b'a\x1bb\nmore\n',
+                   b'_line\n------\na\\x1bb\n1 row (limit)\n')
+        for args in (['0'], ['101'], ['1', '2'], ['1x'], ['unknown'], ['width=15'],
+                     ['width=16', 'width=17'], ['vertical', 'vertical']):
+            self.cases(['view', *args], CSV, b'view', fail=True)
+        self.cases(['--to', 'csv', 'view'], CSV, b'view', fail=True)
+        self.cases(['--target', 'sql', 'view'], b'', b'view', fail=True)
+        self.cases(['view', '1'], b'{"x":1}\nnot json\n', b'x\n-\n1\n1 row (limit)\n')
+        self.cases(['view', '1'], b'id,note\n001,\n', 'id   note\n---  ----\n001  ∅\n1 row (limit)\n'.encode())
+
+    @unittest.skipUnless(hasattr(os, 'openpty'), 'requires a pseudo-terminal')
+    def test_view_terminal_width(self):
+        import fcntl
+        import struct
+        import termios
+        import tty
+
+        for host, cmd, extra in self.hosts():
+            with self.subTest(host=host):
+                master, slave = os.openpty()
+                try:
+                    tty.setraw(slave)
+                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 16, 0, 0))
+                    type(self).invocations += 1
+                    p = subprocess.run(cmd + ['-q', 'view'], input=b'x\n12345678901234567\n',
+                                       env={**os.environ, **extra}, stdout=slave,
+                                       stderr=subprocess.PIPE, timeout=10)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(master, selectors.EVENT_READ)
+                        self.assertTrue(selector.select(2), 'no preview written to terminal')
+                    self.assertEqual(os.read(master, 2048), 'x\n----------------\n123456789012345…\n1 row\n'.encode())
+                finally:
+                    os.close(slave)
+                    os.close(master)
+
+    def test_view_exits_with_open_pipe(self):
+        for host, cmd, extra in self.hosts():
+            for data in (b'x\n1\n2\n', b'{"x":1}\n{"x":2}\n'):
+                with self.subTest(host=host, data=data):
+                    type(self).invocations += 1
+                    with subprocess.Popen(cmd + ['-q', 'view', '2'], env={**os.environ, **extra},
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, bufsize=0) as p:
+                        try:
+                            p.stdin.write(data)
+                            self.assertEqual(p.wait(timeout=5), 0, p.stderr.read())
+                            self.assertEqual(p.stdout.read(), b'x\n-\n1\n2\n2 rows (limit)\n')
+                        finally:
+                            if p.poll() is None:
+                                p.kill()
+
     def test_file_identity(self):
         data = b'id,x\n' + b'1,2\n' * 100000
         with tempfile.TemporaryDirectory() as d:
