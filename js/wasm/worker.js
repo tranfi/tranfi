@@ -59,17 +59,13 @@ function makeResult(output, errors, stats, samples) {
   }
 }
 
-function normalizeMessage(event) {
-  return event && event.data !== undefined ? event.data : event
-}
-
 function postMessage(endpoint, msg, transfers) {
   endpoint.postMessage(msg, transfers && transfers.length ? transfers : undefined)
 }
 
 function addWorkerMessageListener(worker, fn) {
   if (worker && typeof worker.addEventListener === 'function') {
-    var listener = function(event) { fn(normalizeMessage(event)) }
+    var listener = function(event) { fn(event.data) }
     worker.addEventListener('message', listener)
     return function() { worker.removeEventListener('message', listener) }
   }
@@ -102,7 +98,7 @@ function defaultServerEndpoint() {
     return {
       postMessage: function(msg, transfers) { self.postMessage(msg, transfers || []) },
       onMessage: function(fn) {
-        var listener = function(event) { fn(normalizeMessage(event)) }
+        var listener = function(event) { fn(event.data) }
         self.addEventListener('message', listener)
         return function() { self.removeEventListener('message', listener) }
       }
@@ -318,10 +314,9 @@ async function runWorkerServer(endpoint) {
     // Install the listener synchronously. A browser may deliver the first
     // request during WASM startup, before the module is ready to run it.
     if (!tf) await ready
-    msg = normalizeMessage(msg)
     if (!msg || !msg.type) return
     if (msg.type === 'start') {
-      var job = startJob(msg)
+      startJob(msg)
       send({ id: msg.id, type: 'started' })
       return
     }
@@ -337,7 +332,6 @@ async function runWorkerServer(endpoint) {
     }
     if (msg.type === 'run') {
       var runJob = startJob(msg)
-      var options = msg.options || {}
       var data = asBytes(msg.data)
       var chunkSize = runJob.chunkSize
       for (var i = 0; i < data.length; i += chunkSize) {
@@ -366,7 +360,9 @@ async function runWorkerServer(endpoint) {
     }
   }
 
-  endpoint.onMessage(function(msg) {
+  endpoint.onMessage(function(event) {
+    // Custom endpoints can forward a MessageEvent. A run command owns its data.
+    var msg = event && (!event.type || event.type === 'message') ? event.data : event
     handle(msg).catch(function(err) {
       var id = msg && msg.id !== undefined ? msg.id : null
       if (id !== null && jobs[id]) {
@@ -436,8 +432,7 @@ function createWorkerClient(workerOrUrl, options) {
     rejectWaiters(state, new Error('worker pipeline cancelled'))
   }
 
-  function onMessage(raw) {
-    var msg = normalizeMessage(raw)
+  function onMessage(msg) {
     if (!msg || msg.id === undefined || msg.id === null) return
     var state = jobs.get(msg.id)
     if (!state) return

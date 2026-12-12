@@ -9,7 +9,7 @@
 static const tf_recipe_entry recipes[] = {
     /* ---- Data Exploration ---- */
     {"profile",     "csv | stats | csv",
-     "Full data profiling (all statistics per column)", TF_RECIPE_REPORT},
+     "Default statistics per column", TF_RECIPE_REPORT},
     {"preview",     "csv | head 10 | csv",
      "Quick preview of first 10 rows", TF_RECIPE_INHERIT},
     {"schema",      "csv | head 0 | csv",
@@ -19,9 +19,9 @@ static const tf_recipe_entry recipes[] = {
     {"summary",     "csv | stats count,min,max,avg,stddev | csv",
      "Summary statistics", TF_RECIPE_REPORT},
     {"count",       "csv | stats count | csv",
-     "Row count per column", TF_RECIPE_REPORT},
+     "Non-null count per column", TF_RECIPE_REPORT},
     {"cardinality", "csv | stats count,distinct | csv",
-     "Unique value counts per column", TF_RECIPE_REPORT},
+     "Non-null count and estimated distinct values per column", TF_RECIPE_REPORT},
     {"distro",      "csv | stats min,p25,median,p75,max | csv",
      "Five-number summary (quartiles)", TF_RECIPE_REPORT},
 

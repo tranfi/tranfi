@@ -70,6 +70,17 @@ async function main() {
   assert.deepEqual(replies.map(msg => msg.type), ['progress', 'started', 'cancelled'])
   assert(replies.every(msg => msg.id === 1))
 
+  replies.length = 0
+  dispatch({ type: 'run', id: 2, dsl: 'csv | head 1 | csv', data: 'n\n1\n2\n', options: { chunkSize: 2 } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(replies.at(-1)?.type, 'done')
+  assert(replies.every(msg => msg.id === 2))
+  assert.equal(Buffer.concat(replies.filter(msg => msg.type === 'output').map(msg => msg.chunk)).toString(), 'n\n1\n')
+  replies.length = 0
+  dispatch({ type: 'message', data: { type: 'cancel', id: 3 } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(replies, [{ id: 3, type: 'cancelled' }])
+
   const workerPath = path.join(__dirname, '../js/wasm/worker.js')
   const worker = new Worker(workerPath)
   const client = createWorkerClient(worker, { terminateOnDispose: true })

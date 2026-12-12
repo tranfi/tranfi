@@ -5,7 +5,10 @@
 #ifndef TF_REPORT_H
 #define TF_REPORT_H
 
-#include <stddef.h>
+#include "tranfi.h"
+
+/* Render a borrowed stats/scan batch. rows is the input count of that step. */
+char *tf_report_format_batch(const tf_batch *batch, size_t rows, int use_color);
 
 /*
  * Format stats CSV into a rich terminal report with ANSI colors and

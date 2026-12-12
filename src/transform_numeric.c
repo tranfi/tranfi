@@ -719,6 +719,7 @@ static tf_transform_code median_store_resolve(
     } else {
         double lower = median_store_get(store, store->count / 2 - 1);
         double upper = median_store_get(store, store->count / 2);
+        /* V1 fixes this operation order even for subnormal imputation values. */
         double lower_half = lower / 2.0;
         double upper_half = upper / 2.0;
         *out = lower_half + upper_half;
@@ -1285,6 +1286,17 @@ static double logical_order_value(const tf_transform_median_store *store,
     return median_store_get(store, index - missing);
 }
 
+/* Interpolate in quarters. Scaling the weights to integers before the final
+ * division avoids rounding subnormal contributions to zero independently.
+ * For large endpoints, divide first so the weighted sum cannot overflow. */
+static double interpolate_quarters(double lower, double upper, unsigned quarters) {
+    if (lower == upper) return lower == 0.0 ? 0.0 : lower;
+    if (fabs(lower) <= DBL_MAX / 4.0 && fabs(upper) <= DBL_MAX / 4.0)
+        return (lower * (4 - quarters) + upper * quarters) / 4.0;
+    double fraction = (double)quarters / 4.0;
+    return lower * (1.0 - fraction) + upper * fraction;
+}
+
 static double logical_quantile(const tf_transform_median_store *store,
     uint64_t count, unsigned quarter, uint64_t insertion,
     uint64_t missing, double impute) {
@@ -1293,11 +1305,10 @@ static double logical_quantile(const tf_transform_median_store *store,
     uint64_t rank = ((count - 1) / 4) * quarter;
     unsigned remainder = (unsigned)((count - 1) % 4) * quarter;
     rank += remainder / 4;
-    double fraction = (double)(remainder % 4) / 4.0;
     double lower = logical_order_value(store, rank, insertion, missing, impute);
-    if (fraction == 0.0) return lower;
+    if (remainder % 4 == 0) return lower;
     double upper = logical_order_value(store, rank + 1, insertion, missing, impute);
-    return lower * (1.0 - fraction) + upper * fraction;
+    return interpolate_quarters(lower, upper, remainder % 4);
 }
 
 static tf_transform_code finalize_numeric_column(
@@ -1428,7 +1439,7 @@ static tf_transform_code finalize_numeric_column(
         double q3 = logical_quantile(store, logical_count, 3, low, missing, impute_value);
         double scale = q3 - q1;
         state->location = logical_quantile(store, logical_count, 2, low, missing, impute_value);
-        if (scale == 0.0) scale = maximum / 2.0 - minimum / 2.0;
+        if (scale == 0.0) scale = interpolate_quarters(-minimum, maximum, 2);
         if (!tf_transform_double_is_finite(scale) || scale < 0.0)
             return tf_transform_set_error(error, TF_TRANSFORM_NUMERIC_DOMAIN,
                 "robust scale became nonfinite");
@@ -2099,15 +2110,9 @@ static tf_transform_code apply_run_output(
             if (missing) value = state->impute_value;
             centered = state->scale == 0.0 ? 0.0 : value - state->location;
             transformed = state->scale == 0.0 ? 0.0 : centered / state->scale;
-            if (!tf_transform_double_is_finite(centered)
-                || !tf_transform_double_is_finite(transformed)) {
-                code = tf_transform_set_error(
-                    error, TF_TRANSFORM_NUMERIC_DOMAIN,
-                    "numeric transform output became nonfinite");
-                goto guarded_failed;
-            }
             if (state->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH) {
-                /* Equivalent to z/sqrt(1+(z/3)^2), without squaring a huge z. */
+                /* The inputs are finite. If z overflows, 3/z rounds to signed
+                 * zero and the bounded output is exactly +/-3 in binary64. */
                 if (fabs(transformed) > 3.0) {
                     double ratio = 3.0 / transformed;
                     transformed = copysign(3.0 / tf_transform_sqrt_f64_rne(
@@ -2116,6 +2121,13 @@ static tf_transform_code apply_run_output(
                     double ratio = transformed / 3.0;
                     transformed /= tf_transform_sqrt_f64_rne(1.0 + ratio * ratio);
                 }
+            }
+            if (!tf_transform_double_is_finite(centered)
+                || !tf_transform_double_is_finite(transformed)) {
+                code = tf_transform_set_error(
+                    error, TF_TRANSFORM_NUMERIC_DOMAIN,
+                    "numeric transform output became nonfinite");
+                goto guarded_failed;
             }
             emit_apply_value(&pending, sparse, row, output_column, transformed);
             ++output_column;

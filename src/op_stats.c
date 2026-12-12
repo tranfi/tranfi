@@ -23,7 +23,6 @@
 
 #include "internal.h"
 #include "cJSON.h"
-#include "date_utils.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -144,12 +143,7 @@ static double p2_value(const p2_quantile *p) {
 
 typedef struct {
     uint8_t M[HLL_M];
-    size_t  n;
 } hll_state;
-
-static void hll_init(hll_state *h) {
-    memset(h, 0, sizeof(*h));
-}
 
 static uint32_t hll_hash(const char *key) {
     /* MurmurHash3 finalizer-style mixing */
@@ -182,7 +176,6 @@ static int hll_clz32(uint32_t x) {
 }
 
 static void hll_update(hll_state *h, const char *val) {
-    h->n++;
     uint32_t x = hll_hash(val);
     uint32_t idx = x & (HLL_M - 1);
     uint32_t w = x >> HLL_P;
@@ -227,10 +220,6 @@ typedef struct {
     double lo, hi;
     int    initialized;
 } hist_state;
-
-static void hist_init(hist_state *h) {
-    memset(h, 0, sizeof(*h));
-}
 
 static void hist_setup_edges(hist_state *h) {
     double step = (h->hi - h->lo) / HIST_NBINS;
@@ -323,11 +312,6 @@ typedef struct {
     uint64_t rng;
 } reservoir_state;
 
-static void reservoir_init(reservoir_state *r) {
-    memset(r, 0, sizeof(*r));
-    r->rng = 0x12345678deadbeefULL;
-}
-
 static uint64_t reservoir_rand(reservoir_state *r) {
     r->rng ^= r->rng << 13;
     r->rng ^= r->rng >> 7;
@@ -364,135 +348,88 @@ typedef struct {
 
     /* Moments (non-central) for skewness/kurtosis */
     double mom[4];      /* E[X], E[X^2], E[X^3], E[X^4] */
-
-    /* P2 quantiles */
-    p2_quantile p2_median;
-    p2_quantile p2_p25;
-    p2_quantile p2_p75;
-
-    /* HyperLogLog */
-    hll_state *hll;
-
-    /* Histogram */
-    hist_state *hist;
-
-    /* Reservoir sample */
-    reservoir_state *reservoir;
 } col_accum;
 
-/* ---- Stats state ---- */
-
 typedef struct {
-    col_accum  *accums;
-    char      **col_names;
-    size_t      n_cols;
-    int         initialized;
-    /* Which stats to output */
-    int want_count, want_missing, want_complete_rate;
-    int want_sum, want_avg, want_min, want_max;
-    int want_var, want_stddev;
-    int want_median, want_p25, want_p75;
-    int want_skewness, want_kurtosis;
-    int want_distinct;
-    int want_hist;
-    int want_sample;
+    tf_stats_layout layout;
+    col_accum *accums;
+    char **col_names;
+    size_t n_cols;
+    /* Each requested sketch owns a contiguous array indexed by input column. */
+    p2_quantile *median, *p25, *p75;
+    hll_state *hll;
+    hist_state *hist;
+    reservoir_state *reservoir;
 } stats_state;
 
-static char *stats_strdup(const char *s) {
-    const char *src = s ? s : "";
-    size_t len = strlen(src);
-    size_t n;
-    if (tf_size_add(len, 1, &n) != TF_OK) return NULL;
-    char *out = tf_mallocarray_checked(n, sizeof(char));
-    if (!out) return NULL;
-    memcpy(out, src, len + 1);
-    return out;
-}
-
-static int accum_init(col_accum *a, const stats_state *st) {
-    a->min = DBL_MAX;
-    a->max = -DBL_MAX;
-    p2_init(&a->p2_median, 0.5);
-    p2_init(&a->p2_p25, 0.25);
-    p2_init(&a->p2_p75, 0.75);
-
-    if (st->want_distinct) {
-        a->hll = tf_callocarray_checked(1, sizeof(hll_state));
-        if (!a->hll) return TF_ERROR;
-        hll_init(a->hll);
+static int stats_init(stats_state *st, const tf_batch *in) {
+    size_t n = in->n_cols;
+    st->n_cols = n;
+    st->accums = tf_callocarray_checked(n, sizeof(*st->accums));
+    st->col_names = tf_callocarray_checked(n, sizeof(*st->col_names));
+    if (!st->accums || !st->col_names) return TF_ERROR;
+    if (st->layout.index[TF_STAT_MEDIAN]) {
+        st->median = tf_callocarray_checked(n, sizeof(*st->median));
+        if (!st->median) return TF_ERROR;
     }
-    if (st->want_hist) {
-        a->hist = tf_callocarray_checked(1, sizeof(hist_state));
-        if (!a->hist) return TF_ERROR;
-        hist_init(a->hist);
+    if (st->layout.index[TF_STAT_P25]) {
+        st->p25 = tf_callocarray_checked(n, sizeof(*st->p25));
+        if (!st->p25) return TF_ERROR;
     }
-    if (st->want_sample) {
-        a->reservoir = tf_callocarray_checked(1, sizeof(reservoir_state));
-        if (!a->reservoir) return TF_ERROR;
-        reservoir_init(a->reservoir);
+    if (st->layout.index[TF_STAT_P75]) {
+        st->p75 = tf_callocarray_checked(n, sizeof(*st->p75));
+        if (!st->p75) return TF_ERROR;
+    }
+    if (st->layout.index[TF_STAT_DISTINCT]) {
+        st->hll = tf_callocarray_checked(n, sizeof(*st->hll));
+        if (!st->hll) return TF_ERROR;
+    }
+    if (st->layout.index[TF_STAT_HIST]) {
+        st->hist = tf_callocarray_checked(n, sizeof(*st->hist));
+        if (!st->hist) return TF_ERROR;
+    }
+    if (st->layout.index[TF_STAT_SAMPLE]) {
+        st->reservoir = tf_callocarray_checked(n, sizeof(*st->reservoir));
+        if (!st->reservoir) return TF_ERROR;
+    }
+    for (size_t c = 0; c < n; ++c) {
+        st->col_names[c] = tf_strdup_checked(in->col_names[c]);
+        if (!st->col_names[c]) return TF_ERROR;
+        st->accums[c].min = DBL_MAX;
+        st->accums[c].max = -DBL_MAX;
+        if (st->median) p2_init(&st->median[c], 0.5);
+        if (st->p25) p2_init(&st->p25[c], 0.25);
+        if (st->p75) p2_init(&st->p75[c], 0.75);
+        if (st->reservoir) st->reservoir[c].rng = 0x12345678deadbeefULL;
     }
     return TF_OK;
 }
 
-static void accum_update(col_accum *a, double val, const char *str_val,
-                          int is_num) {
-    a->count++;
-    if (is_num) {
-        a->has_numeric = 1;
-        a->sum += val;
-        if (val < a->min) a->min = val;
-        if (val > a->max) a->max = val;
+static void accum_numeric(stats_state *st, size_t c, double val) {
+    col_accum *a = &st->accums[c];
+    a->has_numeric = 1;
+    if (st->layout.index[TF_STAT_SUM] || st->layout.index[TF_STAT_AVG]) a->sum += val;
+    if (st->layout.index[TF_STAT_MIN] && val < a->min) a->min = val;
+    if (st->layout.index[TF_STAT_MAX] && val > a->max) a->max = val;
 
-        /* Welford */
+    if (st->layout.index[TF_STAT_VAR] || st->layout.index[TF_STAT_STDDEV]) {
         double old_mean = a->wf_mean;
         a->wf_mean += (val - a->wf_mean) / (double)a->count;
         a->wf_m2 += (val - a->wf_mean) * (val - old_mean);
-
-        /* Moments */
+    }
+    if (st->layout.index[TF_STAT_SKEWNESS] || st->layout.index[TF_STAT_KURTOSIS]) {
         double gamma = 1.0 / (double)a->count;
         double y2 = val * val;
         a->mom[0] += gamma * (val      - a->mom[0]);
         a->mom[1] += gamma * (y2       - a->mom[1]);
         a->mom[2] += gamma * (val * y2 - a->mom[2]);
         a->mom[3] += gamma * (y2 * y2  - a->mom[3]);
-
-        /* P2 quantiles */
-        p2_update(&a->p2_median, val);
-        p2_update(&a->p2_p25, val);
-        p2_update(&a->p2_p75, val);
-
-        /* Histogram */
-        if (a->hist) hist_update(a->hist, val);
-
-        /* Reservoir */
-        if (a->reservoir) reservoir_update(a->reservoir, val);
     }
-
-    /* HyperLogLog uses string representation for all types */
-    if (a->hll && str_val) hll_update(a->hll, str_val);
-}
-
-static void accum_free(col_accum *a) {
-    free(a->hll);
-    free(a->hist);
-    free(a->reservoir);
-}
-
-static void stats_clear_accumulation(stats_state *st) {
-    if (!st) return;
-    if (st->accums) {
-        for (size_t i = 0; i < st->n_cols; i++)
-            accum_free(&st->accums[i]);
-        free(st->accums);
-    }
-    if (st->col_names) {
-        for (size_t i = 0; i < st->n_cols; i++) free(st->col_names[i]);
-        free(st->col_names);
-    }
-    st->accums = NULL;
-    st->col_names = NULL;
-    st->n_cols = 0;
-    st->initialized = 0;
+    if (st->median) p2_update(&st->median[c], val);
+    if (st->p25) p2_update(&st->p25[c], val);
+    if (st->p75) p2_update(&st->p75[c], val);
+    if (st->hist) hist_update(&st->hist[c], val);
+    if (st->reservoir) reservoir_update(&st->reservoir[c], val);
 }
 
 /* ---- Process / Flush / Destroy ---- */
@@ -503,23 +440,8 @@ static int stats_process(tf_step *self, tf_batch *in, tf_batch **out,
     stats_state *st = self->state;
     *out = NULL;
 
-    if (!st->initialized) {
-        st->n_cols = in->n_cols;
-        st->accums = tf_callocarray_checked(in->n_cols ? in->n_cols : 1, sizeof(col_accum));
-        st->col_names = tf_callocarray_checked(in->n_cols ? in->n_cols : 1, sizeof(char *));
-        if (!st->accums || !st->col_names) {
-            stats_clear_accumulation(st);
-            return TF_ERROR;
-        }
-        for (size_t c = 0; c < in->n_cols; c++) {
-            st->col_names[c] = stats_strdup(in->col_names[c]);
-            if (!st->col_names[c] || accum_init(&st->accums[c], st) != TF_OK) {
-                stats_clear_accumulation(st);
-                return TF_ERROR;
-            }
-        }
-        st->initialized = 1;
-    }
+    /* stats_destroy owns partial initialization on every allocation failure. */
+    if (!st->accums && stats_init(st, in) != TF_OK) return TF_ERROR;
 
     for (size_t r = 0; r < in->n_rows; r++) {
         for (size_t c = 0; c < st->n_cols && c < in->n_cols; c++) {
@@ -527,52 +449,29 @@ static int stats_process(tf_step *self, tf_batch *in, tf_batch **out,
             a->total++;
             if (tf_batch_is_null(in, r, c)) continue;
 
-            double val = 0;
-            int is_num = 0;
-            char str_buf[64];
-            const char *str_val = NULL;
-
-            switch (in->col_types[c]) {
-                case TF_TYPE_INT64: {
-                    int64_t iv = tf_batch_get_int64(in, r, c);
-                    val = (double)iv;
-                    is_num = 1;
-                    snprintf(str_buf, sizeof(str_buf), "%lld", (long long)iv);
-                    str_val = str_buf;
-                    break;
+            a->count++;
+            if (st->hll) {
+                char buf[64];
+                const char *text = NULL;
+                if (in->col_types[c] == TF_TYPE_FLOAT64) {
+                    /* The distinct sketch hashes the historical 17-digit spelling. */
+                    snprintf(buf, sizeof(buf), "%.17g", tf_batch_get_float64(in, r, c));
+                    text = buf;
+                } else if (tf_batch_format_cell_as_string(in, r, c, TF_CELL_STRING_NUMERIC_TIME,
+                                                          buf, sizeof(buf), &text) != TF_OK) {
+                    return TF_ERROR;
                 }
-                case TF_TYPE_FLOAT64:
-                    val = tf_batch_get_float64(in, r, c);
-                    is_num = 1;
-                    snprintf(str_buf, sizeof(str_buf), "%.17g", val);
-                    str_val = str_buf;
-                    break;
-                case TF_TYPE_STRING:
-                    str_val = tf_batch_get_string(in, r, c);
-                    break;
-                case TF_TYPE_BOOL:
-                    str_val = tf_batch_get_bool(in, r, c) ? "true" : "false";
-                    break;
-                case TF_TYPE_DATE: {
-                    int32_t dv = tf_batch_get_date(in, r, c);
-                    val = (double)dv;
-                    is_num = 1;
-                    snprintf(str_buf, sizeof(str_buf), "%d", (int)dv);
-                    str_val = str_buf;
-                    break;
-                }
-                case TF_TYPE_TIMESTAMP: {
-                    int64_t tv = tf_batch_get_timestamp(in, r, c);
-                    val = (double)tv;
-                    is_num = 1;
-                    snprintf(str_buf, sizeof(str_buf), "%lld", (long long)tv);
-                    str_val = str_buf;
-                    break;
-                }
-                default:
-                    break;
+                if (text) hll_update(&st->hll[c], text);
             }
-            accum_update(a, val, str_val, is_num);
+            double val;
+            switch (in->col_types[c]) {
+                case TF_TYPE_INT64: val = (double)tf_batch_get_int64(in, r, c); break;
+                case TF_TYPE_FLOAT64: val = tf_batch_get_float64(in, r, c); break;
+                case TF_TYPE_DATE: val = (double)tf_batch_get_date(in, r, c); break;
+                case TF_TYPE_TIMESTAMP: val = (double)tf_batch_get_timestamp(in, r, c); break;
+                default: continue;
+            }
+            accum_numeric(st, c, val);
         }
     }
 
@@ -584,129 +483,94 @@ static int stats_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
     stats_state *st = self->state;
     *out = NULL;
 
-    if (!st->initialized || st->n_cols == 0) return TF_OK;
+    if (!st->accums || st->n_cols == 0) return TF_OK;
 
-    /* Count output columns */
-    size_t n_stat_cols = 1; /* "column" */
-    if (st->want_count)         n_stat_cols++;
-    if (st->want_missing)       n_stat_cols++;
-    if (st->want_complete_rate) n_stat_cols++;
-    if (st->want_sum)           n_stat_cols++;
-    if (st->want_avg)      n_stat_cols++;
-    if (st->want_min)      n_stat_cols++;
-    if (st->want_max)      n_stat_cols++;
-    if (st->want_var)      n_stat_cols++;
-    if (st->want_stddev)   n_stat_cols++;
-    if (st->want_median)   n_stat_cols++;
-    if (st->want_p25)      n_stat_cols++;
-    if (st->want_p75)      n_stat_cols++;
-    if (st->want_skewness) n_stat_cols++;
-    if (st->want_kurtosis) n_stat_cols++;
-    if (st->want_distinct) n_stat_cols++;
-    if (st->want_hist)     n_stat_cols++;
-    if (st->want_sample)   n_stat_cols++;
-
-    tf_batch *ob = tf_batch_create(n_stat_cols, st->n_cols);
+    const tf_stats_layout *layout = &st->layout;
+    tf_batch *ob = tf_batch_create(layout->n_cols, st->n_cols);
     if (!ob) return TF_ERROR;
     int rc = TF_ERROR;
 #define STATS_WRITE(expr) do { if ((expr) != TF_OK) goto done; } while (0)
-
-    /* Set schema */
-    size_t ci = 0;
-    STATS_WRITE(tf_batch_set_schema(ob, ci++, "column", TF_TYPE_STRING));
-    if (st->want_count)         STATS_WRITE(tf_batch_set_schema(ob, ci++, "count", TF_TYPE_INT64));
-    if (st->want_missing)       STATS_WRITE(tf_batch_set_schema(ob, ci++, "missing", TF_TYPE_INT64));
-    if (st->want_complete_rate) STATS_WRITE(tf_batch_set_schema(ob, ci++, "complete_rate", TF_TYPE_FLOAT64));
-    if (st->want_sum)           STATS_WRITE(tf_batch_set_schema(ob, ci++, "sum", TF_TYPE_FLOAT64));
-    if (st->want_avg)      STATS_WRITE(tf_batch_set_schema(ob, ci++, "avg", TF_TYPE_FLOAT64));
-    if (st->want_min)      STATS_WRITE(tf_batch_set_schema(ob, ci++, "min", TF_TYPE_FLOAT64));
-    if (st->want_max)      STATS_WRITE(tf_batch_set_schema(ob, ci++, "max", TF_TYPE_FLOAT64));
-    if (st->want_var)      STATS_WRITE(tf_batch_set_schema(ob, ci++, "var", TF_TYPE_FLOAT64));
-    if (st->want_stddev)   STATS_WRITE(tf_batch_set_schema(ob, ci++, "stddev", TF_TYPE_FLOAT64));
-    if (st->want_median)   STATS_WRITE(tf_batch_set_schema(ob, ci++, "median", TF_TYPE_FLOAT64));
-    if (st->want_p25)      STATS_WRITE(tf_batch_set_schema(ob, ci++, "p25", TF_TYPE_FLOAT64));
-    if (st->want_p75)      STATS_WRITE(tf_batch_set_schema(ob, ci++, "p75", TF_TYPE_FLOAT64));
-    if (st->want_skewness) STATS_WRITE(tf_batch_set_schema(ob, ci++, "skewness", TF_TYPE_FLOAT64));
-    if (st->want_kurtosis) STATS_WRITE(tf_batch_set_schema(ob, ci++, "kurtosis", TF_TYPE_FLOAT64));
-    if (st->want_distinct) STATS_WRITE(tf_batch_set_schema(ob, ci++, "distinct", TF_TYPE_INT64));
-    if (st->want_hist)     STATS_WRITE(tf_batch_set_schema(ob, ci++, "hist", TF_TYPE_STRING));
-    if (st->want_sample)   STATS_WRITE(tf_batch_set_schema(ob, ci++, "sample", TF_TYPE_STRING));
+    for (size_t i = 0; i < layout->n_cols; ++i)
+        STATS_WRITE(tf_batch_set_schema(ob, i, layout->names[i], layout->types[i]));
 
     /* One row per input column */
     for (size_t c = 0; c < st->n_cols; c++) {
         STATS_WRITE(tf_batch_ensure_capacity(ob, c + 1));
-        ci = 0;
-        STATS_WRITE(tf_batch_set_string(ob, c, ci++, st->col_names[c]));
+        STATS_WRITE(tf_batch_set_string(ob, c, 0, st->col_names[c]));
 
         col_accum *a = &st->accums[c];
 
-        if (st->want_count) {
-            STATS_WRITE(tf_batch_set_int64(ob, c, ci++, (int64_t)a->count));
+        size_t ci;
+        ci = layout->index[TF_STAT_COUNT];
+        if (ci) {
+            STATS_WRITE(tf_batch_set_int64(ob, c, ci, (int64_t)a->count));
         }
-        if (st->want_missing) {
+        ci = layout->index[TF_STAT_MISSING];
+        if (ci) {
             size_t missing = a->total >= a->count ? a->total - a->count : 0;
-            STATS_WRITE(tf_batch_set_int64(ob, c, ci++, (int64_t)missing));
+            STATS_WRITE(tf_batch_set_int64(ob, c, ci, (int64_t)missing));
         }
-        if (st->want_complete_rate) {
+        ci = layout->index[TF_STAT_COMPLETE_RATE];
+        if (ci) {
             if (a->total > 0) {
                 STATS_WRITE(tf_batch_set_float64(ob, c, ci, (double)a->count / (double)a->total));
             } else {
                 STATS_WRITE(tf_batch_set_null(ob, c, ci));
             }
-            ci++;
         }
-        if (st->want_sum) {
+        ci = layout->index[TF_STAT_SUM];
+        if (ci) {
             if (a->has_numeric) STATS_WRITE(tf_batch_set_float64(ob, c, ci, a->sum));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_avg) {
+        ci = layout->index[TF_STAT_AVG];
+        if (ci) {
             if (a->has_numeric && a->count > 0)
                 STATS_WRITE(tf_batch_set_float64(ob, c, ci, a->sum / (double)a->count));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_min) {
+        ci = layout->index[TF_STAT_MIN];
+        if (ci) {
             if (a->has_numeric && a->count > 0) STATS_WRITE(tf_batch_set_float64(ob, c, ci, a->min));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_max) {
+        ci = layout->index[TF_STAT_MAX];
+        if (ci) {
             if (a->has_numeric && a->count > 0) STATS_WRITE(tf_batch_set_float64(ob, c, ci, a->max));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_var) {
+        ci = layout->index[TF_STAT_VAR];
+        if (ci) {
             if (a->has_numeric && a->count > 1)
                 STATS_WRITE(tf_batch_set_float64(ob, c, ci, a->wf_m2 / (double)(a->count - 1)));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_stddev) {
+        ci = layout->index[TF_STAT_STDDEV];
+        if (ci) {
             if (a->has_numeric && a->count > 1)
                 STATS_WRITE(tf_batch_set_float64(ob, c, ci, sqrt(a->wf_m2 / (double)(a->count - 1))));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_median) {
+        ci = layout->index[TF_STAT_MEDIAN];
+        if (ci) {
             if (a->has_numeric && a->count > 0)
-                STATS_WRITE(tf_batch_set_float64(ob, c, ci, p2_value(&a->p2_median)));
+                STATS_WRITE(tf_batch_set_float64(ob, c, ci, p2_value(&st->median[c])));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_p25) {
+        ci = layout->index[TF_STAT_P25];
+        if (ci) {
             if (a->has_numeric && a->count > 0)
-                STATS_WRITE(tf_batch_set_float64(ob, c, ci, p2_value(&a->p2_p25)));
+                STATS_WRITE(tf_batch_set_float64(ob, c, ci, p2_value(&st->p25[c])));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_p75) {
+        ci = layout->index[TF_STAT_P75];
+        if (ci) {
             if (a->has_numeric && a->count > 0)
-                STATS_WRITE(tf_batch_set_float64(ob, c, ci, p2_value(&a->p2_p75)));
+                STATS_WRITE(tf_batch_set_float64(ob, c, ci, p2_value(&st->p75[c])));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_skewness) {
+        ci = layout->index[TF_STAT_SKEWNESS];
+        if (ci) {
             if (a->has_numeric && a->count > 2) {
                 double m1 = a->mom[0], m2 = a->mom[1], m3 = a->mom[2];
                 double vr = m2 - m1 * m1;
@@ -717,9 +581,9 @@ static int stats_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
                     STATS_WRITE(tf_batch_set_float64(ob, c, ci, 0.0));
                 }
             } else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_kurtosis) {
+        ci = layout->index[TF_STAT_KURTOSIS];
+        if (ci) {
             if (a->has_numeric && a->count > 3) {
                 double m1 = a->mom[0], m2 = a->mom[1];
                 double m3 = a->mom[2], m4 = a->mom[3];
@@ -732,55 +596,56 @@ static int stats_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
                     STATS_WRITE(tf_batch_set_float64(ob, c, ci, 0.0));
                 }
             } else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_distinct) {
-            if (a->hll && a->count > 0)
-                STATS_WRITE(tf_batch_set_int64(ob, c, ci, (int64_t)round(hll_estimate(a->hll))));
+        ci = layout->index[TF_STAT_DISTINCT];
+        if (ci) {
+            if (a->count > 0)
+                STATS_WRITE(tf_batch_set_int64(ob, c, ci, (int64_t)round(hll_estimate(&st->hll[c]))));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
-            ci++;
         }
-        if (st->want_hist) {
-            if (a->hist && a->hist->n > 1) {
+        ci = layout->index[TF_STAT_HIST];
+        if (ci) {
+            hist_state *hist = &st->hist[c];
+            if (hist->n > 1) {
                 /* Format: "lo:hi:c1,c2,...,cN" */
                 char buf[1024];
-                if (a->hist->lo == a->hist->hi) {
-                    double value = a->hist->lo;
+                if (hist->lo == hist->hi) {
+                    double value = hist->lo;
                     double width = fmax(0.5, fabs(value) * 0.01);
-                    a->hist->lo = value - width;
-                    a->hist->hi = value + width;
-                    hist_setup_edges(a->hist);
-                    a->hist->counts[hist_bin(a->hist, value)] = a->hist->n;
+                    hist->lo = value - width;
+                    hist->hi = value + width;
+                    hist_setup_edges(hist);
+                    hist->counts[hist_bin(hist, value)] = hist->n;
                 }
                 char lo[64], hi[64];
-                STATS_WRITE(tf_format_float64(lo, sizeof(lo), a->hist->edges[0]));
-                STATS_WRITE(tf_format_float64(hi, sizeof(hi), a->hist->edges[HIST_NBINS]));
+                STATS_WRITE(tf_format_float64(lo, sizeof(lo), hist->edges[0]));
+                STATS_WRITE(tf_format_float64(hi, sizeof(hi), hist->edges[HIST_NBINS]));
                 int pos = snprintf(buf, sizeof(buf), "%s:%s:", lo, hi);
                 for (int b = 0; b < HIST_NBINS && pos < (int)sizeof(buf) - 16; b++) {
                     if (b > 0) buf[pos++] = ',';
-                    pos += snprintf(buf + pos, sizeof(buf) - pos, "%zu", a->hist->counts[b]);
+                    pos += snprintf(buf + pos, sizeof(buf) - pos, "%zu", hist->counts[b]);
                 }
                 STATS_WRITE(tf_batch_set_string(ob, c, ci, buf));
             } else {
                 STATS_WRITE(tf_batch_set_null(ob, c, ci));
             }
-            ci++;
         }
-        if (st->want_sample) {
-            if (a->reservoir && a->reservoir->n > 0) {
+        ci = layout->index[TF_STAT_SAMPLE];
+        if (ci) {
+            reservoir_state *reservoir = &st->reservoir[c];
+            if (reservoir->n > 0) {
                 char buf[512];
                 int pos = 0;
-                size_t k = a->reservoir->n < RESERVOIR_K ? a->reservoir->n : RESERVOIR_K;
+                size_t k = reservoir->n < RESERVOIR_K ? reservoir->n : RESERVOIR_K;
                 for (size_t s = 0; s < k && pos < (int)sizeof(buf) - 32; s++) {
                     if (s > 0) buf[pos++] = ',';
                     pos += snprintf(buf + pos, sizeof(buf) - pos,
-                                    "%.6g", a->reservoir->values[s]);
+                                    "%.6g", reservoir->values[s]);
                 }
                 STATS_WRITE(tf_batch_set_string(ob, c, ci, buf));
             } else {
                 STATS_WRITE(tf_batch_set_null(ob, c, ci));
             }
-            ci++;
         }
         STATS_WRITE(tf_batch_expose_row(ob, c));
     }
@@ -798,82 +663,85 @@ done:
 static void stats_destroy(tf_step *self) {
     stats_state *st = self->state;
     if (st) {
-        stats_clear_accumulation(st);
+        if (st->col_names) {
+            for (size_t c = 0; c < st->n_cols; ++c) free(st->col_names[c]);
+        }
+        free(st->col_names);
+        free(st->accums);
+        free(st->median);
+        free(st->p25);
+        free(st->p75);
+        free(st->hll);
+        free(st->hist);
+        free(st->reservoir);
         free(st);
     }
     free(self);
 }
 
-static int stats_enable_name(stats_state *st, const char *s) {
-    if (strcmp(s, "count") == 0)              st->want_count = 1;
-    else if (strcmp(s, "missing") == 0)       st->want_missing = 1;
-    else if (strcmp(s, "complete_rate") == 0) st->want_complete_rate = 1;
-    else if (strcmp(s, "sum") == 0)           st->want_sum = 1;
-    else if (strcmp(s, "avg") == 0 || !strcmp(s, "mean"))           st->want_avg = 1;
-    else if (strcmp(s, "min") == 0)           st->want_min = 1;
-    else if (strcmp(s, "max") == 0)           st->want_max = 1;
-    else if (strcmp(s, "var") == 0 || !strcmp(s, "variance"))           st->want_var = 1;
-    else if (strcmp(s, "stddev") == 0 || !strcmp(s, "sd"))        st->want_stddev = 1;
-    else if (strcmp(s, "median") == 0)        st->want_median = 1;
-    else if (strcmp(s, "p25") == 0 || !strcmp(s, "q1"))           st->want_p25 = 1;
-    else if (strcmp(s, "p75") == 0 || !strcmp(s, "q3"))           st->want_p75 = 1;
-    else if (strcmp(s, "skewness") == 0 || !strcmp(s, "skew"))      st->want_skewness = 1;
-    else if (strcmp(s, "kurtosis") == 0 || !strcmp(s, "kurt"))      st->want_kurtosis = 1;
-    else if (strcmp(s, "distinct") == 0)      st->want_distinct = 1;
-    else if (strcmp(s, "hist") == 0)          st->want_hist = 1;
-    else if (strcmp(s, "sample") == 0)        st->want_sample = 1;
-    else return 0;
-    return 1;
+static const struct {
+    const char *name;
+    const char *alias;
+    tf_type type;
+    int basic, scan;
+} stats_fields[TF_STAT_N] = {
+    [TF_STAT_COLUMN]         = {"column", NULL, TF_TYPE_STRING, 0, 0},
+    [TF_STAT_COUNT]          = {"count", NULL, TF_TYPE_INT64, 1, 1},
+    [TF_STAT_MISSING]        = {"missing", NULL, TF_TYPE_INT64, 0, 1},
+    [TF_STAT_COMPLETE_RATE]  = {"complete_rate", NULL, TF_TYPE_FLOAT64, 0, 1},
+    [TF_STAT_SUM]            = {"sum", NULL, TF_TYPE_FLOAT64, 1, 0},
+    [TF_STAT_AVG]            = {"avg", "mean", TF_TYPE_FLOAT64, 1, 1},
+    [TF_STAT_MIN]            = {"min", NULL, TF_TYPE_FLOAT64, 1, 1},
+    [TF_STAT_MAX]            = {"max", NULL, TF_TYPE_FLOAT64, 1, 1},
+    [TF_STAT_VAR]            = {"var", "variance", TF_TYPE_FLOAT64, 1, 0},
+    [TF_STAT_STDDEV]         = {"stddev", "sd", TF_TYPE_FLOAT64, 1, 1},
+    [TF_STAT_MEDIAN]         = {"median", NULL, TF_TYPE_FLOAT64, 1, 1},
+    [TF_STAT_P25]            = {"p25", "q1", TF_TYPE_FLOAT64, 0, 1},
+    [TF_STAT_P75]            = {"p75", "q3", TF_TYPE_FLOAT64, 0, 1},
+    [TF_STAT_SKEWNESS]       = {"skewness", "skew", TF_TYPE_FLOAT64, 0, 0},
+    [TF_STAT_KURTOSIS]       = {"kurtosis", "kurt", TF_TYPE_FLOAT64, 0, 0},
+    [TF_STAT_DISTINCT]       = {"distinct", NULL, TF_TYPE_INT64, 0, 1},
+    [TF_STAT_HIST]           = {"hist", NULL, TF_TYPE_STRING, 0, 1},
+    [TF_STAT_SAMPLE]         = {"sample", NULL, TF_TYPE_STRING, 0, 1},
+};
+
+static tf_stat_id stats_find(const char *name) {
+    for (size_t i = 1; i < TF_STAT_N; i++) {
+        if (!strcmp(name, stats_fields[i].name) ||
+            (stats_fields[i].alias && !strcmp(name, stats_fields[i].alias))) return (tf_stat_id)i;
+    }
+    return TF_STAT_COLUMN;
 }
 
 int tf_stats_name_valid(const char *name) {
-    stats_state flags = {0};
-    return stats_enable_name(&flags, name);
+    return stats_find(name) != TF_STAT_COLUMN;
 }
 
-static void stats_enable_default(stats_state *st) {
-    st->want_count = 1;
-    st->want_sum = 1;
-    st->want_avg = 1;
-    st->want_min = 1;
-    st->want_max = 1;
-    st->want_var = 1;
-    st->want_stddev = 1;
-    st->want_median = 1;
-}
-
-static void scan_enable_default(stats_state *st) {
-    st->want_count = 1;
-    st->want_missing = 1;
-    st->want_complete_rate = 1;
-    st->want_distinct = 1;
-    st->want_min = 1;
-    st->want_max = 1;
-    st->want_avg = 1;
-    st->want_stddev = 1;
-    st->want_p25 = 1;
-    st->want_median = 1;
-    st->want_p75 = 1;
-    st->want_hist = 1;
-    st->want_sample = 1;
+void tf_stats_select(tf_stats_layout *layout, const cJSON *args, int scan) {
+    const cJSON *list = cJSON_GetObjectItemCaseSensitive(args, "stats");
+    *layout = (tf_stats_layout){0};
+    if (cJSON_IsArray(list)) {
+        const cJSON *item;
+        cJSON_ArrayForEach(item, list) {
+            if (cJSON_IsString(item)) layout->index[stats_find(item->valuestring)] = 1;
+        }
+    } else {
+        for (size_t i = 1; i < TF_STAT_N; ++i)
+            layout->index[i] = scan ? stats_fields[i].scan : stats_fields[i].basic;
+    }
+    for (size_t i = 0; i < TF_STAT_N; ++i) {
+        if (i && !layout->index[i]) continue;
+        size_t col = layout->n_cols++;
+        layout->index[i] = col;
+        layout->names[col] = stats_fields[i].name;
+        layout->types[col] = stats_fields[i].type;
+    }
 }
 
 static tf_step *stats_create_common(const cJSON *args, int scan_defaults) {
     stats_state *st = tf_callocarray_checked(1, sizeof(stats_state));
     if (!st) return NULL;
-
-    cJSON *stats_arr = args ? cJSON_GetObjectItemCaseSensitive(args, "stats") : NULL;
-    if (stats_arr && cJSON_IsArray(stats_arr)) {
-        int n = cJSON_GetArraySize(stats_arr);
-        for (int i = 0; i < n; i++) {
-            cJSON *item = cJSON_GetArrayItem(stats_arr, i);
-            if (cJSON_IsString(item)) stats_enable_name(st, item->valuestring);
-        }
-    } else if (scan_defaults) {
-        scan_enable_default(st);
-    } else {
-        stats_enable_default(st);
-    }
+    tf_stats_select(&st->layout, args, scan_defaults);
 
     tf_step *step = tf_callocarray_checked(1, sizeof(tf_step));
     if (!step) { free(st); return NULL; }

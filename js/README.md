@@ -662,13 +662,13 @@ const frequencies = await pipeline('freq').run({ inputFile: 'data.csv' })
 
 | Recipe | Pipeline | Description |
 |--------|----------|-------------|
-| `profile` | `csv \| stats \| csv` | Full data profiling |
+| `profile` | `csv \| stats \| csv` | Default per-column statistics |
 | `preview` | `csv \| head 10 \| csv` | First 10 rows |
 | `schema` | `csv \| head 0 \| csv` | Column names only |
 | `sniff` | `csv \| schema infer rows=1000 \| csv` | Bounded-memory schema/type/nullability sniff |
 | `summary` | `csv \| stats count,min,max,avg,stddev \| csv` | Summary statistics |
-| `count` | `csv \| stats count \| csv` | Row count |
-| `cardinality` | `csv \| stats count,distinct \| csv` | Unique value counts |
+| `count` | `csv \| stats count \| csv` | Non-null count per column |
+| `cardinality` | `csv \| stats count,distinct \| csv` | Non-null count and estimated distinct values per column |
 | `distro` | `csv \| stats min,p25,median,p75,max \| csv` | Five-number summary |
 | `freq` | `csv \| frequency \| csv` | Value frequency |
 | `dedup` | `csv \| dedup \| csv` | Remove duplicates |

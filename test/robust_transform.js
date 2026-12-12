@@ -6,7 +6,10 @@ const { schema, table } = require('./fixed_transform')
 
 function check(backend) {
   const artifacts = []
+  const u = Number.MIN_VALUE
   for (const [name, op, train, probe, expected] of [
+    ['numeric_median_zero_none', 'robust', [u, 2 * u, 3 * u, 5 * u], [u, 3 * u, 5 * u], [-0.5, 0.5, 1.5]],
+    ['numeric_median_zero_none', 'robust_smooth', [0, 1e-40, 2e-40], [-1e300, 1e300], [-3, 3]],
     ['numeric_median_zero_none', 'robust_smooth', [0, 0, 0, 0, 10], [0, 5, 10, 1e100], [0, 3 / Math.sqrt(10), 6 / Math.sqrt(13), 3]],
     ['numeric_median_zero_none', 'robust', [0, 1, 2, 3, 100], [0, 2, 100], [-1, 0, 49]],
     ['numeric_median_zero_none', 'robust', [0, 1e-40, 2e-40], [0, 1e-40, 2e-40], [-1, 0, 1]],
@@ -27,6 +30,7 @@ function check(backend) {
       assert.deepEqual(Buffer.from(restored.toBytes()), bytes)
       apply = restored.apply(schema)
       const actual = Array.from(apply.run(table(probe)).data)
+      assert.equal(actual.length, expected.length)
       actual.forEach((x, i) => assert(Math.abs(x - expected[i]) < 1e-13))
       artifacts.push(bytes)
     } finally {

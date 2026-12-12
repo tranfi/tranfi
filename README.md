@@ -186,8 +186,8 @@ learned statistics.
 | Task | Supported methods |
 |------|-------------------|
 | Fill missing numeric values | Zero, constant, mean, exact median, or leave missing |
-| Scale numeric values | Standard, min-max, or no scaling |
-| Handle categories | Mode imputation; label or one-hot encoding; discovered or fixed numeric dictionaries |
+| Scale numeric values | Standard, min-max, robust, smoothed robust, or no scaling |
+| Handle categories | Mode imputation, label encoding, one-hot encoding or signed binary encoding, discovered or fixed numeric dictionaries |
 | Choose numeric or categorical handling | Optional inference from finite integer values and a category limit |
 
 Inputs are typed `float32`/`float64` or `utf8` columns. UTF-8 columns support learned dictionaries, mode imputation, and label/one-hot encoding. Fixed string dictionaries, categorical constant imputation, and fixed dictionaries combined with kind inference are not supported.
@@ -241,7 +241,11 @@ See the binding guides for the tagged format of fixed finite numeric dictionarie
 <details markdown="1">
 <summary>Memory limits, errors and cancellation</summary>
 
-Exact median respects allocation and resident-state limits. Inference, category
+Exact median and robust scaling retain observed values during fitting and
+respect allocation and resident-state limits. For even sample sizes, V1
+median imputation computes `lower / 2 + upper / 2` in that order. This avoids
+overflow for large inputs. Each half can underflow to zero for subnormal values.
+Robust scaling uses linearly interpolated quartiles after imputation. Inference, category
 discovery and output expansion also enforce category and output-width limits.
 Host-policy and spill settings are reserved: a non-null host policy or nonempty
 spill path fails with unsupported-runtime code `113`.
@@ -687,6 +691,14 @@ differ: `csv | ... | jsonl` converts a CSV pipeline's result to JSON Lines.
 | `jsonl` | One JSON object per line | Decodes one line at a time; nested objects/arrays can be processed with the JSON transforms below |
 | `text` | Logs and other line-oriented text | One string column, `_line`; no field parsing or type detection |
 | `table` | Human-readable output | Markdown table; options: `max_width=40`, `max_rows=0` |
+
+For a short preview, run `tranfi -q --allow-blocking 'head 10 | table max_width=24'`.
+The table encoder keeps the displayed cells until it knows the column widths.
+`max_rows=0` shows every row. A positive limit caps the rows held for display.
+It does not stop upstream processing. Pipe characters, backslashes, tabs, line
+breaks and other ASCII controls are escaped in both headers and values.
+`max_width` counts Unicode code points after escaping. Wide characters and
+combining marks may occupy a different number of terminal cells.
 
 **Choose how to handle bad records:**
 
@@ -1460,6 +1472,12 @@ header resembles JSON, specify `--from csv`.
 Use `sniff` for profiling. `head 0` preserves a CSV header even with no data
 rows. Streaming decoders can wait for a batch (default 1024 rows) or EOF
 before emitting rows.
+
+When stdout is a terminal, the standalone C CLI formats a final `stats` or
+`scan` with default CSV output as a report. Its row total includes missing
+values. Each column's `count` counts non-null entries. Use `--raw` to see the
+encoded output. Files, pipes and explicit CSV encoder options keep their
+requested format. For a table on any host, use `--allow-blocking --to table preview`.
 
 Use `-j`, `--target sql`, or the standalone CLI's `--explain` to inspect a
 plan without reading the data. For an executable copy, save the JSON from

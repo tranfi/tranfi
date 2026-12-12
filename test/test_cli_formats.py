@@ -244,6 +244,76 @@ class CliFormats(unittest.TestCase):
                         self.assertEqual(p.returncode, 0, stderr)
                         self.assertIn(needle, stdout)
 
+    def test_table_display(self):
+        self.cases(['--allow-blocking', 'table', 'max_width=2', 'max_rows=2'],
+                   'éñç,v\né🙂z,1\n東,2\nskip,3\n'.encode(),
+                   '| éñ | v |\n| -- | - |\n| é🙂 | 1 |\n| 東  | 2 |\n'.encode())
+        self.cases(['--allow-blocking', 'look'], b'a|b\n"x|y\nz"\n',
+                   b'| a\\|b    |\n| ------- |\n| x\\|y\\nz |\n')
+        self.cases(['--allow-blocking', 'csv batch_size=1 | table'],
+                   b'x\n"a\\b"\n"c\td"\n"\x1b"\n',
+                   b'| x    |\n| ---- |\n| a\\\\b |\n| c\\td |\n| \\x1b |\n')
+        names = [f'c{i:03}' for i in range(260)]
+        data = ','.join(names) + '\n' + ','.join(['v'] * len(names)) + '\n'
+        expected = ''.join('| ' + ' | '.join(row) + ' |\n' for row in
+                           (names, ['----'] * len(names), ['v   '] * len(names)))
+        self.cases(['--allow-blocking', 'look'], data.encode(), expected.encode())
+
+    @unittest.skipUnless(os.name == 'posix', 'requires a pseudo-terminal')
+    def test_standalone_terminal_reports(self):
+        import tty
+
+        def terminal(data, *args, stream=False):
+            master, slave = os.openpty()
+            try:
+                tty.setraw(slave)
+                type(self).invocations += 1
+                with subprocess.Popen(self.hosts()[0][1] + ['-q', *args], stdin=subprocess.PIPE,
+                                      stdout=slave, stderr=subprocess.PIPE) as p:
+                    try:
+                        p.stdin.write(data)
+                        p.stdin.flush()
+                        with selectors.DefaultSelector() as selector:
+                            selector.register(master, selectors.EVENT_READ)
+                            if stream:
+                                self.assertTrue(selector.select(5), 'terminal blocked until EOF')
+                            p.stdin.close()
+                            result = bytearray()
+                            for _ in range(100):
+                                if selector.select(0.05):
+                                    result.extend(os.read(master, 65536))
+                                elif p.poll() is not None:
+                                    break
+                            else:
+                                self.fail('terminal output did not finish')
+                        self.assertEqual(p.wait(timeout=5), 0, p.stderr.read())
+                        return bytes(result)
+                    finally:
+                        if p.poll() is None:
+                            p.kill()
+            finally:
+                os.close(master)
+                os.close(slave)
+
+        data = b'column,count,price\nitem,8,4\n'
+        self.assertEqual(terminal(data, 'csv batch_size=1 | head 1 | csv', stream=True), data)
+        self.assertEqual(terminal(CSV, '--raw', 'stats', 'count'), b'column,count\nname,2\nage,2\n')
+        self.assertEqual(terminal(CSV, '--to', 'tsv', 'stats', 'count'), b'column\tcount\nname\t2\nage\t2\n')
+        self.assertIn(b'1 row\x1b', terminal(CSV, 'csv | head 1 | stats count | csv'))
+        report = terminal(b'"a""b",y\n,1\n3,2\n', 'scan')
+        self.assertIn(b'a"b', report)
+        self.assertIn(b'2 rows', report)
+        self.assertIn(b'missing', report)
+        report = terminal(b'"a\nb",z\n4,2\n', 'stats', 'count')
+        self.assertIn(b'a\\nb', report)
+        report = terminal(b'x\n2\n3\n', 'stats', 'sum')
+        self.assertIn(b'sum', report)
+        self.assertIn(b'5', report)
+        self.assertNotIn(b'0 rows', report)
+        names = ','.join(f'x{i:03}' for i in range(260))
+        wide = names + '\n' + ','.join(['1'] * 260) + '\n'
+        self.assertIn(b'x259', terminal(wide.encode(), 'stats', 'count'))
+
     def test_stream_before_eof(self):
         for host, cmd, extra in self.hosts():
             with self.subTest(host=host):

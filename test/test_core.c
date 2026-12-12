@@ -625,11 +625,20 @@ static void test_report_format_stats_csv(void) {
 
     char *report = tf_report_format(stats, sizeof(stats) - 1, 0);
     assert(report != NULL);
-    assert(strstr(report, "1 columns") != NULL);
+    assert(strstr(report, "1 column  3 rows") != NULL);
     assert(strstr(report, "3 rows") != NULL);
     assert(strstr(report, "age") != NULL);
     assert(strstr(report, "min") != NULL);
 
+    free(report);
+
+    char wide[32768] = "column,count,missing\n";
+    size_t len = strlen(wide);
+    for (size_t i = 0; i < 1100; ++i)
+        len += (size_t)snprintf(wide + len, sizeof(wide) - len, "\"x\"\"%zu\",2,1\n", i);
+    report = tf_report_format(wide, len, 0);
+    assert(report && strstr(report, "1100 columns") && strstr(report, "3 rows"));
+    assert(strstr(report, "x\"1099"));
     free(report);
 }
 

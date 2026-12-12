@@ -16,7 +16,7 @@ static int key_append(char **buf, size_t *buf_cap, size_t *buf_len,
         tf_size_add(need, 1, &min_cap) != TF_OK) {
         return -1;
     }
-    if (min_cap >= *buf_cap) {
+    if (min_cap > *buf_cap) {
         size_t new_cap = 0;
         if (tf_size_grow_pow2(*buf_cap, min_cap, 256, &new_cap) != TF_OK) return -1;
         char *tmp = tf_reallocarray_checked(*buf, new_cap, sizeof(char));

@@ -20,7 +20,7 @@ patterns=(
   set_limit_error
   select_write_error
   relocate_write_error
-  frequency_write_error
+  tf_side_write_error
   frequency_limit_error
   group_agg_write_error
   group_agg_limit_error

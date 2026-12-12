@@ -48,16 +48,12 @@ typedef struct {
 
 static size_t frequency_retained_state_bytes(const frequency_state *st);
 
-static int frequency_write_error(tf_side_channels *side, const char *msg) {
-    return tf_side_write_error(side, msg);
-}
-
 static int frequency_limit_error(const frequency_state *st, tf_side_channels *side) {
     char msg[160];
     snprintf(msg, sizeof(msg),
              "frequency: max_values=%zu exceeded while tracking exact counts",
              st->max_values);
-    if (frequency_write_error(side, msg) != TF_OK) return TF_ERROR;
+    if (tf_side_write_error(side, msg) != TF_OK) return TF_ERROR;
     return TF_ERROR;
 }
 
@@ -69,8 +65,8 @@ static int frequency_check_state_bytes(frequency_state *st, tf_side_channels *si
     snprintf(msg, sizeof(msg),
              "frequency: max_state_bytes=%zu exceeded while tracking %s counts (%zu bytes retained)",
              st->max_state_bytes, st->approximate ? "approximate" : "exact", retained);
-    if (frequency_write_error(side, msg) != TF_OK) return -1;
-    return -1;
+    if (tf_side_write_error(side, msg) != TF_OK) return TF_ERROR;
+    return TF_ERROR;
 }
 
 static char *frequency_value(const tf_batch *b, size_t row, const int *cols, size_t n) {
@@ -226,14 +222,43 @@ static int frequency_compare(const void *left, const void *right) {
     return frequency_tiebreak(a, b);
 }
 
-static size_t frequency_victim(const freq_map *map) {
-    size_t victim = 0;
-    for (size_t i = 1; i < map->count; ++i) {
-        const freq_entry *a = &map->entries[i], *b = &map->entries[victim];
-        if (a->count < b->count || (a->count == b->count && frequency_tiebreak(a, b) < 0))
-            victim = i;
+static void frequency_remove(freq_map *map, const char *key) {
+    size_t mask = 2 * map->cap - 1;
+    size_t hole = frequency_slot(map, key);
+    for (size_t i = (hole + 1) & mask; map->slots[i]; i = (i + 1) & mask) {
+        size_t id = map->slots[i];
+        size_t home = group_hash(map->entries[id - 1].key) & mask;
+        /* Move only keys whose probe path crosses the hole, including wraparound. */
+        if (((hole - home) & mask) < ((i - home) & mask)) {
+            map->slots[hole] = id;
+            hole = i;
+        }
     }
-    return victim;
+    map->slots[hole] = 0;
+}
+
+static int frequency_less(const freq_entry *a, const freq_entry *b) {
+    return a->count == b->count ? frequency_tiebreak(a, b) < 0 : a->count < b->count;
+}
+
+/* After the first eviction, entries themselves form a min-heap. Both hits
+ * and replacements only increase counts. No auxiliary retained state. */
+static void frequency_sift_down(freq_map *map, size_t i) {
+    freq_entry *entries = map->entries;
+    while (i < map->count / 2) {
+        size_t child = 2 * i + 1;
+        if (child + 1 < map->count && frequency_less(&entries[child + 1], &entries[child]))
+            child++;
+        if (!frequency_less(&entries[child], &entries[i])) break;
+        size_t a = frequency_slot(map, entries[i].key);
+        size_t b = frequency_slot(map, entries[child].key);
+        freq_entry tmp = entries[i];
+        entries[i] = entries[child];
+        entries[child] = tmp;
+        map->slots[a] = child + 1;
+        map->slots[b] = i + 1;
+        i = child;
+    }
 }
 
 static int freq_add(frequency_state *st, const char *key, const tf_batch *b,
@@ -243,7 +268,9 @@ static int freq_add(frequency_state *st, const char *key, const tf_batch *b,
         size_t id = map->slots[frequency_slot(map, key)];
         if (id) {
             size_t *count = &map->entries[id - 1].count;
-            return tf_size_add(*count, 1, count);
+            if (tf_size_add(*count, 1, count) != TF_OK) return TF_ERROR;
+            if (st->approx_replacements) frequency_sift_down(map, id - 1);
+            return TF_OK;
         }
     }
     char *value = frequency_value(b, row, cols, n_cols);
@@ -262,10 +289,11 @@ static int freq_add(frequency_state *st, const char *key, const tf_batch *b,
         return rc;
     }
 
-    /* Approximate mode replaces a minimum counter and inherits its error.
-     * Rebuild the bounded index to keep probe chains intact after eviction. */
     if (!full && map->count == map->cap && frequency_grow(map) != TF_OK) goto fail;
-    size_t id = full ? frequency_victim(map) : map->count;
+    if (full && !st->approx_replacements) {
+        for (size_t i = map->count / 2; i > 0; --i) frequency_sift_down(map, i - 1);
+    }
+    size_t id = full ? 0 : map->count;
     freq_entry old = full ? map->entries[id] : (freq_entry){0};
     size_t key_bytes = map->key_bytes, identity_bytes = map->identity_bytes;
     if (full) {
@@ -279,16 +307,17 @@ static int freq_add(frequency_state *st, const char *key, const tf_batch *b,
     char *display = strdup(value);
     if (!identity || !display) { free(identity); free(display); goto fail; }
     free(value);
+    if (full) frequency_remove(map, old.key);
     free(old.key);
     free(old.value);
     map->entries[id] = (freq_entry){identity, display, old.count + 1, old.count};
     map->key_bytes = key_bytes;
     map->identity_bytes = identity_bytes;
+    map->slots[frequency_slot(map, key)] = id + 1;
     if (full) {
         st->approx_replacements++;
-        frequency_index(map);
+        frequency_sift_down(map, id);
     } else {
-        map->slots[frequency_slot(map, key)] = id + 1;
         map->count++;
     }
     return frequency_check_state_bytes(st, side);
@@ -313,7 +342,7 @@ static int frequency_process(tf_step *self, tf_batch *in, tf_batch **out,
                 snprintf(msg, sizeof(msg), "frequency: column '%s' not found",
                          st->cols[k] ? st->cols[k] : "");
                 free(col_indices);
-                if (frequency_write_error(side, msg) != TF_OK) return TF_ERROR;
+                if (tf_side_write_error(side, msg) != TF_OK) return TF_ERROR;
                 return TF_ERROR;
             }
         }

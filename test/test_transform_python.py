@@ -1264,6 +1264,40 @@ def test_recipe_fingerprint_before_fit():
             recipe.sha256(schema, limits=tranfi.TransformLimits(max_allocations_per_session=9))
 
 
+def test_robust_constant_zero_keeps_canonical_scale():
+    config = json.loads(recipe_text('numeric_median_zero_none'))
+    config['columns'][0]['numeric']['normalize']['op'] = 'robust'
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        with recipe.analyzer(SCHEMA64) as analyzer:
+            analyzer.push(make_table([0., 0.]))
+            with analyzer.finalize() as plan:
+                state = json.loads(plan.to_bytes()[52:])['steps'][0]['numeric']
+                assert state['normalize']['scale']['v'] == '0000000000000000'
+
+
+def test_robust_extreme_values():
+    unit = math.ulp(0.)
+    # Quartiles 1.75, 2.5 and 3.5 in units of the smallest subnormal
+    # round to 2, 2 and 4 under round-to-nearest-even.
+    tiny = [n * unit for n in [1, 2, 3, 5]]
+    for op, train, probe, expected in [
+        ('robust', tiny, [unit, 3 * unit, 5 * unit], [-.5, .5, 1.5]),
+        ('robust_smooth', [0., 1e-40, 2e-40], [-1e300, 1e300], [-3., 3.]),
+    ]:
+        config = json.loads(recipe_text('numeric_median_zero_none'))
+        config['columns'][0]['numeric']['normalize']['op'] = op
+        with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+            with recipe.analyzer(SCHEMA64) as analyzer:
+                analyzer.push(make_table(train))
+                with analyzer.finalize() as plan:
+                    saved = plan.to_bytes()
+        with tranfi.TransformPlan.from_bytes(saved) as plan, plan.apply(SCHEMA64) as apply:
+            assert list(apply.run(make_table(probe)).data) == expected
+            assert list(apply.run_csr(make_table(probe)).data) == expected
+            with pytest.raises(tranfi.TranfiTransformError, match='infinite apply input'):
+                apply.run(make_table([math.inf]))
+
+
 @pytest.mark.parametrize('unit', [1., 1e-30, 1e-40])
 def test_robust_scale_invariance(unit):
     config = json.loads(recipe_text('numeric_median_zero_none'))

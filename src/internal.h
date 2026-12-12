@@ -447,6 +447,23 @@ tf_step *tf_skip_create(const cJSON *args);
 tf_step *tf_derive_create(const cJSON *args);
 tf_step *tf_source_name_create(const cJSON *args);
 tf_step *tf_across_create(const cJSON *args);
+/* Stats and scan use the same selected columns for inference and execution.
+ * Index zero holds the source column name and denotes an unrequested metric. */
+typedef enum {
+    TF_STAT_COLUMN, TF_STAT_COUNT, TF_STAT_MISSING, TF_STAT_COMPLETE_RATE,
+    TF_STAT_SUM, TF_STAT_AVG, TF_STAT_MIN, TF_STAT_MAX, TF_STAT_VAR,
+    TF_STAT_STDDEV, TF_STAT_MEDIAN, TF_STAT_P25, TF_STAT_P75, TF_STAT_SKEWNESS,
+    TF_STAT_KURTOSIS, TF_STAT_DISTINCT, TF_STAT_HIST, TF_STAT_SAMPLE, TF_STAT_N
+} tf_stat_id;
+
+typedef struct {
+    size_t n_cols;
+    size_t index[TF_STAT_N];
+    const char *names[TF_STAT_N];
+    tf_type types[TF_STAT_N];
+} tf_stats_layout;
+
+void tf_stats_select(tf_stats_layout *layout, const cJSON *args, int scan);
 int tf_stats_name_valid(const char *name);
 tf_step *tf_stats_create(const cJSON *args);
 tf_step *tf_scan_create(const cJSON *args);

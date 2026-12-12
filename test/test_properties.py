@@ -94,6 +94,52 @@ def run_pipeline(steps, data, allow_blocking=False, chunk_size=None):
     return result.output_text
 
 
+@pytest.mark.parametrize("limit", [1, 2, 7, 32, 33, 127])
+def test_frequency_matches_min_counter_replacement(limit):
+    # Mix ties, hits after eviction and repeated growth across batch boundaries.
+    # A full scan is a deliberately independent oracle for the indexed counters.
+    keys = [f'k{(i * 73) % 211}' if i % 4 else f'k{i % 9}' for i in range(1600)]
+    counters = {}
+    for key in keys:
+        if key in counters:
+            count, error = counters[key]
+        elif len(counters) < limit:
+            count = error = 0
+        else:
+            victim = min(counters, key=lambda k: (*counters[k], k))
+            count, _ = counters.pop(victim)
+            error = count
+        counters[key] = count + 1, error
+    expected = [[k, str(n), str(e)] for k, (n, e) in sorted(
+        counters.items(), key=lambda pair: (-pair[1][0], pair[1][1], pair[0]))]
+    output = run_pipeline(f'csv batch_size=17 | frequency k mode=approx max_values={limit} | csv',
+                          make_csv(['k'], [[k] for k in keys]), chunk_size=101)
+    assert parse_csv_output(output) == (['value', 'count', 'error'], expected)
+
+
+def test_stats_subsets_match_full_profile():
+    data = make_csv(['n', 'x', 'label'], [[i % 19, None if i % 5 else i / 7, f'a{i % 3}']
+                                           for i in range(173)])
+    names = ('count,missing,complete_rate,sum,avg,min,max,var,stddev,median,p25,p75,'
+             'skewness,kurtosis,distinct,hist,sample')
+
+    def profile(stats):
+        headers, rows = parse_csv_output(run_pipeline(
+            f'csv batch_size=13 | stats {stats} | csv', data))
+        return {name: values for name, values in zip(headers[1:], list(zip(*rows))[1:])}
+
+    full = profile(names)
+    assert full['count'] == ('173', '35', '173')
+    for name in names.split(','):
+        assert profile(name) == {name: full[name]}
+    aliases = 'mean,variance,sd,q1,q3,skew,kurt,avg'
+    canonical = ['avg', 'var', 'stddev', 'p25', 'p75', 'skewness', 'kurtosis']
+    assert profile(aliases) == {name: full[name] for name in canonical}
+    for name in canonical:
+        output = run_pipeline(f'csv | stats {aliases} | select {name} | csv', data)
+        assert parse_csv_output(output)[0] == [name]
+
+
 def write_temp_csv(headers, rows):
     """Write a temporary CSV lookup file and return its path."""
     f = tempfile.NamedTemporaryFile('w', suffix='.csv', delete=False, newline='')

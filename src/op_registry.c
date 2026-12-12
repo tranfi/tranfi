@@ -1044,100 +1044,15 @@ static int infer_schema_group_agg(const tf_ir_node *node,
 static int infer_schema_stats(const tf_ir_node *node,
                               const tf_schema *in, tf_schema *out) {
     (void)in;
-    int w_count = 0, w_missing = 0, w_complete_rate = 0;
-    int w_sum = 0, w_avg = 0, w_min = 0, w_max = 0;
-    int w_var = 0, w_stddev = 0;
-    int w_median = 0, w_p25 = 0, w_p75 = 0;
-    int w_skewness = 0, w_kurtosis = 0;
-    int w_distinct = 0, w_hist = 0, w_sample = 0;
-
-    cJSON *arr = node ? cJSON_GetObjectItemCaseSensitive(node->args, "stats") : NULL;
-    if (arr && cJSON_IsArray(arr)) {
-        int n = cJSON_GetArraySize(arr);
-        for (int i = 0; i < n; i++) {
-            cJSON *item = cJSON_GetArrayItem(arr, i);
-            if (!cJSON_IsString(item)) continue;
-            const char *s = item->valuestring;
-            if (strcmp(s, "count") == 0) w_count = 1;
-            else if (strcmp(s, "missing") == 0) w_missing = 1;
-            else if (strcmp(s, "complete_rate") == 0) w_complete_rate = 1;
-            else if (strcmp(s, "sum") == 0) w_sum = 1;
-            else if (strcmp(s, "avg") == 0 || strcmp(s, "mean") == 0) w_avg = 1;
-            else if (strcmp(s, "min") == 0) w_min = 1;
-            else if (strcmp(s, "max") == 0) w_max = 1;
-            else if (strcmp(s, "var") == 0 || strcmp(s, "variance") == 0) w_var = 1;
-            else if (strcmp(s, "stddev") == 0 || strcmp(s, "sd") == 0) w_stddev = 1;
-            else if (strcmp(s, "median") == 0) w_median = 1;
-            else if (strcmp(s, "p25") == 0 || strcmp(s, "q1") == 0) w_p25 = 1;
-            else if (strcmp(s, "p75") == 0 || strcmp(s, "q3") == 0) w_p75 = 1;
-            else if (strcmp(s, "skewness") == 0 || strcmp(s, "skew") == 0) w_skewness = 1;
-            else if (strcmp(s, "kurtosis") == 0 || strcmp(s, "kurt") == 0) w_kurtosis = 1;
-            else if (strcmp(s, "distinct") == 0) w_distinct = 1;
-            else if (strcmp(s, "hist") == 0) w_hist = 1;
-            else if (strcmp(s, "sample") == 0) w_sample = 1;
+    tf_stats_layout layout;
+    tf_stats_select(&layout, node->args, !strcmp(node->op, "scan"));
+    if (registry_schema_alloc_known(out, layout.n_cols) != TF_OK) return TF_ERROR;
+    for (size_t i = 0; i < layout.n_cols; ++i) {
+        if (registry_schema_set_col(out, i, layout.names[i], layout.types[i]) != TF_OK) {
+            tf_schema_free(out);
+            return TF_ERROR;
         }
-    } else if (node && node->op && strcmp(node->op, "scan") == 0) {
-        w_count = w_missing = w_complete_rate = 1;
-        w_distinct = 1;
-        w_min = w_max = w_avg = w_stddev = 1;
-        w_p25 = w_median = w_p75 = 1;
-        w_hist = w_sample = 1;
-    } else {
-        /* Default: basic + variance + median */
-        w_count = w_sum = w_avg = w_min = w_max = 1;
-        w_var = w_stddev = w_median = 1;
     }
-
-    size_t n_cols = 1; /* column */
-    if (w_count) n_cols++;
-    if (w_missing) n_cols++;
-    if (w_complete_rate) n_cols++;
-    if (w_sum) n_cols++;
-    if (w_avg) n_cols++;
-    if (w_min) n_cols++;
-    if (w_max) n_cols++;
-    if (w_var) n_cols++;
-    if (w_stddev) n_cols++;
-    if (w_median) n_cols++;
-    if (w_p25) n_cols++;
-    if (w_p75) n_cols++;
-    if (w_skewness) n_cols++;
-    if (w_kurtosis) n_cols++;
-    if (w_distinct) n_cols++;
-    if (w_hist) n_cols++;
-    if (w_sample) n_cols++;
-
-    if (registry_schema_alloc_known(out, n_cols) != TF_OK) return TF_ERROR;
-
-    size_t ci = 0;
-#define ADD_STAT_COLUMN(name, type) do { \
-        if (registry_schema_set_col(out, ci, (name), (type)) != TF_OK) { \
-            tf_schema_free(out); \
-            return TF_ERROR; \
-        } \
-        ci++; \
-    } while (0)
-
-    ADD_STAT_COLUMN("column", TF_TYPE_STRING);
-    if (w_count)         ADD_STAT_COLUMN("count", TF_TYPE_INT64);
-    if (w_missing)       ADD_STAT_COLUMN("missing", TF_TYPE_INT64);
-    if (w_complete_rate) ADD_STAT_COLUMN("complete_rate", TF_TYPE_FLOAT64);
-    if (w_sum)           ADD_STAT_COLUMN("sum", TF_TYPE_FLOAT64);
-    if (w_avg)           ADD_STAT_COLUMN("avg", TF_TYPE_FLOAT64);
-    if (w_min)           ADD_STAT_COLUMN("min", TF_TYPE_FLOAT64);
-    if (w_max)           ADD_STAT_COLUMN("max", TF_TYPE_FLOAT64);
-    if (w_var)           ADD_STAT_COLUMN("var", TF_TYPE_FLOAT64);
-    if (w_stddev)        ADD_STAT_COLUMN("stddev", TF_TYPE_FLOAT64);
-    if (w_median)        ADD_STAT_COLUMN("median", TF_TYPE_FLOAT64);
-    if (w_p25)           ADD_STAT_COLUMN("p25", TF_TYPE_FLOAT64);
-    if (w_p75)           ADD_STAT_COLUMN("p75", TF_TYPE_FLOAT64);
-    if (w_skewness)      ADD_STAT_COLUMN("skewness", TF_TYPE_FLOAT64);
-    if (w_kurtosis)      ADD_STAT_COLUMN("kurtosis", TF_TYPE_FLOAT64);
-    if (w_distinct)      ADD_STAT_COLUMN("distinct", TF_TYPE_INT64);
-    if (w_hist)          ADD_STAT_COLUMN("hist", TF_TYPE_STRING);
-    if (w_sample)        ADD_STAT_COLUMN("sample", TF_TYPE_STRING);
-#undef ADD_STAT_COLUMN
-
     return TF_OK;
 }
 

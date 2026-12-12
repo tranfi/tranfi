@@ -79,11 +79,14 @@ static void usage(const char *prog) {
         "  -R, --recipes  List built-in recipes\n"
         "  -h        Show this help\n"
         "\n"
-        "Recipes (use by name, e.g. %s profile):\n"
-        "  profile, preview, schema, summary, count, cardinality,\n"
-        "  distro, freq, dedup, clean, sample, head, tail, csv2json,\n"
-        "  json2csv, tsv2csv, csv2tsv, histogram, hash, samples\n",
+        "Recipes (use by name, e.g. %s profile):\n",
         prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+    for (size_t i = 0; i < tf_recipe_count(); ++i) {
+        if (i) fputs(i % 7 ? ", " : ",\n", stderr);
+        if (!(i % 7)) fputs("  ", stderr);
+        fputs(tf_recipe_name(i), stderr);
+    }
+    fputc('\n', stderr);
 }
 
 static int cli_file_output_sink(int channel, const uint8_t *data, size_t len, void *user) {
@@ -290,22 +293,26 @@ static int sb_append_char(cli_string_builder *sb, char ch) {
     return 0;
 }
 
-static int cli_report_buffer_append(char **buf, size_t *len, size_t *cap,
-                                    const uint8_t *data, size_t n) {
-    if (!buf || !len || !cap || !*buf || (!data && n > 0)) return -1;
-    size_t need;
-    if (tf_size_add(*len, n, &need) != TF_OK) return -1;
-    if (need > *cap) {
-        size_t new_cap;
-        if (tf_size_grow_pow2(*cap, need, PULL_BUF_SIZE, &new_cap) != TF_OK) return -1;
-        char *tmp = tf_reallocarray_checked(*buf, new_cap, sizeof(char));
-        if (!tmp) return -1;
-        *buf = tmp;
-        *cap = new_cap;
-    }
-    if (n > 0) memcpy(*buf + *len, data, n);
-    *len = need;
-    return 0;
+static int cli_stats_report(const tf_ir_plan *ir) {
+    if (ir->n_nodes < 3) return 0;
+    const tf_ir_node *encoder = &ir->nodes[ir->n_nodes - 1];
+    const char *op = ir->nodes[ir->n_nodes - 2].op;
+    /* Explicit encoding options belong to the CSV encoder, including TSV. */
+    return !strcmp(encoder->op, "codec.csv.encode") &&
+           (!encoder->args || !encoder->args->child) &&
+           (!strcmp(op, "stats") || !strcmp(op, "scan"));
+}
+
+static int cli_print_report(const tf_batch *batch, void *user) {
+    const tf_pipeline *p = user;
+    if (!p->n_step_stats) return TF_ERROR;
+    /* Count the rows entering the final aggregate, after any filters. */
+    size_t rows = p->step_stats[p->n_step_stats - 1].rows_in;
+    char *report = tf_report_format_batch(batch, rows, 1);
+    if (!report) return TF_ERROR;
+    int rc = fputs(report, stdout);
+    free(report);
+    return rc == EOF ? TF_ERROR : TF_OK;
 }
 
 /* Open both destinations without truncation. Once open, aliases also resolve
@@ -1140,6 +1147,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int report = !raw_stats && !output_file && isatty(STDOUT_FILENO) && cli_stats_report(ir);
     /* Compile to native pipeline */
     tf_pipeline *p = tf_pipeline_create_from_ir(ir);
     tf_ir_plan_free(ir);
@@ -1208,35 +1216,26 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Decide whether to buffer output for report formatting.
-     * When stdout is a TTY and --raw is not set, buffer main output
-     * and try to render it as a rich report. Falls back to raw CSV
-     * if the output doesn't look like a stats table. */
-    int try_report = !raw_stats && !output_file && isatty(STDOUT_FILENO);
-    if (!try_report) {
-        if (tf_pipeline_set_sink(p, TF_CHAN_MAIN, cli_file_output_sink, fout) != TF_OK) {
-            fprintf(stderr, "error: failed to attach output sink\n");
+    if (report) {
+        if (tf_pipeline_set_batch_sink(p, cli_print_report, p) != TF_OK ||
+            tf_pipeline_set_encode_output(p, 0) != TF_OK) {
+            fprintf(stderr, "error: failed to attach report sink\n");
             if (fin != stdin) fclose(fin);
-            if (fout != stdout) fclose(fout);
-            if (close_stats && fstats) fclose(fstats);
+            if (close_stats) fclose(fstats);
             tf_pipeline_free(p);
             return 1;
         }
+    } else if (tf_pipeline_set_sink(p, TF_CHAN_MAIN, cli_file_output_sink, fout) != TF_OK) {
+        fprintf(stderr, "error: failed to attach output sink\n");
+        if (fin != stdin) fclose(fin);
+        if (fout != stdout) fclose(fout);
+        if (close_stats) fclose(fstats);
+        tf_pipeline_free(p);
+        return 1;
     }
 
-    /* Stream input → pipeline → output */
     size_t nread;
     size_t total_bytes = 0;
-
-    /* Output buffer (used when try_report is true) */
-    size_t out_cap = PULL_BUF_SIZE;
-    size_t out_len = 0;
-    char *out_buf = try_report ? tf_mallocarray_checked(out_cap, sizeof(char)) : NULL;
-    if (try_report && !out_buf) {
-        out_cap = 0;
-        try_report = 0;
-    }
-
     int status = 1;
     uint8_t pull_buf[PULL_BUF_SIZE];
     size_t n;
@@ -1260,18 +1259,8 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         total_bytes += nread;
-        /* Finish can emit a final batch. Use the same checked drain as push. */
-        while ((n = tf_pipeline_pull(p, TF_CHAN_MAIN, pull_buf, sizeof(pull_buf))) > 0) {
-            if (try_report) {
-                if (!cli_report_buffer_append(&out_buf, &out_len, &out_cap, pull_buf, n))
-                    continue;
-                if (fwrite(out_buf, 1, out_len, fout) != out_len) goto write_error;
-                try_report = 0;
-            }
-            if (fwrite(pull_buf, 1, n, fout) != n) goto write_error;
-        }
         if (!nread) break;
-        if (fout == stdout && !try_report && fflush(fout)) goto write_error;
+        if (fout == stdout && fflush(fout)) goto write_error;
         if (progress) {
             char bytes_str[32];
             format_bytes(total_bytes, bytes_str, sizeof(bytes_str));
@@ -1279,14 +1268,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Try report formatting, fall back to raw */
-    if (try_report && out_buf && out_len > 0) {
-        char *report = tf_report_format(out_buf, out_len, 1);
-        size_t length = report ? strlen(report) : out_len;
-        size_t written = fwrite(report ? report : out_buf, 1, length, fout);
-        free(report);
-        if (written != length) goto write_error;
-    }
     if (fflush(fout) || ferror(fout)) goto write_error;
 
     if (progress) {
@@ -1311,7 +1292,6 @@ int main(int argc, char **argv) {
 write_error:
     perror("write");
 cleanup:
-    free(out_buf);
     if (fin != stdin) fclose(fin);
     if (fout != stdout && fclose(fout)) {
         perror("closing output");
