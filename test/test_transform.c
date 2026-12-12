@@ -66,7 +66,7 @@ static uint32_t parse_hex32(const char *text) {
     return value;
 }
 
-static tf_transform_recipe *load_vector_recipe(const char *name) {
+static tf_transform_recipe *load_recipe_with_categories(const char *name, const char *categories) {
     char *text = read_file("test/vectors/prepared_transform_v1.json");
     cJSON *root = cJSON_Parse(text);
     cJSON *recipes;
@@ -79,6 +79,12 @@ static tf_transform_recipe *load_vector_recipe(const char *name) {
     recipes = cJSON_GetObjectItemCaseSensitive(root, "recipes");
     recipe_json = cJSON_GetObjectItemCaseSensitive(recipes, name);
     assert(recipe_json != NULL);
+    if (categories) {
+        cJSON *column = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(recipe_json, "columns"), 0);
+        cJSON *branch = cJSON_GetObjectItemCaseSensitive(column, "categorical");
+        cJSON *encode = cJSON_GetObjectItemCaseSensitive(branch, "encode");
+        assert(cJSON_ReplaceItemInObjectCaseSensitive(encode, "categories", cJSON_Parse(categories)));
+    }
     serialized = cJSON_PrintUnformatted(recipe_json);
     assert(serialized != NULL);
     assert(tf_transform_limits_init_safe_v1(&limits, sizeof(limits))
@@ -91,6 +97,10 @@ static tf_transform_recipe *load_vector_recipe(const char *name) {
     cJSON_Delete(root);
     free(text);
     return recipe;
+}
+
+static tf_transform_recipe *load_vector_recipe(const char *name) {
+    return load_recipe_with_categories(name, NULL);
 }
 
 static void make_x0_schema(
@@ -5231,8 +5241,8 @@ static void test_fixed_dictionary_lifecycle(void) {
 
 }
 
-static void test_string_category_schema(void) {
-    tf_transform_recipe *recipe = load_vector_recipe("categorical_mode_onehot_all_zero");
+static void test_string_category_schema(const char *categories) {
+    tf_transform_recipe *recipe = load_recipe_with_categories("categorical_mode_onehot_all_zero", categories);
     tf_field_view_v1 field;
     tf_schema_view_v1 schema;
     tf_transform_analyzer *analyzer = NULL;
@@ -5255,13 +5265,14 @@ static void test_string_category_schema(void) {
     assert(tf_transform_analyzer_push(analyzer, &table, &error) == TF_TRANSFORM_OK);
     tf_transform_plan *plan = NULL, *restored = NULL;
     assert(tf_transform_analyzer_finalize(analyzer, &plan, &error) == TF_TRANSFORM_OK);
+    tf_transform_analyzer_destroy(&analyzer);
+    tf_transform_recipe_destroy(&recipe);
     uint8_t *bytes = NULL;
     size_t size = 0;
     assert(tf_transform_plan_export(plan, NULL, &bytes, &size, &error) == TF_TRANSFORM_OK);
     assert(tf_transform_plan_import(bytes, size, NULL, &restored, &error) == TF_TRANSFORM_OK);
     assert(restored->states[0].value.categorical.impute_bits == 0);
     tf_transform_plan_destroy(&plan);
-    tf_transform_analyzer_destroy(&analyzer);
     tf_transform_apply *apply = NULL;
     assert(tf_transform_apply_create(restored, &schema, NULL, &apply, &error) == TF_TRANSFORM_OK);
     const char *query[] = {"North", "South", NULL, "unseen", "é"};
@@ -5276,12 +5287,12 @@ static void test_string_category_schema(void) {
     tf_transform_apply_destroy(&apply);
     tf_transform_plan_destroy(&restored);
     tf_transform_bytes_free(&bytes, &size);
-    tf_transform_analyzer_destroy(&analyzer);
-    tf_transform_recipe_destroy(&recipe);
 }
 
 int main(void) {
-    test_string_category_schema();
+    test_string_category_schema(NULL);
+    test_string_category_schema("[{\"t\":\"str\",\"v\":\"North\"},{\"t\":\"str\",\"v\":\"South\"},"
+                                "{\"t\":\"str\",\"v\":\"é\"}]");
     test_fixed_dictionary_lifecycle();
     test_abi_and_limits();
     test_sqrt_vectors();

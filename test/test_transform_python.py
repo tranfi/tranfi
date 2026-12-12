@@ -1134,6 +1134,89 @@ def fixed_recipe(values=(0.0, 2.0, 5.0), *, encode='label', impute='mode',
     return recipe
 
 
+TEXT_SCHEMA = [{'id': 'x0', 'dtype': 'utf8'}]
+
+
+def fixed_text(values, **kwargs):
+    spec = fixed_recipe(**kwargs)
+    spec['columns'][0]['categorical']['encode']['categories'] = [
+        {'t': 'str', 'v': value} for value in values]
+    return spec
+
+
+def test_fixed_text_mode_ties_ignore_unknowns_and_preserve_unobserved():
+    spec = fixed_text(['', 'East', 'é', '東京', '😀'])
+    with tranfi.TransformRecipe.from_json(json.dumps(spec)) as recipe, recipe.analyzer(TEXT_SCHEMA) as analyzer:
+        fingerprint = recipe.sha256(TEXT_SCHEMA)
+        analyzer.push({'rows': 4, 'columns': [{'data': ['東京', 'X', 'é', 'X']}]})
+        plan = analyzer.finalize()
+    with plan:
+        blob = plan.to_bytes()
+        with tranfi.TransformPlan.from_bytes(blob) as restored:
+            for p in (plan, restored):
+                assert p.recipe_sha256() == fingerprint
+                assert p.to_bytes() == blob
+                with p.apply(TEXT_SCHEMA) as apply:
+                    result = apply.run({'rows': 6, 'columns': [{
+                        'data': ['East', '東京', '😀', 'e\u0301', '', None], 'validity': b'\x1f'}]})
+                    assert list(result.data) == [1, 3, 4, -1, 0, 2]
+
+
+@pytest.mark.parametrize('op,unknown,expected,indices,indptr', [
+    ('onehot', 'other', [0, 1, 0, 1, 0, 0, 0, 0, 1], [1, 0, 2], [0, 1, 2, 3]),
+    ('onehot_binary', 'all_zero', [-1, 1, 0], [0, 0], [0, 1, 2, 2]),
+])
+def test_fixed_text_without_training(op, unknown, expected, indices, indptr):
+    spec = fixed_text(['\ue000', '😀'], encode=op, unknown=unknown, impute='none')
+    with tranfi.TransformRecipe.from_json(json.dumps(spec)) as recipe, recipe.analyzer(TEXT_SCHEMA) as analyzer:
+        with analyzer.finalize() as plan:
+            blob = plan.to_bytes()
+    with tranfi.TransformPlan.from_bytes(blob) as restored, restored.apply(TEXT_SCHEMA) as apply:
+        table = {'rows': 3, 'columns': [{'data': ['😀', '\ue000', 'unknown']}]}
+        assert list(apply.run(table).data) == expected
+        csr = apply.run_csr(table)
+        assert list(csr.indices) == indices
+        assert list(csr.indptr) == indptr
+        assert list(csr.data) == [v for v in expected if v]
+
+
+@pytest.mark.parametrize('values', [['', '東京'], ['東京']])
+def test_fixed_text_zero_fallback_requires_empty_string(values):
+    spec = fixed_text(values, all_missing='zero')
+    with tranfi.TransformRecipe.from_json(json.dumps(spec)) as recipe, recipe.analyzer(TEXT_SCHEMA) as analyzer:
+        analyzer.push({'rows': 1, 'columns': [{'data': ['unknown']}]})
+        if '' not in values:
+            with pytest.raises(tranfi.TranfiTransformError) as error:
+                analyzer.finalize()
+            assert error.value.code == 103
+        else:
+            with analyzer.finalize() as plan, plan.apply(TEXT_SCHEMA) as apply:
+                result = apply.run({'rows': 2, 'columns': [{'data': [None, 'unknown'], 'validity': b'\x02'}]})
+                assert list(result.data) == [0, -1]
+
+
+@pytest.mark.parametrize('values', [['😀', '\ue000'], ['x', 'x'], ['a\0b'], ['x', 1]])
+def test_fixed_text_rejects_invalid_entries(values):
+    with pytest.raises(tranfi.TranfiTransformError) as error:
+        tranfi.TransformRecipe.from_json(json.dumps(fixed_text(values)))
+    assert error.value.code == 101
+
+
+def test_fixed_text_schema_and_limits():
+    spec = fixed_text(['abc', '東京'], unknown='error')
+    with tranfi.TransformRecipe.from_json(json.dumps(spec)) as recipe:
+        with pytest.raises(tranfi.TranfiTransformError) as error:
+            recipe.analyzer(SCHEMA64)
+        assert error.value.code == 102
+        with pytest.raises(tranfi.TranfiTransformError) as error:
+            recipe.analyzer(TEXT_SCHEMA, limits=tranfi.TransformLimits(max_string_bytes=5))
+        assert error.value.code == 104
+        with recipe.analyzer(TEXT_SCHEMA) as analyzer:
+            with pytest.raises(tranfi.TranfiTransformError) as error:
+                analyzer.push({'rows': 1, 'columns': [{'data': ['x']}]})
+            assert error.value.code == 108
+
+
 def test_fixed_dictionary_preserves_unobserved_categories():
     with tranfi.TransformRecipe.from_json(json.dumps(fixed_recipe())) as recipe:
         with recipe.analyzer(SCHEMA64) as analyzer:
@@ -1215,15 +1298,19 @@ def test_fixed_category_limits_include_unobserved_and_multiple_columns():
     assert error.value.code == 104
 
 
-def test_fixed_import_rejects_self_consistent_dictionary_substitution():
+@pytest.mark.parametrize('spec,schema,table,replacement', [
+    (fixed_recipe(), SCHEMA64, make_table([2, 2]), double_bits(6)),
+    (fixed_text(['a', 'b', 'c']), TEXT_SCHEMA, {'rows': 1, 'columns': [{'data': ['b']}]}, 'd'),
+])
+def test_fixed_import_rejects_self_consistent_dictionary_substitution(spec, schema, table, replacement):
     import hashlib
-    with tranfi.TransformRecipe.from_json(json.dumps(fixed_recipe())) as recipe:
-        with recipe.analyzer(SCHEMA64) as analyzer:
-            analyzer.push(make_table([2, 2]))
+    with tranfi.TransformRecipe.from_json(json.dumps(spec)) as recipe:
+        with recipe.analyzer(schema) as analyzer:
+            analyzer.push(table)
             with analyzer.finalize() as plan:
                 original = plan.to_bytes()
     payload = json.loads(original[52:])
-    payload['steps'][0]['categorical']['categories'][2]['v'] = double_bits(6)
+    payload['steps'][0]['categorical']['categories'][2]['v'] = replacement
     encoded = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
     corrupt = original[:12] + struct.pack('<Q', len(encoded)) + hashlib.sha256(encoded).digest() + encoded
     with pytest.raises(tranfi.TranfiTransformError) as error:

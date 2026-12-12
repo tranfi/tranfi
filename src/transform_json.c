@@ -1359,50 +1359,72 @@ static tf_transform_code parse_fixed_categories(
     size_t count = 0;
     uint32_t dtype;
     uint64_t previous = 0;
+    const char *previous_text = NULL;
+    size_t text_bytes = 0;
     const cJSON *entry;
     tf_transform_code code;
     if (out->kind != TF_TRANSFORM_KIND_CATEGORICAL || !categories->child)
         goto invalid;
-    dtype = json_string_equals(required_item(categories->child, "t"), "f32")
-        ? TF_VIEW_FLOAT32 : TF_VIEW_FLOAT64;
+    const cJSON *tag = required_item(categories->child, "t");
+    dtype = json_string_equals(tag, "str") ? TF_VIEW_UTF8
+        : json_string_equals(tag, "f32") ? TF_VIEW_FLOAT32 : TF_VIEW_FLOAT64;
     cJSON_ArrayForEach(entry, categories) {
         uint64_t bits = 0;
         if (count % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
             code = tf_transform_poll_cancel(runtime, error);
             if (code != TF_TRANSFORM_OK) return code;
         }
-        if (!tagged_category_bits(entry, dtype, &bits)
+        if (dtype == TF_VIEW_UTF8) {
+            const char *text = parse_category_text(entry);
+            if (!text || (previous_text && strcmp(previous_text, text) >= 0)) goto invalid;
+            previous_text = text;
+            size_t len = strlen(text);
+            if (len >= SIZE_MAX - text_bytes) return tf_transform_set_error(
+                error, TF_TRANSFORM_RESOURCE_LIMIT, "fixed dictionary text overflows");
+            text_bytes += len + 1;
+            if (len > out->fixed_max_text_len) out->fixed_max_text_len = len;
+        } else if (!tagged_category_bits(entry, dtype, &bits)
             || (count && tf_transform_category_compare(previous, bits, dtype) >= 0))
             goto invalid;
         previous = bits;
         if ((uint64_t)count >= runtime->limits.max_categories_per_column
             || (uint64_t)count >= runtime->limits.max_total_categories
-            || count >= SIZE_MAX / sizeof(*out->categorical_fixed))
+            || count >= (SIZE_MAX - text_bytes) / sizeof(*out->categorical_fixed))
             return tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT,
                 "fixed dictionary exceeds category limits");
         count++;
     }
     out->categorical_fixed = tf_transform_resource_calloc(
-        ledger, count, sizeof(*out->categorical_fixed), error);
+        ledger, 1, count * sizeof(*out->categorical_fixed) + text_bytes, error);
     if (!out->categorical_fixed)
         return ledger->last_code != TF_TRANSFORM_OK ? ledger->last_code
             : tf_transform_set_error(error, TF_TRANSFORM_ALLOCATION,
                 "fixed dictionary allocation failed");
     out->categorical_fixed_count = count;
     out->categorical_fixed_dtype = dtype;
+    out->fixed_text_bytes = text_bytes;
+    char *next_text = (char *)(out->categorical_fixed + count);
     size_t i = 0;
     cJSON_ArrayForEach(entry, categories) {
         if (i % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
             code = tf_transform_poll_cancel(runtime, error);
             if (code != TF_TRANSFORM_OK) return code;
         }
-        if (!tagged_category_bits(entry, dtype, &out->categorical_fixed[i++].bits))
+        if (dtype == TF_VIEW_UTF8) {
+            const char *text = parse_category_text(entry);
+            size_t bytes = strlen(text) + 1;
+            code = tf_transform_copy_bytes_runtime(next_text, text, bytes, runtime, error);
+            if (code != TF_TRANSFORM_OK) return code;
+            out->categorical_fixed[i].text = next_text;
+            next_text += bytes;
+        } else if (!tagged_category_bits(entry, dtype, &out->categorical_fixed[i].bits))
             goto invalid;
+        ++i;
     }
     return TF_TRANSFORM_OK;
 invalid:
     return tf_transform_set_error(error, TF_TRANSFORM_INVALID_RECIPE,
-        "fixed categories require a declared categorical column and sorted unique finite matching tags");
+        "fixed categories require a declared categorical column and sorted unique tags of one type (str, finite f32 or finite f64)");
 }
 
 static tf_transform_code parse_recipe_column(
@@ -1519,7 +1541,7 @@ cleanup:
     free(out->source_id);
     free(out->categorical_fixed);
     tf_transform_resource_release(ledger,
-        (uint64_t)out->categorical_fixed_count * sizeof(*out->categorical_fixed));
+        (uint64_t)out->categorical_fixed_count * sizeof(*out->categorical_fixed) + out->fixed_text_bytes);
     tf_transform_resource_release(ledger, (uint64_t)source_len + 1);
     memset(out, 0, sizeof(*out));
     return code;
@@ -1930,7 +1952,8 @@ static int build_budget_categorical_recipe_branch(
             if (!build_budget_object(budget, 2)
                 || !build_budget_string_property(budget, "t", 3)
                 || !build_budget_string_property(budget, "v",
-                    column->categorical_fixed_dtype == TF_VIEW_FLOAT32 ? 8 : 16)) return 0;
+                    column->categorical_fixed_dtype == TF_VIEW_UTF8 ? strlen(column->categorical_fixed[i].text)
+                    : column->categorical_fixed_dtype == TF_VIEW_FLOAT32 ? 8 : 16)) return 0;
         if (budget->depth < 9) budget->depth = 9;
     } else if (column->categorical_discover
         ? !build_budget_string_property(budget, "categories", 8)
@@ -2303,8 +2326,9 @@ static cJSON *recipe_categories_to_json(const tf_transform_recipe_column *column
     cJSON *categories = cJSON_CreateArray();
     if (!categories) return NULL;
     for (size_t i = 0; i < column->categorical_fixed_count; ++i) {
-        cJSON *value = tagged_bits(column->categorical_fixed[i].bits,
-                                  column->categorical_fixed_dtype);
+        cJSON *value = column->categorical_fixed_dtype == TF_VIEW_UTF8
+            ? tagged_text(column->categorical_fixed[i].text)
+            : tagged_bits(column->categorical_fixed[i].bits, column->categorical_fixed_dtype);
         if (!value || !transfer_array_item(categories, &value)) {
             cJSON_Delete(value);
             cJSON_Delete(categories);
@@ -3346,9 +3370,12 @@ static tf_transform_code parse_categorical_step(
             || (count != 0 && tf_transform_category_compare(
                 previous_category_bits, bits, source_dtype) >= 0))
             goto corrupt;
-        if (recipe->categorical_fixed_count
-            && (count >= recipe->categorical_fixed_count
-                || bits != recipe->categorical_fixed[count].bits)) goto corrupt;
+        if (recipe->categorical_fixed_count) {
+            if (count >= recipe->categorical_fixed_count) goto corrupt;
+            const tf_transform_category_value *fixed = &recipe->categorical_fixed[count];
+            if (source_dtype == TF_VIEW_UTF8
+                ? strcmp(previous_text, fixed->text) != 0 : bits != fixed->bits) goto corrupt;
+        }
         previous_category_bits = bits;
         if (count == SIZE_MAX) return tf_transform_set_error(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
@@ -3380,12 +3407,16 @@ static tf_transform_code parse_categorical_step(
         return tf_transform_set_error(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
             "categorical encoding count exceeds the safe-integer domain");
-    bytes = count * sizeof(*out->categories);
+    bytes = recipe->categorical_fixed_count ? 0 : count * sizeof(*out->categories);
     if ((uint64_t)bytes > runtime->limits.max_allocation_bytes)
         return tf_transform_set_error(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
             "categorical plan allocation exceeds limits");
-    if (count != 0) {
+    if (recipe->categorical_fixed_count) {
+        /* Every entry above matched the immutable recipe retained by the plan. */
+        out->categories = recipe->categorical_fixed;
+        out->uses_recipe_categories = 1;
+    } else if (count != 0) {
         out->categories = (tf_transform_category_value *)
             tf_transform_resource_calloc(
                 ledger, count, sizeof(*out->categories), error);
@@ -3398,7 +3429,7 @@ static tf_transform_code parse_categorical_step(
     out->source_dtype = source_dtype;
     out->category_count = count;
     entry = categories->child;
-    for (size_t i = 0; i < count; ++i, entry = entry->next) {
+    for (size_t i = 0; !out->uses_recipe_categories && i < count; ++i, entry = entry->next) {
         uint64_t bits;
         if (i % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
             code = tf_transform_poll_cancel(runtime, error);

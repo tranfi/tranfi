@@ -104,6 +104,9 @@ typedef struct tf_transform_recipe_column {
     int categorical_discover;
     uint32_t categorical_fixed_dtype;
     size_t categorical_fixed_count;
+    /* Fixed UTF-8 bytes follow the value array in the same allocation. */
+    size_t fixed_text_bytes;
+    size_t fixed_max_text_len;
     tf_transform_category_value *categorical_fixed;
     tf_transform_unknown_policy categorical_unknown;
     int64_t categorical_sentinel_label;
@@ -166,6 +169,7 @@ typedef struct tf_transform_categorical_state {
     int has_sentinel_label;
     uint64_t other_ordinal;
     int has_other_ordinal;
+    int uses_recipe_categories;
 } tf_transform_categorical_state;
 
 typedef struct tf_transform_column_state {

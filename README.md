@@ -187,10 +187,13 @@ learned statistics.
 |------|-------------------|
 | Fill missing numeric values | Zero, constant, mean, exact median, or leave missing |
 | Scale numeric values | Standard, min-max, robust, smoothed robust, or no scaling |
-| Handle categories | Mode imputation, label encoding, one-hot encoding or signed binary encoding, discovered or fixed numeric dictionaries |
+| Handle categories | Mode imputation, label encoding, one-hot encoding or signed binary encoding, discovered or fixed numeric and UTF-8 dictionaries |
 | Choose numeric or categorical handling | Optional inference from finite integer values and a category limit |
 
-Inputs are typed `float32`/`float64` or `utf8` columns. UTF-8 columns support learned dictionaries, mode imputation, and label/one-hot encoding. Fixed string dictionaries, categorical constant imputation, and fixed dictionaries combined with kind inference are not supported.
+Inputs are typed `float32`, `float64` or `utf8` columns. Declare categorical
+columns explicitly to use a fixed dictionary. This keeps the same output
+columns across batches or training folds even if a category is absent.
+UTF-8 inputs require an encoder. Categorical constant imputation is unsupported.
 
 Start with the [Node/WASM](js/#prepared-reusable-transforms) or
 [Python](py/#prepared-reusable-transforms) example.
@@ -234,7 +237,10 @@ missing input to an encoder follows its unknown-value policy.
 Generated fields have deterministic percent-encoded IDs, names and source/category
 metadata. Name collisions fail rather than gaining suffixes. Lookup canonicalizes
 zero; a known, nonmissing `-0` retains its sign in pass-through float64 output.
-See the binding guides for the tagged format of fixed finite numeric dictionaries.
+For a fixed UTF-8 dictionary, set `encode.categories` to an array such as
+`[{"t":"str","v":"North"},{"t":"str","v":"東京"}]`. Values must be unique and
+sorted by UTF-8 bytes. Unknown training values follow the configured policy
+and never vote for mode. The empty string is a valid category.
 
 </details>
 

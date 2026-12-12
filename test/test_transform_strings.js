@@ -10,6 +10,31 @@ const schema = [{ id: 'x0', dtype: 'utf8' }]
 const table = (data, validity) => ({ rows: data.length, columns: [{ data,
   ...(validity === undefined ? {} : { validity: Uint8Array.of(validity) }) }] })
 
+test('fixed UTF-8 categories preserve byte order and produce identical native and WASM plans', async () => {
+  const spec = structuredClone(vectors.recipes.categorical_mode_onehot_all_zero)
+  const categories = ['', '東京', '\ue000', '😀'].map(v => ({ t: 'str', v }))
+  spec.columns[0].categorical.encode.categories = categories
+  const plans = []
+  for (const tf of [native, await createWasm()]) {
+    const recipe = tf.TransformRecipe.fromJSON(spec)
+    const analyzer = recipe.analyzer(schema)
+    let plan, loaded, apply
+    try {
+      analyzer.push(table(['😀', '東京', 'X', 'X']))
+      plan = analyzer.finalize()
+      analyzer.close()
+      recipe.close()
+      plans.push(Buffer.from(plan.toBytes()))
+      loaded = tf.TransformPlan.fromBytes(plans[0])
+      assert.deepEqual(JSON.parse(Buffer.from(loaded.schemaJSON()).toString()).map(f => f.category), categories)
+      apply = loaded.apply(schema)
+      const result = apply.run(table(['\ue000', 'X', null, ''], 11))
+      assert.deepEqual([...result.data], [0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0])
+    } finally { for (const item of [apply, loaded, plan, analyzer, recipe]) item?.close() }
+  }
+  assert.deepEqual(plans[0], plans[1])
+})
+
 for (const [name, backend] of [['native', async () => native], ['wasm', createWasm]]) {
   test(`${name}: UTF-8 dictionaries survive TFTR reload and handle missing/unseen values`, async () => {
     const tf = await backend()

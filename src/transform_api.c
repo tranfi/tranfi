@@ -1293,7 +1293,10 @@ tf_transform_code tf_transform_output_schema_requirements(
         if (code != TF_TRANSFORM_OK) return code;
         if (source->dtype == TF_VIEW_UTF8 && tf_transform_is_onehot(column->categorical_encode)) {
             uint64_t bytes = 0, extra_allocations = 0, categories = 0;
-            if (analyzer) {
+            if (column->categorical_fixed_count) {
+                bytes = column->fixed_text_bytes;
+                extra_allocations = column->categorical_fixed_count;
+            } else if (analyzer) {
                 code = tf_transform_category_plan_requirements(analyzer, i, &bytes, &extra_allocations, &categories, error);
                 if (code != TF_TRANSFORM_OK) return code;
                 bytes -= categories * sizeof(tf_transform_category_value);
@@ -1896,13 +1899,13 @@ void tf_transform_plan_release(tf_transform_plan *plan) {
     if (!plan) return;
     if (atomic_fetch_sub_explicit(&plan->refcount, 1u, memory_order_acq_rel) != 1u)
         return;
-    tf_transform_recipe_release(plan->recipe);
     if (plan->states) {
         for (size_t i = 0; i < plan->input_schema.field_count; ++i)
             if (plan->states[i].kind == TF_TRANSFORM_KIND_CATEGORICAL)
                 tf_transform_categorical_state_clear(
                     &plan->states[i].value.categorical);
     }
+    tf_transform_recipe_release(plan->recipe);
     tf_transform_schema_clear(&plan->input_schema);
     tf_transform_schema_clear(&plan->output_schema);
     free(plan->states);

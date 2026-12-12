@@ -28,18 +28,18 @@ static tf_transform_code category_poll(
     return tf_transform_check_runtime_fp(error);
 }
 
-static tf_transform_code fixed_category_known(
-    const tf_transform_recipe_column *recipe, uint64_t bits,
-    const tf_transform_runtime_copy *runtime, int *known,
+static tf_transform_code fixed_category_lookup(
+    const tf_transform_recipe_column *recipe, uint64_t bits, const char *text,
+    const tf_transform_runtime_copy *runtime, size_t *ordinal, int *known,
     tf_transform_error **error) {
     /* Borrow immutable recipe storage; lookup never owns or modifies it. */
     tf_transform_categorical_state dictionary = {0};
-    size_t ordinal = 0;
     dictionary.categories = recipe->categorical_fixed;
     dictionary.category_count = recipe->categorical_fixed_count;
     dictionary.source_dtype = recipe->categorical_fixed_dtype;
-    return tf_transform_category_lookup(
-        &dictionary, bits, runtime, &ordinal, known, error);
+    return dictionary.source_dtype == TF_VIEW_UTF8
+        ? tf_transform_category_lookup_text(&dictionary, text, runtime, ordinal, known, error)
+        : tf_transform_category_lookup(&dictionary, bits, runtime, ordinal, known, error);
 }
 
 static uint64_t category_hash(uint64_t value) {
@@ -339,7 +339,8 @@ static tf_transform_code category_observe(
     const tf_transform_recipe_column *recipe = &analyzer->recipe->columns[column_index];
     if (recipe->categorical_fixed_count) {
         int known = 0;
-        code = fixed_category_known(recipe, bits, &analyzer->runtime, &known, error);
+        size_t ordinal = 0;
+        code = fixed_category_lookup(recipe, bits, text, &analyzer->runtime, &ordinal, &known, error);
         if (code != TF_TRANSFORM_OK) return code;
         if (!known) {
             if (recipe->categorical_unknown == TF_TRANSFORM_UNKNOWN_ERROR
@@ -659,6 +660,12 @@ tf_transform_code tf_transform_category_plan_requirements(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
             "categorical plan state exceeds limits");
     *category_count = count;
+    if (recipe->categorical_fixed_count) {
+        /* Plans retain the recipe, including its validated dictionary. */
+        *resident_bytes = 0;
+        *allocation_count = 0;
+        return TF_TRANSFORM_OK;
+    }
     *resident_bytes = count * sizeof(tf_transform_category_value);
     *allocation_count = 1;
     if (store->dtype == TF_VIEW_UTF8) {
@@ -831,50 +838,18 @@ tf_transform_code tf_transform_category_finalize(
     }
     code = category_poll(&analyzer->runtime, error);
     if (code != TF_TRANSFORM_OK) return code;
-    out->categories = (tf_transform_category_value *)calloc(
-        out->category_count, sizeof(*out->categories));
-    if (!out->categories)
-        return tf_transform_set_error(
-            error, TF_TRANSFORM_ALLOCATION,
-            "categorical plan allocation failed");
     if (recipe->categorical_fixed_count) {
-        code = tf_transform_copy_bytes_runtime(
-            out->categories, recipe->categorical_fixed, (size_t)resident,
-            &analyzer->runtime, error);
-        if (code != TF_TRANSFORM_OK) goto failed;
-        for (size_t i = 0; i < store->capacity; ++i) {
-            if (i % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
-                code = category_poll(&analyzer->runtime, error);
-                if (code != TF_TRANSFORM_OK) goto failed;
-            }
-            const tf_transform_category_slot *slot = &store->slots[i];
-            if (slot->occupied && (slot->count > best_count
-                || (slot->count == best_count && value_compare(
-                    slot->bits, slot->text, best_bits, best_text, store->dtype) < 0))) {
-                best_count = slot->count;
-                best_bits = slot->bits;
-            }
-        }
-        if (recipe->categorical_impute == TF_TRANSFORM_CATEGORICAL_IMPUTE_MODE) {
-            if (!best_count) {
-                int zero_known = 0;
-                code = fixed_category_known(recipe, 0, &analyzer->runtime, &zero_known, error);
-                if (code != TF_TRANSFORM_OK) goto failed;
-                if (recipe->categorical_all_missing != TF_TRANSFORM_ALL_MISSING_ZERO || !zero_known) {
-                    code = tf_transform_set_error(error, TF_TRANSFORM_INSUFFICIENT_DATA,
-                        "fixed dictionary mode has no known observations or declared zero fallback");
-                    goto failed;
-                }
-                best_bits = 0;
-            }
-            out->impute_bits = best_bits;
-            out->has_impute_value = 1;
-        }
-        code = category_finalize_encoding(recipe, out, error);
-        if (code != TF_TRANSFORM_OK) goto failed;
-        return category_poll(&analyzer->runtime, error);
+        out->categories = recipe->categorical_fixed;
+        out->uses_recipe_categories = 1;
+    } else {
+        out->categories = (tf_transform_category_value *)calloc(
+            out->category_count, sizeof(*out->categories));
+        if (!out->categories)
+            return tf_transform_set_error(
+                error, TF_TRANSFORM_ALLOCATION,
+                "categorical plan allocation failed");
     }
-    if (store->category_count == 0) {
+    if (!out->uses_recipe_categories && store->category_count == 0) {
         if (store->dtype == TF_VIEW_UTF8) {
             out->categories[0].text = strdup("");
             if (!out->categories[0].text) {
@@ -898,43 +873,61 @@ tf_transform_code tf_transform_category_finalize(
         }
         slot = &store->slots[i];
         if (!slot->occupied) continue;
-        if (output_index >= out->category_count) {
-            code = tf_transform_set_error(
-                error, TF_TRANSFORM_INTERNAL,
-                "categorical plan category count drifted");
-            goto failed;
-        }
-        out->categories[output_index].bits = slot->bits;
-        if (slot->text) {
-            out->categories[output_index].text = strdup(slot->text);
-            if (!out->categories[output_index].text) {
-                code = tf_transform_set_error(error, TF_TRANSFORM_ALLOCATION, "category string allocation failed");
+        const char *text = slot->text;
+        if (!out->uses_recipe_categories) {
+            if (output_index >= out->category_count) {
+                code = tf_transform_set_error(error, TF_TRANSFORM_INTERNAL,
+                    "categorical plan category count drifted");
                 goto failed;
             }
+            tf_transform_category_value *value = &out->categories[output_index++];
+            value->bits = slot->bits;
+            if (text) {
+                value->text = strdup(text);
+                if (!value->text) {
+                    code = tf_transform_set_error(error, TF_TRANSFORM_ALLOCATION,
+                        "category string allocation failed");
+                    goto failed;
+                }
+                text = value->text;
+            }
         }
-        ++output_index;
         if (slot->count > best_count
             || (slot->count == best_count
-                && value_compare(
-                    slot->bits, slot->text, best_bits, best_text, store->dtype) < 0)) {
+                && value_compare(slot->bits, text, best_bits, best_text, store->dtype) < 0)) {
             best_count = slot->count;
             best_bits = slot->bits;
-            best_text = out->categories[output_index - 1].text;
+            best_text = text;
         }
     }
-    if (output_index != out->category_count
-        || (recipe->categorical_impute == TF_TRANSFORM_CATEGORICAL_IMPUTE_MODE
-            && best_count == 0)) {
-        code = tf_transform_set_error(
-            error, TF_TRANSFORM_INTERNAL,
-            "categorical plan state is incomplete");
-        goto failed;
+    if (!out->uses_recipe_categories) {
+        if (output_index != out->category_count
+            || (recipe->categorical_impute == TF_TRANSFORM_CATEGORICAL_IMPUTE_MODE
+                && best_count == 0)) {
+            code = tf_transform_set_error(error, TF_TRANSFORM_INTERNAL,
+                "categorical plan state is incomplete");
+            goto failed;
+        }
+        code = category_sort(out->categories, out->category_count, out->source_dtype,
+                             &analyzer->runtime, error);
+        if (code != TF_TRANSFORM_OK) goto failed;
     }
-    code = category_sort(
-        out->categories, out->category_count, out->source_dtype,
-        &analyzer->runtime, error);
-    if (code != TF_TRANSFORM_OK) goto failed;
     if (recipe->categorical_impute == TF_TRANSFORM_CATEGORICAL_IMPUTE_MODE) {
+        if (out->uses_recipe_categories) {
+            size_t ordinal = 0;
+            int known = 0;
+            /* The winner must outlive the analyzer. Resolve it in the retained
+             * dictionary, including the numeric zero or empty-string fallback. */
+            code = fixed_category_lookup(recipe, best_bits, best_count ? best_text : "",
+                &analyzer->runtime, &ordinal, &known, error);
+            if (code != TF_TRANSFORM_OK) goto failed;
+            if (!known || (!best_count && recipe->categorical_all_missing != TF_TRANSFORM_ALL_MISSING_ZERO)) {
+                code = tf_transform_set_error(error, TF_TRANSFORM_INSUFFICIENT_DATA,
+                    "fixed dictionary mode has no known observations or declared zero fallback");
+                goto failed;
+            }
+            best_text = out->categories[ordinal].text;
+        }
         out->impute_text = best_text;
         out->impute_bits = best_bits;
         out->has_impute_value = 1;
@@ -951,9 +944,10 @@ void tf_transform_categorical_state_clear(tf_transform_categorical_state *state)
     if (!state) return;
     // Allocation can fail after the declared count is set. Partial states still
     // own the entries that were successfully copied into a zeroed array.
-    if (state->categories)
+    if (state->categories && !state->uses_recipe_categories) {
         for (size_t i = 0; i < state->category_count; ++i) free(state->categories[i].text);
-    free(state->categories);
+        free(state->categories);
+    }
     memset(state, 0, sizeof(*state));
 }
 

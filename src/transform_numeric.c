@@ -885,6 +885,11 @@ tf_transform_code tf_transform_analyzer_create(
             goto fail;
         }
         fixed_categories += (uint64_t)column->categorical_fixed_count;
+        if (column->fixed_max_text_len > runtime_copy.limits.max_string_bytes) {
+            code = tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT,
+                "fixed category exceeds analyzer string byte limit");
+            goto fail;
+        }
         if (schema.fields[i].dtype == TF_VIEW_UTF8
             && (column->kind != TF_TRANSFORM_KIND_CATEGORICAL
                 || column->categorical_encode == TF_TRANSFORM_ENCODE_NONE)) {

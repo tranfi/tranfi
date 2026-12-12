@@ -275,17 +275,20 @@ with error `102`.
 <details markdown="1">
 <summary>Fixed category dictionaries</summary>
 
-Set `encode.categories` to a nonempty, sorted, unique array of finite typed tags.
-For example, `{ "t": "f64", "v": "4000000000000000" }` represents `2`.
-Tags must match the input dtype; represent negative zero as positive zero.
+Declare a categorical column and set `encode.categories` to a nonempty
+array of unique values matching the input dtype.
 
-- Unobserved categories stay in the dictionary.
-- Unknown training values follow the encoder policy and never vote for mode.
-- An all-missing zero fallback must exist in the dictionary.
-- Fixed encoding without imputation can finalize without training rows.
+- For `float32` or `float64`, sort finite values numerically and use positive
+  zero. For example, `{"t":"f64","v":"4000000000000000"}` represents `2`.
+- For `utf8`, sort strings by UTF-8 bytes. For example, use
+  `[{"t":"str","v":""},{"t":"str","v":"North"},{"t":"str","v":"東京"}]`.
+  Matching is exact, with no case folding or Unicode normalization.
 
-Fixed string dictionaries, categorical constant imputation and fixed dictionaries
-combined with kind inference are not supported.
+Unobserved categories retain their ordinals. Unknown training values follow
+the encoder policy and never vote for mode. The `allMissing: "zero"` fallback
+requires a dictionary entry for numeric zero or the empty string. With
+`impute.op` set to `"none"`, the analyzer can finalize without training rows.
+Kind inference requires discovery. Categorical constant imputation is unsupported.
 
 </details>
 
@@ -752,18 +755,17 @@ cardinalities, or an explicit other-category output, use ordinary one-hot column
 Signed output fields use role `binary`; their category identifies the +1 value.
 The recipe, statistics and output schema survive plan export/import.
 
-### Learned string categories
+### String categories
 
-Declare a schema field with `dtype: "utf8"` and a categorical recipe with label
-or one-hot encoding. Supply its `data` as a string array (Python: list/tuple).
-Missing cells use `null`/`None` with a cleared bit in the existing validity bitmap;
-empty strings remain valid categories. NUL and invalid Unicode are rejected.
-Dictionaries, mode, and unknown-category policy are learned by the C prepared
-transform and saved in the same TFTR plan. Schema category tags use
-`{"t":"str","v":"North"}`. Older readers that lack UTF-8 support reject these plans.
-The `allMissing: "zero"` categorical fallback is the empty string for UTF-8.
-Category counts, UTF-8 bytes, retained memory and output width remain bounded by
-transform limits. Fixed declared dictionaries currently support numeric types only.
+Declare a schema field with `dtype: "utf8"` and a categorical recipe with label,
+one-hot or signed binary encoding. Supply its `data` as a list or tuple of strings.
+Mark missing cells with `None` and a cleared bit in the validity bitmap.
+Empty strings are valid categories. NUL and invalid Unicode are rejected.
+
+The TFTR plan saves the discovered or fixed dictionary, mode and unknown-value
+policy. Older readers that only support discovery for strings reject fixed
+UTF-8 plans. Transform limits bound category counts, string bytes, retained
+memory and output width.
 
 CSV decoding optionally accepts `infer_batches=True` for consumers that reconcile
 batch schemas. Ordinary pipelines still freeze inference at the first batch.
