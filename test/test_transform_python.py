@@ -1275,6 +1275,47 @@ def test_robust_constant_zero_keeps_canonical_scale():
                 assert state['normalize']['scale']['v'] == '0000000000000000'
 
 
+@pytest.mark.parametrize('op', ['robust', 'robust_smooth'])
+def test_robust_center_canonical_zero(op):
+    config = json.loads(recipe_text('numeric_median_zero_none'))
+    config['columns'][0]['numeric']['normalize']['op'] = op
+    values = [5., -1., 1., -1., 0., -0., -1., 1., -1.]
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        for rows in (values, values[::-1], [-0.]):
+            with recipe.analyzer(SCHEMA64) as analyzer:
+                analyzer.push(make_table(rows))
+                with analyzer.finalize() as plan:
+                    state = json.loads(plan.to_bytes()[52:])['steps'][0]['numeric']
+                    assert state['normalize']['location']['v'] == '0000000000000000'
+
+
+@pytest.mark.parametrize('impute', ['median', 'mean', 'zero', 'constant'])
+def test_robust_quartiles_with_missing_values(impute):
+    import numpy as np
+    config = json.loads(recipe_text('numeric_median_zero_none'))
+    numeric = config['columns'][0]['numeric']
+    numeric['normalize']['op'] = 'robust'
+    numeric['impute'] = dict(op=impute, allMissing='zero' if impute in ('median', 'mean') else None,
+                             constant={'t': 'f64', 'v': '3ff8000000000000'} if impute == 'constant' else None)
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        for n in (1, 2, 7, 28, 16385):
+            values = np.arange(n, dtype=float) % 31 - 11
+            fill = dict(median=np.median(values), mean=values.mean(), zero=0., constant=1.5)[impute]
+            for missing in (1, n // 2, 2 * n):
+                logical = np.append(values, np.full(missing, fill))
+                q1, center, q3 = np.quantile(logical, [.25, .5, .75])
+                scale = (q3 - q1) or np.ptp(logical) / 2
+                with recipe.analyzer(SCHEMA64) as analyzer:
+                    analyzer.push(make_table(values))
+                    if missing:
+                        analyzer.push(make_table([math.nan] * missing))
+                    with analyzer.finalize() as plan, plan.apply(SCHEMA64) as apply:
+                        probe = np.array([-2., 3., 77., fill])
+                        expected = (probe - center) / scale if scale else np.zeros_like(probe)
+                        actual = apply.run(make_table([-2., 3., 77., math.nan]))
+                        np.testing.assert_allclose(list(actual.data), expected, rtol=1e-13, atol=1e-13)
+
+
 def test_robust_extreme_values():
     unit = math.ulp(0.)
     # Quartiles 1.75, 2.5 and 3.5 in units of the smallest subnormal

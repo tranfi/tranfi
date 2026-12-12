@@ -467,11 +467,14 @@ static tf_transform_code session_check_totals(
     return tf_transform_poll_cancel(runtime, error);
 }
 
+static int uses_robust_scaling(const tf_transform_recipe_column *column) {
+    return column->normalize == TF_TRANSFORM_NORMALIZE_ROBUST
+        || column->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH;
+}
+
 /* Robust normalization reuses the exact-median store and its resource ledger. */
 static int needs_order_statistics(const tf_transform_recipe_column *column) {
-    return column->impute == TF_TRANSFORM_IMPUTE_MEDIAN
-        || column->normalize == TF_TRANSFORM_NORMALIZE_ROBUST
-        || column->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH;
+    return column->impute == TF_TRANSFORM_IMPUTE_MEDIAN || uses_robust_scaling(column);
 }
 
 static void median_store_clear(tf_transform_median_store *store) {
@@ -683,23 +686,105 @@ static tf_transform_code median_store_sift_down(
     return TF_TRANSFORM_OK;
 }
 
+/* Type-7 rank without multiplying a potentially large row count by 3. */
+static uint64_t quarter_rank(uint64_t count, unsigned quarter, unsigned *fraction) {
+    unsigned remainder = (unsigned)((count - 1) % 4) * quarter;
+    *fraction = remainder % 4;
+    return ((count - 1) / 4) * quarter + remainder / 4;
+}
+
+typedef struct {
+    /* Observed median plus two neighbors for each logical quartile, both
+     * before and after the virtual run of imputed values. */
+    uint64_t ranks[2 + 3 * 2 * 2];
+    size_t count;
+    size_t ticks;
+    int fallback;
+} median_selection;
+
+/* Only partition ranges containing requested ranks. Equal values are
+ * settled in one pass. Bound stack use and fall back to the in-place heap
+ * sort for adversarial pivot sequences. No scratch copy of the column. */
+static tf_transform_code median_store_select(
+    tf_transform_median_store *store, median_selection *selection,
+    uint64_t begin, uint64_t end, unsigned depth,
+    const tf_transform_runtime_copy *runtime, tf_transform_error **error) {
+    if (end - begin < 2 || selection->fallback) return TF_TRANSFORM_OK;
+    size_t i = 0;
+    while (i < selection->count &&
+           (selection->ranks[i] < begin || selection->ranks[i] >= end)) ++i;
+    if (i == selection->count) return TF_TRANSFORM_OK;
+    if (depth == 32) {
+        selection->fallback = 1;
+        return TF_TRANSFORM_OK;
+    }
+
+    double pivot = median_store_get(store, begin + (end - begin) / 2);
+    uint64_t lower = begin, cursor = begin, upper = end;
+    /* [begin, lower) < pivot, [lower, cursor) == pivot, [upper, end) > pivot. */
+    while (cursor < upper) {
+        tf_transform_code code = median_sort_tick(runtime, &selection->ticks, error);
+        if (code != TF_TRANSFORM_OK) return code;
+        double value = median_store_get(store, cursor);
+        if (value > pivot) {
+            double last = median_store_get(store, --upper);
+            if (last > pivot) {
+                /* The last item already belongs in the upper partition. */
+                continue;
+            }
+            median_store_set(store, upper, value);
+            median_store_set(store, cursor, last);
+            value = last;
+        }
+        if (value < pivot) {
+            if (cursor != lower) {
+                median_store_set(store, cursor, median_store_get(store, lower));
+                median_store_set(store, lower, value);
+            }
+            ++lower;
+        }
+        ++cursor;
+    }
+    tf_transform_code code = median_store_select(
+        store, selection, begin, lower, depth + 1, runtime, error);
+    if (code != TF_TRANSFORM_OK) return code;
+    return median_store_select(store, selection, upper, end, depth + 1, runtime, error);
+}
+
 static tf_transform_code median_store_resolve(
-    tf_transform_median_store *store,
+    tf_transform_median_store *store, int robust, uint64_t missing,
     const tf_transform_runtime_copy *runtime,
     double *out, tf_transform_error **error) {
-    size_t ticks = 0;
+    median_selection selection = {0};
     tf_transform_code code;
     if (!store || !runtime || !out || store->count == 0)
         return tf_transform_set_error(
             error, TF_TRANSFORM_INTERNAL,
             "median retained state is unavailable");
-    if (store->count > 1) {
+    selection.ranks[selection.count++] = (store->count - 1) / 2;
+    selection.ranks[selection.count++] = store->count / 2;
+    if (robust) {
+        for (unsigned q = 1; q <= 3; ++q) {
+            unsigned fraction;
+            uint64_t rank = quarter_rank(store->count + missing, q, &fraction);
+            unsigned neighbors = fraction ? 2 : 1;
+            for (unsigned j = 0; j < neighbors; ++j) {
+                if (rank + j < store->count)
+                    selection.ranks[selection.count++] = rank + j;
+                if (missing && rank + j >= missing)
+                    selection.ranks[selection.count++] = rank + j - missing;
+            }
+        }
+    }
+    code = median_store_select(store, &selection, 0, store->count, 0, runtime, error);
+    if (code != TF_TRANSFORM_OK) return code;
+    if (selection.fallback) {
         uint64_t start = store->count / 2;
         uint64_t end = store->count - 1;
         while (start != 0) {
             --start;
             code = median_store_sift_down(
-                store, start, end, runtime, &ticks, error);
+                store, start, end, runtime, &selection.ticks, error);
             if (code != TF_TRANSFORM_OK) return code;
         }
         while (end != 0) {
@@ -709,7 +794,7 @@ static tf_transform_code median_store_resolve(
             median_store_set(store, end, first);
             --end;
             code = median_store_sift_down(
-                store, 0, end, runtime, &ticks, error);
+                store, 0, end, runtime, &selection.ticks, error);
             if (code != TF_TRANSFORM_OK) return code;
         }
     }
@@ -1280,25 +1365,31 @@ static tf_transform_code finite_or_domain(
     return TF_TRANSFORM_OK;
 }
 
+/* Inserting m copies of a value shifts observed rank k to at most k+m.
+ * Clamp the inserted value between the two possible observed endpoints.
+ * This also handles a column made entirely of imputed values. */
 static double logical_order_value(const tf_transform_median_store *store,
-    uint64_t index, uint64_t insertion, uint64_t missing, double impute) {
-    if (index < insertion) return median_store_get(store, index);
-    if (index - insertion < missing) return impute;
-    return median_store_get(store, index - missing);
+    uint64_t index, uint64_t observed, uint64_t missing, double impute) {
+    if (!missing) return median_store_get(store, index);
+    if (index < observed) {
+        double upper = median_store_get(store, index);
+        if (upper < impute) return upper;
+    }
+    if (index >= missing) {
+        double lower = median_store_get(store, index - missing);
+        if (lower > impute) return lower;
+    }
+    return impute;
 }
 
 static double logical_quantile(const tf_transform_median_store *store,
-    uint64_t count, unsigned quarter, uint64_t insertion,
-    uint64_t missing, double impute) {
-    /* Type-7 quantile, matching NumPy's default linear interpolation. Integer
-     * ranks avoid rounding (count-1)*q before choosing the two observations. */
-    uint64_t rank = ((count - 1) / 4) * quarter;
-    unsigned remainder = (unsigned)((count - 1) % 4) * quarter;
-    rank += remainder / 4;
-    double lower = logical_order_value(store, rank, insertion, missing, impute);
-    if (remainder % 4 == 0) return lower;
-    double upper = logical_order_value(store, rank + 1, insertion, missing, impute);
-    return tf_interpolate_quarters(lower, upper, remainder % 4);
+    uint64_t count, unsigned quarter, uint64_t missing, double impute) {
+    unsigned fraction;
+    uint64_t rank = quarter_rank(count, quarter, &fraction);
+    double lower = logical_order_value(store, rank, count - missing, missing, impute);
+    if (!fraction) return lower;
+    double upper = logical_order_value(store, rank + 1, count - missing, missing, impute);
+    return tf_interpolate_quarters(lower, upper, fraction);
 }
 
 static tf_transform_code finalize_numeric_column(
@@ -1416,19 +1507,14 @@ static tf_transform_code finalize_numeric_column(
         return tf_transform_set_error(
             error, TF_TRANSFORM_INSUFFICIENT_DATA,
             "normalization has no logical values");
-    if (recipe->normalize == TF_TRANSFORM_NORMALIZE_ROBUST
-        || recipe->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH) {
+    if (uses_robust_scaling(recipe)) {
         uint64_t missing = has_impute ? stats->missing : 0;
-        uint64_t low = 0, high = stats->observed;
-        while (low < high) {
-            uint64_t mid = low + (high - low) / 2;
-            if (median_store_get(store, mid) < impute_value) low = mid + 1;
-            else high = mid;
-        }
-        double q1 = logical_quantile(store, logical_count, 1, low, missing, impute_value);
-        double q3 = logical_quantile(store, logical_count, 3, low, missing, impute_value);
+        double q1 = logical_quantile(store, logical_count, 1, missing, impute_value);
+        double q3 = logical_quantile(store, logical_count, 3, missing, impute_value);
         double scale = q3 - q1;
-        state->location = logical_quantile(store, logical_count, 2, low, missing, impute_value);
+        state->location = logical_quantile(store, logical_count, 2, missing, impute_value);
+        /* Signed zeros compare equal. Their tie order must not affect plan bytes. */
+        if (state->location == 0.0) state->location = 0.0;
         if (scale == 0.0) scale = tf_interpolate_quarters(-minimum, maximum, 2);
         if (!tf_transform_double_is_finite(scale) || scale < 0.0)
             return tf_transform_set_error(error, TF_TRANSFORM_NUMERIC_DOMAIN,
@@ -1519,8 +1605,12 @@ static tf_transform_code finalize_plan_states(
                 return tf_transform_set_error(
                     error, TF_TRANSFORM_INTERNAL,
                     "median retained state does not match finalized statistics");
+            const tf_transform_recipe_column *column = &plan->recipe->columns[i];
+            uint64_t missing = column->impute == TF_TRANSFORM_IMPUTE_NONE
+                ? 0 : analyzer->stats[i].missing;
             code = median_store_resolve(
-                store, &analyzer->runtime, &median_value, error);
+                store, uses_robust_scaling(column), missing,
+                &analyzer->runtime, &median_value, error);
             if (code != TF_TRANSFORM_OK) return code;
             has_median_value = 1;
         }

@@ -245,7 +245,9 @@ Exact median and robust scaling retain observed values during fitting and
 respect allocation and resident-state limits. For even sample sizes, V1
 median imputation computes `lower / 2 + upper / 2` in that order. This avoids
 overflow for large inputs. Each half can underflow to zero for subnormal values.
-Robust scaling uses linearly interpolated quartiles after imputation. Inference, category
+Finalization selects the required ranks in place. If partitioning reaches
+32 levels it falls back to heap sort. Robust scaling uses linearly interpolated
+quartiles after imputation and writes a zero center as positive zero. Inference, category
 discovery and output expansion also enforce category and output-width limits.
 Host-policy and spill settings are reserved: a non-null host policy or nonempty
 spill path fails with unsupported-runtime code `113`.
