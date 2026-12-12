@@ -124,7 +124,8 @@ function progressSnapshot(job, phase, finished) {
 
 async function runWorkerServer(endpoint) {
   endpoint = endpoint || defaultServerEndpoint()
-  var tf = await createTranfi()
+  var tf
+  var ready = createTranfi().then(function(instance) { tf = instance })
   var jobs = Object.create(null)
 
   function send(msg, transfers) {
@@ -314,6 +315,9 @@ async function runWorkerServer(endpoint) {
   }
 
   async function handle(msg) {
+    // Install the listener synchronously. A browser may deliver the first
+    // request during WASM startup, before the module is ready to run it.
+    if (!tf) await ready
     msg = normalizeMessage(msg)
     if (!msg || !msg.type) return
     if (msg.type === 'start') {
@@ -363,7 +367,7 @@ async function runWorkerServer(endpoint) {
   }
 
   endpoint.onMessage(function(msg) {
-    Promise.resolve(handle(msg)).catch(function(err) {
+    handle(msg).catch(function(err) {
       var id = msg && msg.id !== undefined ? msg.id : null
       if (id !== null && jobs[id]) {
         try { tf.free(jobs[id].handle) } catch (_) {}
@@ -372,6 +376,7 @@ async function runWorkerServer(endpoint) {
       fail(id, err)
     })
   })
+  await ready
 }
 
 function createWorkerClient(workerOrUrl, options) {

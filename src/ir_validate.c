@@ -443,6 +443,61 @@ static void apply_dynamic_contract(tf_ir_node *node) {
     }
 }
 
+/* Also used before CLI inference, when the input codec may still be unknown. */
+int tf_ir_check_options(const char *op, const cJSON *args, char *error, size_t size) {
+    if (!strcmp(op, "stats") || !strcmp(op, "scan")) {
+        const cJSON *stats = cJSON_GetObjectItemCaseSensitive(args, "stats");
+        if (stats && (!cJSON_IsArray(stats) || !stats->child)) {
+            snprintf(error, size, "%s requires a nonempty statistics list", op);
+            return TF_ERROR;
+        }
+        const cJSON *item;
+        cJSON_ArrayForEach(item, stats) {
+            if (!cJSON_IsString(item) || !tf_stats_name_valid(item->valuestring)) {
+                snprintf(error, size, "unknown statistic '%s'", cJSON_IsString(item) ? item->valuestring : "");
+                return TF_ERROR;
+            }
+        }
+    }
+    if (strncmp(op, "codec.", 6)) return TF_OK;
+    const tf_op_entry *entry = tf_op_registry_find(op);
+    if (!entry) return TF_OK;  /* Unknown ops have their own diagnostic. */
+    const cJSON *arg;
+    cJSON_ArrayForEach(arg, args) {
+        const char *key = arg->string;
+        if (!key) {
+            snprintf(error, size, "%s arguments must be an object", op);
+            return TF_ERROR;
+        }
+        size_t i = 0;
+        while (i < entry->n_args && strcmp(entry->args[i].name, key)) i++;
+        if (i == entry->n_args) {
+            /* Historical spellings accepted by the CSV decoder. */
+            static const char *const aliases[] = {
+                "maxColumns", "skipRepeatedHeader", "trimWs", "skipEmptyRows", "skipRows",
+                "maxRows", "nMax", "auditLimit", "auditColumns", "auditHashColumns",
+                "auditIncludeRow", "auditMaxBytes", "auditMaxCellBytes", "auditRedact"
+            };
+            if (!strcmp(op, "codec.csv.decode")) {
+                for (i = 0; i < sizeof(aliases) / sizeof(*aliases); i++)
+                    if (!strcmp(key, aliases[i])) break;
+                if (i < sizeof(aliases) / sizeof(*aliases)) continue;
+            }
+            snprintf(error, size, "%s: unknown option '%s'", op, key);
+            return TF_ERROR;
+        }
+        if (!strcmp(entry->args[i].type, "bool") && !cJSON_IsBool(arg)) {
+            snprintf(error, size, "%s: %s must be boolean", op, key);
+            return TF_ERROR;
+        }
+        if (!strcmp(key, "delimiter") && (!cJSON_IsString(arg) || strlen(arg->valuestring) != 1)) {
+            snprintf(error, size, "%s: delimiter must be one byte", op);
+            return TF_ERROR;
+        }
+    }
+    return TF_OK;
+}
+
 static int tf_ir_validate_impl(tf_ir_plan *plan, const tf_host_policy *policy) {
     plan->validated = false;
     free(plan->error);
@@ -502,6 +557,11 @@ static int tf_ir_validate_impl(tf_ir_plan *plan, const tf_host_policy *policy) {
             /* Transform must not be first or last if we expect decoder/encoder */
         }
 
+        char detail[256];
+        if (tf_ir_check_options(node->op, node->args, detail, sizeof(detail)) != TF_OK) {
+            set_plan_error(plan, detail);
+            return TF_ERROR;
+        }
         /* 5. Required args present */
         for (size_t a = 0; a < entry->n_args; a++) {
             if (!entry->args[a].required) continue;

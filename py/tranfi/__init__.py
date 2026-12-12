@@ -152,13 +152,17 @@ class codec:
 
     @staticmethod
     def jsonl(batch_size=1024, encode=False, on_error='skip', max_error_bytes=4096,
-              max_record_bytes=64 * 1024 * 1024):
+              max_record_bytes=64 * 1024 * 1024, strict_schema=False, max_columns=None):
         """JSON Lines codec."""
         args = {}
-        if batch_size != 1024:
+        if not encode and batch_size != 1024:
             args['batch_size'] = batch_size
         op = 'codec.jsonl.encode' if encode else 'codec.jsonl.decode'
         if not encode:
+            if strict_schema is not False:
+                args['strict_schema'] = strict_schema
+            if max_columns is not None:
+                args['max_columns'] = max_columns
             if on_error != 'skip':
                 args['on_error'] = on_error
             if max_error_bytes != 4096:
@@ -169,11 +173,12 @@ class codec:
 
     @staticmethod
     def jsonl_decode(batch_size=1024, on_error='skip', max_error_bytes=4096,
-                     max_record_bytes=64 * 1024 * 1024):
+                     max_record_bytes=64 * 1024 * 1024, strict_schema=False, max_columns=None):
         """JSON Lines decoder."""
         return codec.jsonl(batch_size=batch_size, encode=False,
                            on_error=on_error, max_error_bytes=max_error_bytes,
-                           max_record_bytes=max_record_bytes)
+                           max_record_bytes=max_record_bytes, strict_schema=strict_schema,
+                           max_columns=max_columns)
 
     @staticmethod
     def jsonl_encode(safe_integers=False):

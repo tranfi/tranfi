@@ -5,7 +5,7 @@ const path = require('path')
 const { Worker } = require('worker_threads')
 
 const native = require(path.join(__dirname, '../js/src/index.js'))
-const { createWorkerClient } = require(path.join(__dirname, '../js/wasm/worker.js'))
+const { createWorkerClient, runWorkerServer } = require(path.join(__dirname, '../js/wasm/worker.js'))
 const vectors = require('./vectors/prepared_transform_v1.json')
 
 const schema = [{ id: 'x0', dtype: 'float64' }]
@@ -55,6 +55,21 @@ function float32FromBits(bits) {
 }
 
 async function main() {
+  // Browser workers can dispatch the first message before WASM instantiates.
+  const replies = []
+  let dispatch
+  const ready = runWorkerServer({
+    onMessage(fn) { dispatch = fn },
+    postMessage(message) { replies.push(message) }
+  })
+  assert.equal(typeof dispatch, 'function')
+  dispatch({ type: 'start', id: 1, dsl: 'csv | csv' })
+  dispatch({ type: 'cancel', id: 1 })
+  await ready
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(replies.map(msg => msg.type), ['progress', 'started', 'cancelled'])
+  assert(replies.every(msg => msg.id === 1))
+
   const workerPath = path.join(__dirname, '../js/wasm/worker.js')
   const worker = new Worker(workerPath)
   const client = createWorkerClient(worker, { terminateOnDispose: true })

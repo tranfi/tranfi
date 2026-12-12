@@ -589,9 +589,9 @@ static int append_frequency_key_expr(strbuf *sb, cJSON *cols) {
       return TF_ERROR;
     }
     if (i > 0) sb_append(sb, " || chr(1) || ");
-    sb_append(sb, "COALESCE(CAST(");
+    sb_append(sb, "COALESCE(replace(replace(CAST(");
     sql_quote_ident(sb, c->valuestring);
-    sb_append(sb, " AS VARCHAR), ");
+    sb_append(sb, " AS VARCHAR), chr(92), chr(92)||chr(92)), chr(1), chr(92)||'x01'), ");
     sql_quote_str(sb, "\\N");
     sb_append(sb, ")");
     if (sb->failed) return TF_ERROR;
@@ -1120,10 +1120,15 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
       *error = strdup("frequency: invalid columns");
       return -1;
     }
-    sb_appendf(sb, "%s AS (SELECT \"value\", COUNT(*) AS \"count\" FROM "
-                 "(SELECT %s AS \"value\" FROM %s) __tf_frequency "
-                 "GROUP BY \"value\" ORDER BY \"count\" DESC, \"value\" ASC)",
+    /* Equality is on the original tuple. Only its display uses escaping. */
+    sb_appendf(sb, "%s AS (SELECT %s AS \"value\", COUNT(*) AS \"count\" FROM %s GROUP BY ",
                cte_name, key.data, prev);
+    const cJSON *column;
+    cJSON_ArrayForEach(column, cols) {
+      if (column != cols->child) sb_append(sb, ", ");
+      sql_quote_ident(sb, column->valuestring);
+    }
+    sb_append(sb, " ORDER BY \"count\" DESC, \"value\" ASC)");
     sb_free(&key);
     return 0;
   }
@@ -1413,7 +1418,9 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
       }
       sb_append(&expr, ")");
     } else {
-      sb_append(&expr, "hash(*)");
+      /* DuckDB treats hash(*) as a call with zero arguments. Unpack each
+       * field explicitly so no source column can shadow a table alias. */
+      sb_append(&expr, "hash(*COLUMNS(*))");
     }
     sb_appendf(sb, "%s AS (SELECT *, %s AS \"_hash\" FROM %s)", cte_name, expr.data, prev);
     sb_free(&expr);

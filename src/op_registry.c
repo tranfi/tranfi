@@ -1164,6 +1164,22 @@ static tf_arg_desc csv_decode_args[] = {
     {"audit_hash_columns", "string[]", false, NULL},
     {"audit_max_bytes", "size", false, "0"},
     {"audit_max_cell_bytes", "size", false, "0"},
+    {"comment", "string", false, NULL},
+    {"column_nulls", "map", false, NULL},
+    {"infer", "bool", false, "true"},
+    {"infer_batches", "bool", false, "false"},
+    {"infer_columns", "string[]", false, NULL},
+    {"string_columns", "string[]", false, NULL},
+    {"max_batch_bytes", "size", false, NULL},
+    {"n_max", "int", false, NULL},
+    {"max_rows", "int", false, NULL},
+    {"skip", "int", false, NULL},
+    {"skip_rows", "int", false, NULL},
+    {"skip_empty_rows", "bool", false, NULL},
+    {"skip_repeated_header", "bool", false, NULL},
+    {"safe_integers", "bool", false, "false"},
+    {"trim_ws", "bool", false, NULL},
+    {"type_errors", "string", false, NULL},
 };
 
 static tf_arg_desc csv_encode_args[] = {
@@ -1172,22 +1188,23 @@ static tf_arg_desc csv_encode_args[] = {
 };
 
 static tf_arg_desc jsonl_decode_args[] = {
+    {"strict_schema", "bool", false, "false"},
     {"batch_size", "int", false, "1024"},
     {"on_error", "string", false, "skip"},
     {"max_error_bytes", "int", false, "4096"},
     {"max_record_bytes", "int", false, "67108864"},
-    {"max_columns", "int", false, "8192"},
+    {"max_columns", "int", false, "65536"},
 };
 
 static tf_arg_desc jsonl_encode_args[] = {
-    {0}  /* no args */
+    {"safe_integers", "bool", false, "false"},
+    {"column_names", "bool", false, "false"},
 };
 
 static tf_arg_desc text_decode_args[] = {
     {"batch_size", "int", false, "1024"},
     {"max_error_bytes", "int", false, "4096"},
     {"max_record_bytes", "int", false, "67108864"},
-    {"max_columns", "int", false, "8192"},
 };
 
 static tf_arg_desc text_encode_args[] = {
@@ -1819,7 +1836,7 @@ static tf_op_entry builtin_ops[] = {
         .schema_class = TF_SCHEMA_DATA_DEPENDENT,
         .state_estimate = "O(batch_size * columns)",
         .args = csv_decode_args,
-        .n_args = 20,
+        .n_args = sizeof(csv_decode_args) / sizeof(*csv_decode_args),
         .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_csv_decoder_create,
     },
@@ -1833,7 +1850,7 @@ static tf_op_entry builtin_ops[] = {
         .schema_class = TF_SCHEMA_STABLE,
         .state_estimate = "O(output_chunk)",
         .args = csv_encode_args,
-        .n_args = 2,
+        .n_args = sizeof(csv_encode_args) / sizeof(*csv_encode_args),
         .infer_schema = infer_schema_sink,
         .create_native = (void *(*)(const cJSON *))tf_csv_encoder_create,
     },
@@ -1847,7 +1864,7 @@ static tf_op_entry builtin_ops[] = {
         .schema_class = TF_SCHEMA_DATA_DEPENDENT,
         .state_estimate = "O(batch_size)",
         .args = jsonl_decode_args,
-        .n_args = 3,
+        .n_args = sizeof(jsonl_decode_args) / sizeof(*jsonl_decode_args),
         .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_jsonl_decoder_create,
     },
@@ -1861,7 +1878,7 @@ static tf_op_entry builtin_ops[] = {
         .schema_class = TF_SCHEMA_STABLE,
         .state_estimate = "O(output_chunk)",
         .args = jsonl_encode_args,
-        .n_args = 0,
+        .n_args = sizeof(jsonl_encode_args) / sizeof(*jsonl_encode_args),
         .infer_schema = infer_schema_sink,
         .create_native = (void *(*)(const cJSON *))tf_jsonl_encoder_create,
     },
@@ -1875,7 +1892,7 @@ static tf_op_entry builtin_ops[] = {
         .schema_class = TF_SCHEMA_PARAMETRIC,
         .state_estimate = "O(batch_size)",
         .args = text_decode_args,
-        .n_args = 1,
+        .n_args = sizeof(text_decode_args) / sizeof(*text_decode_args),
         .infer_schema = infer_schema_unknown,
         .create_native = (void *(*)(const cJSON *))tf_text_decoder_create,
     },
@@ -3088,7 +3105,7 @@ static tf_op_entry builtin_ops[] = {
         .schema_class = TF_SCHEMA_STABLE,
         .state_estimate = "O(input_rows)",
         .args = table_encode_args,
-        .n_args = 2,
+        .n_args = sizeof(table_encode_args) / sizeof(*table_encode_args),
         .infer_schema = infer_schema_sink,
         .create_native = (void *(*)(const cJSON *))tf_table_encoder_create,
     },

@@ -301,6 +301,8 @@ The CLI exposes the same lowerer as an explicit compile target. Native streaming
 
 Python `compile_to_sql(..., dialect="duckdb")`, Node `compileToSql(dsl, { dialect: "duckdb" })`, and standalone WASM `compileToSql(dsl, { dialect: "duckdb" })` expose the same boundary; `sqlite` and `postgres` are recognized but rejected, and unknown dialects fail before SQL generation. SQL `frequency` lowering preserves the native `value,count` output shape for explicit columns, including multi-column serialized keys and `\N` null keys; native's no-argument all-column frequency mode is not lowered because the SQL compiler does not know the source schema.
 
+Native `hash` preserves its DJB2-XOR values. It concatenates field bytes and skips nulls, so tuples such as `(ab,c)` and `(a,bc)` can collide. DuckDB uses its own `hash` function on the listed columns or the entire row when no names are given. The all-column form requires DuckDB support for `*COLUMNS(*)` argument expansion. Hash values are engine-specific.
+
 SQL `join`/`semi-join`/`anti-join` lowering preserves full mapped key names for `on=left_col=right_col` instead of truncating generated identifiers. SQL `cast` lowering preserves native `on_error=coerce|null|fail` behavior, numeric `window`/`rolling-*` lowering uses native non-null logical windows instead of plain row frames, and DuckDB result formatting preserves Tranfi-style booleans, nulls, dates, and fractional timestamp strings. Literal `grep` lowering uses typed string `contains()` rather than SQL `LIKE`, so `%`, `_`, and `\` stay literal and non-string columns keep native no-match semantics.
 
 `sample` is native/WASM-only for now: it uses Tranfi's deterministic reservoir algorithm and seed semantics, so SQL rejects it instead of delegating to dialect-specific random sampling. `stats` and its `scan` shorthand are also native/WASM-only until SQL planning can reproduce Tranfi's report schema; SQL rejects them instead of returning dialect-specific summary tables such as DuckDB `SUMMARIZE`.
@@ -743,6 +745,7 @@ All size options must be integers in range; invalid values fail before execution
 | `max_record_bytes` | `0..1073741824` | `67108864` (64 MiB); `0` disables the record limit |
 | `max_error_bytes` | `0..67108864` | Bounds raw previews in diagnostics; available on CSV, JSONL and text |
 | `max_columns` (CSV) | `1..65536` | `8192`; exceeding it fails in **every** CSV mode |
+| `max_columns` (JSONL) | `1..65536` | Default `65536` fields in the initial schema |
 
 Record overflow writes a bounded `csv_record_too_large`,
 `jsonl_record_too_large` or `text_record_too_large` diagnostic, then fails.
@@ -1039,6 +1042,8 @@ This is `memory_class=row_local`, `emit_class=mixed`, native/WASM only, and deli
 `cast ... audit audit_limit=N` emits bounded `value_changed` records for successful type casts and `coercion_failed` records for invalid, trailing-character, out-of-range, non-canonical boolean, unsupported, or invalid-target coercions; records include source/target types, expected type, `on_error`, actual source string when available, before/after values, row number, and resulting row data governed by the shared audit privacy controls.
 
 `cast on_error=coerce` is the compatibility default and preserves legacy fallback values such as `0`, partial numeric parses, or `false` while reporting failures when audit is enabled; `on_error=null` writes null for failed coercions; `on_error=fail` aborts at the first failed coercion. Cast step stats include `coercion_failures`, `coercion_nulled`, and `audit_emitted`. `normalize ... audit audit_limit=N` emits bounded `value_changed` records with method/stat context; before/after, row data, and min/max/mean/stddev stats for redacted or hash-protected columns follow the shared audit privacy controls.
+
+Exact `frequency` groups by typed column values. The displayed `value` uses byte 0x01 between fields and `\N` for null. A literal backslash is doubled and embedded byte 0x01 becomes `\x01`. The retained state includes the lookup index, keys and display strings. SQL groups on the original columns before formatting the result.
 
 These are opt-in audit modes; default execution remains silent, and `normalize` remains blocking/on-flush for exact minmax/zscore normalization. `frequency ... max_values=N overflow=other other=LABEL audit audit_limit=N` emits bounded `category_overflow` records when later novel values are collapsed into the other bucket; records include the source value, bucket label, source row number, configured cap, tracked-value count, and row data governed by the shared audit privacy controls.
 
@@ -1430,7 +1435,14 @@ own `tranfi` commands; they are not copies of the standalone executable.
 The CLI accepts CSV, TSV, JSON Lines (one object per line), and plain text.
 It also writes Markdown tables. Supply `--from FORMAT` or `--to FORMAT` before
 the operation to choose a format. An inline codec also selects the format.
-Conflicting explicit choices produce an error.
+Conflicting explicit choices produce an error. Put global options before
+a shorthand operation. Commas separate list items in `hash order,total`.
+For a column whose name contains a comma, keep the quotes inside the DSL,
+as in `tranfi -q 'hash "city,state"'`.
+
+Use distinct files for input, pipeline, output and `--stats-json`. The CLI
+rejects output aliases including hard links and symlinks. Check the exit
+status for write failures. A failed write may leave partial output.
 
 Recognized input extensions are `.csv`, `.tsv`, `.jsonl`, `.ndjson`, `.txt`,
 and `.log`. For stdin and other extensions, the CLI examines up to 64 KiB
@@ -1441,7 +1453,13 @@ format and delimiter, in that order. The `look` recipe writes a table.
 The `schema` recipe prints column names, and reports on text default to CSV
 so every result column is visible. The converter recipes keep their explicit
 formats. In particular, `csv2json` writes JSON Lines. JSON arrays (`.json`)
-have no codec in this version.
+have no codec in this version. Multiline JSON is unsupported. If a CSV
+header resembles JSON, specify `--from csv`.
+
+`--to jsonl schema` emits one record such as `{"column":"city"}` per name.
+Use `sniff` for profiling. `head 0` preserves a CSV header even with no data
+rows. Streaming decoders can wait for a batch (default 1024 rows) or EOF
+before emitting rows.
 
 Use `-j`, `--target sql`, or the standalone CLI's `--explain` to inspect a
 plan without reading the data. For an executable copy, save the JSON from
@@ -1461,10 +1479,10 @@ tranfi [OPTIONS] OPERATION [ARG ...]
 
 Options:
   --from, --to FORMAT  Choose the input or output codec
-  -f FILE   Read pipeline from file
-  -i FILE   Read input from file instead of stdin
-  -o FILE   Write output to file instead of stdout
-  -j        Compile only, output JSON plan
+  -f, --file FILE   Read pipeline from file
+  -i, --input FILE   Read input from file instead of stdin
+  -o, --output FILE   Write output to file instead of stdout
+  -j, --json        Compile only, output JSON plan
   --explain Explain target/memory/emit/schema/state contract and exit
   --memory max:SIZE
             Set memory cap policy, e.g. max:64MB
@@ -1479,7 +1497,7 @@ Options:
   --fail-on-blocking
             Refuse native execution plans with blocking steps (default)
   -p        Show progress on stderr
-  -q        Quiet mode (suppress stats)
+  -q, --quiet        Quiet mode (suppress stats)
   -v        Show version
   -R        List built-in recipes
 ```
@@ -1675,6 +1693,13 @@ remain explicit (`nulls`, `quoted_nulls`, `trim_ws`). This uses the same C decod
 `csv type_errors=error` rejects nonmissing values that do not fit a frozen column
 type, with the data row and column in the error. The default `type_errors=null`
 retains legacy behavior. `strict=true` separately governs CSV record structure.
+
+JSONL preserves top-level integer literals through signed 64-bit limits.
+Larger finite integer literals become decimal strings. If a batch mixes an
+integer outside the JavaScript safe range with a float in the same column,
+the column becomes strings. Quote IDs to preserve their spelling.
+By default, keys absent from the first record are ignored in later rows.
+Use `jsonl strict_schema=true` to reject unexpected keys.
 
 `jsonl safe_integers=true` emits int64 values outside JavaScript's safe integer
 range as decimal strings. Ordinary numbers and the default JSONL wire format are

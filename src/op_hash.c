@@ -19,7 +19,6 @@ typedef struct {
 
 static int hash_process(tf_step *self, tf_batch *in, tf_batch **out,
                         tf_side_channels *side) {
-    (void)side;
     hash_state *st = self->state;
     *out = NULL;
 
@@ -39,8 +38,17 @@ static int hash_process(tf_step *self, tf_batch *in, tf_batch **out,
         n_keys = st->n_cols;
         col_indices = malloc(n_keys * sizeof(int));
         if (!col_indices) { tf_batch_free(ob); return TF_ERROR; }
-        for (size_t k = 0; k < n_keys; k++)
+        for (size_t k = 0; k < n_keys; k++) {
             col_indices[k] = tf_batch_col_index(in, st->cols[k]);
+            if (col_indices[k] < 0) {
+                char message[256];
+                snprintf(message, sizeof(message), "hash: column '%s' not found", st->cols[k]);
+                free(col_indices);
+                tf_batch_free(ob);
+                if (tf_side_write_error(side, message) != TF_OK) return TF_ERROR;
+                return TF_ERROR;
+            }
+        }
     } else {
         n_keys = in->n_cols;
         col_indices = malloc(n_keys * sizeof(int));
@@ -59,7 +67,7 @@ static int hash_process(tf_step *self, tf_batch *in, tf_batch **out,
         char val_buf[64];
         for (size_t k = 0; k < n_keys; k++) {
             int ci = col_indices[k];
-            if (ci < 0 || tf_batch_is_null(in, r, ci)) continue;
+            if (tf_batch_is_null(in, r, ci)) continue;
             const char *val;
             switch (in->col_types[ci]) {
                 case TF_TYPE_STRING: val = tf_batch_get_string(in, r, ci); break;

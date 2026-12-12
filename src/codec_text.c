@@ -5,8 +5,7 @@
  *   - No type detection, no field parsing — just memchr for newlines.
  *   - Emits batch at batch_size.
  *
- * Encoder: writes _line string + \n per row.
- *   - Fallback: if no _line column, concatenate all string columns with tab.
+ * Encoder: writes _line or tab-separated field values, one row per line.
  */
 
 #include "internal.h"
@@ -400,26 +399,19 @@ static int text_write_string(tf_buffer *out, const char *s) {
 static int text_encode(tf_encoder *self, tf_batch *in, tf_buffer *out) {
     (void)self;
 
-    /* Find _line column index */
-    int line_col = tf_batch_col_index(in, "_line");
-
+    /* Preserve line streams. Tabular output uses the same round-trip conversion
+     * as the other codecs, including dates, timestamps and nulls. */
+    int line = tf_batch_col_index(in, "_line");
+    size_t first = line < 0 ? 0 : (size_t)line;
+    size_t end = line < 0 ? in->n_cols : first + 1;
     for (size_t r = 0; r < in->n_rows; r++) {
-        if (line_col >= 0) {
-            /* Write _line column value */
-            if (!tf_batch_is_null(in, r, (size_t)line_col)) {
-                const char *s = tf_batch_get_string(in, r, (size_t)line_col);
-                if (text_write_string(out, s) != TF_OK) return TF_ERROR;
-            }
-        } else {
-            /* Fallback: concatenate all string columns with tab */
-            for (size_t c = 0; c < in->n_cols; c++) {
-                if (c > 0 && tf_buffer_write(out, (const uint8_t *)"\t", 1) != TF_OK)
-                    return TF_ERROR;
-                if (!tf_batch_is_null(in, r, c) && in->col_types[c] == TF_TYPE_STRING) {
-                    const char *s = tf_batch_get_string(in, r, c);
-                    if (text_write_string(out, s) != TF_OK) return TF_ERROR;
-                }
-            }
+        for (size_t c = first; c < end; c++) {
+            char buffer[64];
+            const char *text;
+            if (c != first && tf_buffer_write_str(out, "\t") != TF_OK) return TF_ERROR;
+            if (tf_batch_format_cell_as_string(in, r, c, TF_CELL_STRING_ROUNDTRIP,
+                                               buffer, sizeof(buffer), &text) != TF_OK ||
+                text_write_string(out, text) != TF_OK) return TF_ERROR;
         }
         if (tf_buffer_write(out, (const uint8_t *)"\n", 1) != TF_OK) return TF_ERROR;
     }

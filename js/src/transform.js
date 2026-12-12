@@ -46,7 +46,7 @@ const NATIVE_PREPARED_METHODS = [
   'transformSafeLimits', 'transformDispose', 'transformRecipeFromJson',
   'transformAnalyzerCreate', 'transformAnalyzerPush', 'transformAnalyzerFinalize',
   'transformPlanImport', 'transformPlanExport', 'transformPlanSchemaJson',
-  'transformPlanRecipeSha256', 'transformApplyCreate', 'transformApplyRun',
+  'transformRecipeSha256', 'transformPlanRecipeSha256', 'transformApplyCreate', 'transformApplyRun',
   'transformApplyRunCSR'
 ]
 
@@ -353,6 +353,12 @@ class TransformRecipe extends OwnedTransform {
     return new TransformRecipe(callNative(
       'transformRecipeFromJson', normalizeRecipeJSON(recipe, effective), normalized
     ))
+  }
+
+  sha256(schema, { limits } = {}) {
+    const normalized = normalizeLimits(limits)
+    const input = normalizeSchema(schema, null, safeTransformLimits(normalized))
+    return callNative('transformRecipeSha256', this._requireOpen(), input, normalized)
   }
 
   analyzer(schema, options = {}) {

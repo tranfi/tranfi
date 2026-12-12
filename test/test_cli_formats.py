@@ -35,7 +35,7 @@ class CliFormats(unittest.TestCase):
                       str(ROOT / 'js/src/cli.js')], {}),
         ]
 
-    def cases(self, argv, data, expected, *, fail=False, destination=None):
+    def cases(self, argv, data, expected, *, fail=False, destination=None, step=None):
         for host, cmd, extra in self.hosts():
             with self.subTest(host=host, args=argv):
                 if destination:
@@ -46,11 +46,142 @@ class CliFormats(unittest.TestCase):
                 if fail:
                     self.assertNotEqual(p.returncode, 0)
                     self.assertIn(expected, p.stderr)
+                    if destination:
+                        self.assertEqual(destination.read_bytes(), b"previous contents")
                 else:
                     self.assertEqual(p.returncode, 0, p.stderr)
                     self.assertEqual(p.stdout, b"" if destination else expected)
                     if destination:
                         self.assertEqual(destination.read_bytes(), expected)
+                if step:
+                    type(self).invocations += 1
+                    plan = subprocess.check_output(cmd + ['-j', *argv], env={**os.environ, **extra}, timeout=10)
+                    actual = json.loads(plan)['steps'][1]
+                    self.assertEqual((actual['op'], actual['args']), step)
+
+    def test_file_identity(self):
+        data = b'id,x\n' + b'1,2\n' * 100000
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / 'data.csv'
+            src.write_bytes(data)
+            alias = Path(d) / 'alias.csv'
+            os.link(src, alias)
+            link = Path(d) / 'link.csv'
+            link.symlink_to(src)
+            recipe = Path(d) / 'plan.tf'
+            recipe.write_text('csv | csv')
+            for args in (['-i', src, '-o', src], ['-i', src, '-o', alias],
+                         ['-i', src, '--stats-json', link], ['-o', src, '--stats-json', alias],
+                         ['-f', recipe, '-o', recipe], ['-f', recipe, '--stats-json', recipe]):
+                for host, cmd, extra in self.hosts():
+                    with self.subTest(host=host, args=args):
+                        src.write_bytes(data)
+                        recipe.write_text('csv | csv')
+                        type(self).invocations += 1
+                        p = subprocess.run(cmd + ['-q', *args] + ([] if '-f' in args else ['csv | csv']),
+                                           input=CSV, capture_output=True, env={**os.environ, **extra}, timeout=10)
+                        self.assertNotEqual(p.returncode, 0)
+                        self.assertIn(b'same file', p.stderr)
+                        self.assertEqual(p.stdout, b'')
+                        self.assertEqual(src.read_bytes(), data)
+                        self.assertEqual(recipe.read_text(), 'csv | csv')
+
+    @unittest.skipUnless(os.name == 'posix', 'uses POSIX file size limits')
+    def test_failed_writes(self):
+        import resource
+        import signal
+
+        def limit_output():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (10, 10))
+
+        with tempfile.TemporaryDirectory() as d:
+            for flag in ('-o', '--stats-json'):
+                for host, cmd, extra in self.hosts():
+                    with self.subTest(host=host, flag=flag):
+                        type(self).invocations += 1
+                        p = subprocess.run(cmd + ['-q', flag, d + '/out', 'csv | csv'],
+                                           input=CSV, capture_output=True, env={**os.environ, **extra},
+                                           timeout=10, preexec_fn=limit_output)
+                        self.assertNotEqual(p.returncode, 0)
+                        self.assertTrue(p.stderr)
+
+    def test_operation_arguments(self):
+        orders = b'order,total\nA,12\nB,30\n'
+        numbers = b'order,total\n1,12\n2,30\n'
+        cols = {'columns': ['order', 'total']}
+        examples = [
+            ('stats', ['count,min,max'], orders, {'stats': ['count', 'min', 'max']},
+             b'column,count,min,max\norder,2,,\ntotal,2,12,30\n'),
+            ('hash', ['order,total'], orders, cols, b'order,total,_hash\nA,12,193445063\nB,30,193450308\n'),
+            ('trim', ['order,total'], b'order,total\n" A ",12\n" B ",30\n', cols, orders),
+            ('frequency', ['order,total'], orders, cols, b'value,count\nA\x0112,1\nB\x0130,1\n'),
+            ('fill-down', ['order,total'], b'order,total\nA,12\n,\n', cols, b'order,total\nA,12\nA,12\n'),
+            ('unpivot', ['order,total'], numbers, cols, b'variable,value\norder,1\ntotal,12\norder,2\ntotal,30\n'),
+            ('normalize', ['order,total', 'minmax'], numbers, dict(cols, method='minmax'), b'order,total\n0,0\n1,1\n'),
+            ('relocate', ['tail', 'before=city,state'], b'"city,state",middle,tail\nParis,2,3\n',
+             {'before': 'city,state', 'columns': ['tail']}, b'tail,"city,state",middle\n3,Paris,2\n'),
+            ('group-agg', ['order,total', 'count:*:n'], orders,
+             {'group_by': ['order', 'total'], 'aggs': [{'column': '*', 'func': 'count', 'name': 'n'}]},
+             b'order,total,n\nA,12,1\nB,30,1\n'),
+        ]
+        for op, args, data, ir, rows in examples:
+            for form in ([op, *args], [' '.join([op, *args])]):
+                self.cases(['--allow-blocking', *form], data, rows, step=(op, ir))
+        self.cases(['hash "order,total"'], b'"order,total",qty\nA,12\n',
+                   b'"order,total",qty,_hash\nA,12,177636\n')
+        self.cases(['select', 'all_of(total,order)'], orders, b'total,order\n12,A\n30,B\n')
+
+    def test_invocation_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / 'out.csv'
+            for args in (['jsonl', '-i', 'missing-orders.csv'], ['jsonl', '-q'], ['csv', 'foo'],
+                         ['csv', 'delimter=;'], ['csv', 'delimiter=::'], ['--allow-blocking', 'table', 'foo'],
+                         ['tsv', 'delimiter=;'], ['csv', 'header=bogus'], ['jsonl', 'safe_integers=oops'],
+                         ['skip', '1', '2'], ['csv | skip 1 2 | csv'], ['stack', 'a.csv', '--tag'],
+                         ['stats', 'count,typo'], ['--allow-blocking=false', 'csv | sort age | csv'],
+                         ['--allow-blocking', 'csv | sort age | csv', '--fail-on-blocking']):
+                self.cases(['-o', str(out), *args], CSV, b'error', fail=True, destination=out)
+            self.cases(['hash', 'missing'], CSV, b'missing', fail=True)
+            src = Path(d) / 'cities.csv'
+            src.write_bytes(CSV)
+            recipe = Path(d) / 'plan.tf'
+            recipe.write_text('head 1')
+            self.cases(['--input', str(src), '--file', str(recipe), '--output', str(out)],
+                       b'', CSV.splitlines(True)[0] + CSV.splitlines(True)[1], destination=out)
+        self.cases(['head\t1', '--quiet'], CSV, b'name,age\nNew York,25\n')
+        self.cases(['csv audit | head 1 | csv'], CSV, b'name,age\nNew York,25\n')
+
+    def test_inference_and_output(self):
+        for data in (b'[ {"a":1},\n{"a":2}]\n', b' [  \n {"a":1}\n]\n', b'{\n "a":1,\n "b":2\n}\n',
+                     b'[true,\nfalse]\n', b'[null,\n1]\n'):
+            self.cases(['head', '1'], data, b'JSON', fail=True)
+        for data in (b'{sku},qty\nA,12\n', b'[sku],qty\nA,12\n'):
+            self.cases(['head', '1'], data, data)
+        for data in (b'x,y\n', b'x,y\n' + b'1,2\n' * 10001, b'{"x":1,"y":2}\n'):
+            self.cases(['--to', 'jsonl', 'schema'], data, b'{"column":"x"}\n{"column":"y"}\n')
+        self.cases(['head', '0'], b'x,y\n', b'x,y\n')
+        self.cases(['--to', 'text'], b'a,b\n1,2\n3,4\n', b'1\t2\n3\t4\n')
+        self.cases(['--from', 'text', 'stats', 'count'], b'hello\nworld\n', b'column,count\n_line,2\n')
+        self.cases(['csv | text'], CSV, b'New York\t25\nParis\t32\n')
+        self.cases(['jsonl | jsonl safe_integers=true'], b'{"id":9007199254740993}\n',
+                   b'{"id":"9007199254740993"}\n')
+
+    def test_integer_roundtrip(self):
+        data = (b'{"s":"a,}","id":9223372036854775807,"k":-9223372036854775808}\n'
+                b'{"k":9007199254740993,"id":9007199254740992,"s":"xyz"}\n')
+        self.cases(['jsonl | jsonl'], data, data.splitlines(True)[0] +
+                   b'{"s":"xyz","id":9007199254740992,"k":9007199254740993}\n')
+        self.cases(['jsonl | jsonl'], b'{"id":9223372036854775808}\n', b'{"id":"9223372036854775808"}\n')
+        self.cases(['jsonl | jsonl'], b'{"id":9007199254740993}\n{"id":1.5}\n',
+                   b'{"id":"9007199254740993"}\n{"id":"1.5"}\n')
+        self.cases(['jsonl strict_schema=true | jsonl'], b'{"x":1}\n{"x":2,"late":3}\n', b'late', fail=True)
+        self.cases(['jsonl max_columns=1 | jsonl'], b'{"a":1,"b":2}\n', b'max_columns', fail=True)
+
+    def test_frequency_identity(self):
+        data = b'a,b\n,bar\n\\N,bar\nx\x01y,z\nx,y\x01z\n'
+        self.cases(['csv | frequency a,b | csv'], data,
+                   b'value,count\n\\N\x01bar,1\n\\\\N\x01bar,1\nx\x01y\\x01z,1\nx\\x01y\x01z,1\n')
 
     def test_arg_and_format_contract(self):
         for data in (CSV, TSV, JSONL):

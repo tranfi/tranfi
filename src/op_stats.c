@@ -804,24 +804,31 @@ static void stats_destroy(tf_step *self) {
     free(self);
 }
 
-static void stats_enable_name(stats_state *st, const char *s) {
+static int stats_enable_name(stats_state *st, const char *s) {
     if (strcmp(s, "count") == 0)              st->want_count = 1;
     else if (strcmp(s, "missing") == 0)       st->want_missing = 1;
     else if (strcmp(s, "complete_rate") == 0) st->want_complete_rate = 1;
     else if (strcmp(s, "sum") == 0)           st->want_sum = 1;
-    else if (strcmp(s, "avg") == 0)           st->want_avg = 1;
+    else if (strcmp(s, "avg") == 0 || !strcmp(s, "mean"))           st->want_avg = 1;
     else if (strcmp(s, "min") == 0)           st->want_min = 1;
     else if (strcmp(s, "max") == 0)           st->want_max = 1;
-    else if (strcmp(s, "var") == 0)           st->want_var = 1;
-    else if (strcmp(s, "stddev") == 0)        st->want_stddev = 1;
+    else if (strcmp(s, "var") == 0 || !strcmp(s, "variance"))           st->want_var = 1;
+    else if (strcmp(s, "stddev") == 0 || !strcmp(s, "sd"))        st->want_stddev = 1;
     else if (strcmp(s, "median") == 0)        st->want_median = 1;
-    else if (strcmp(s, "p25") == 0)           st->want_p25 = 1;
-    else if (strcmp(s, "p75") == 0)           st->want_p75 = 1;
-    else if (strcmp(s, "skewness") == 0)      st->want_skewness = 1;
-    else if (strcmp(s, "kurtosis") == 0)      st->want_kurtosis = 1;
+    else if (strcmp(s, "p25") == 0 || !strcmp(s, "q1"))           st->want_p25 = 1;
+    else if (strcmp(s, "p75") == 0 || !strcmp(s, "q3"))           st->want_p75 = 1;
+    else if (strcmp(s, "skewness") == 0 || !strcmp(s, "skew"))      st->want_skewness = 1;
+    else if (strcmp(s, "kurtosis") == 0 || !strcmp(s, "kurt"))      st->want_kurtosis = 1;
     else if (strcmp(s, "distinct") == 0)      st->want_distinct = 1;
     else if (strcmp(s, "hist") == 0)          st->want_hist = 1;
     else if (strcmp(s, "sample") == 0)        st->want_sample = 1;
+    else return 0;
+    return 1;
+}
+
+int tf_stats_name_valid(const char *name) {
+    stats_state flags = {0};
+    return stats_enable_name(&flags, name);
 }
 
 static void stats_enable_default(stats_state *st) {

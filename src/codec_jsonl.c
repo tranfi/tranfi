@@ -16,6 +16,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <errno.h>
 
 #define DEFAULT_BATCH_SIZE 1024
 #define DEFAULT_MAX_ERROR_BYTES 4096
@@ -70,6 +71,8 @@ typedef struct {
 typedef struct {
     size_t    batch_size;
     jsonl_error_action on_error;
+    int strict_schema;
+    size_t max_columns;
     size_t    max_error_bytes;
     size_t    max_record_bytes;
     size_t    line_number;
@@ -95,6 +98,7 @@ typedef struct {
 } jsonl_decoder_state;
 
 static tf_type json_to_type(const cJSON *val) {
+    if (cJSON_IsRaw(val)) return TF_TYPE_INT64;
     if (cJSON_IsNumber(val)) {
         /* Check if integer */
         double d = val->valuedouble;
@@ -214,8 +218,23 @@ static int jsonl_convert_batch_column(tf_batch *batch, size_t col, tf_type new_t
     return TF_OK;
 }
 
-static int jsonl_widen_column(jsonl_decoder_state *st, size_t col, tf_type incoming) {
-    tf_type widened = widen_type(st->col_types[col], incoming);
+static int jsonl_widen_column(jsonl_decoder_state *st, size_t col, const cJSON *value) {
+    tf_type widened = widen_type(st->col_types[col], json_to_type(value));
+    /* A mixed numeric column can widen to float only if doing so preserves
+     * the integer digits already held in this batch. */
+    if (widened == TF_TYPE_FLOAT64) {
+        if (cJSON_IsRaw(value)) widened = TF_TYPE_STRING;
+        if (st->col_types[col] == TF_TYPE_INT64 && st->batch) {
+            for (size_t r = 0; r < st->batch->n_rows; r++) {
+                if (tf_batch_is_null(st->batch, r, col)) continue;
+                int64_t v = tf_batch_get_int64(st->batch, r, col);
+                if (v > 9007199254740991LL || v < -9007199254740991LL) {
+                    widened = TF_TYPE_STRING;
+                    break;
+                }
+            }
+        }
+    }
     if (widened == st->col_types[col]) return TF_OK;
     if (jsonl_convert_batch_column(st->batch, col, widened) != TF_OK) return TF_ERROR;
     st->col_types[col] = widened;
@@ -490,7 +509,8 @@ static int add_json_row(jsonl_decoder_state *st) {
                     rc = tf_batch_set_bool(st->batch, row, c, cJSON_IsTrue(val));
                     break;
                 case TF_TYPE_INT64:
-                    rc = tf_batch_set_int64(st->batch, row, c, (int64_t)val->valuedouble);
+                    rc = tf_batch_set_int64(st->batch, row, c, cJSON_IsRaw(val)
+                        ? strtoll(val->valuestring, NULL, 10) : (int64_t)val->valuedouble);
                     break;
                 case TF_TYPE_FLOAT64:
                     rc = tf_batch_set_float64(st->batch, row, c, val->valuedouble);
@@ -522,13 +542,19 @@ static int jsonl_space(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-/* cJSON owns structural parsing. Check lexemes it deliberately accepts more
- * loosely, before its C strings can lose embedded NULs. */
-static int jsonl_valid_lexemes(const char *text, size_t n) {
+/* cJSON owns structural parsing. Check the original bytes for invalid lexemes
+ * and retain the digits of integer fields beyond exact binary64 precision.
+ * Top-level commas advance in member order, including duplicate keys. */
+static int jsonl_valid_lexemes(const char *text, size_t n, cJSON *obj) {
     const unsigned char *s = (const unsigned char *)text;
+    cJSON *field = obj->child;
+    size_t depth = 0;
     for (size_t i = 0; i < n;) {
         unsigned char c = s[i++];
-        if (c == '"') {
+        if (c == '[' || c == '{') depth++;
+        else if (c == ']' || c == '}') depth--;
+        else if (c == ',' && depth == 1 && field) field = field->next;
+        else if (c == '"') {
             int closed = 0;
             while (i < n) {
                 c = s[i++];
@@ -568,12 +594,14 @@ static int jsonl_valid_lexemes(const char *text, size_t n) {
             if (!closed) return 0;
         } else if (c == '-' || (c >= '0' && c <= '9')) {
             i--;
+            size_t begin = i;
             if (s[i] == '-' && ++i == n) return 0;
             if (s[i] == '0') i++;
             else {
                 if (s[i] < '1' || s[i] > '9') return 0;
                 do { i++; } while (i < n && s[i] >= '0' && s[i] <= '9');
             }
+            size_t integer_end = i;
             if (i < n && s[i] == '.') {
                 i++;
                 size_t start = i;
@@ -589,6 +617,19 @@ static int jsonl_valid_lexemes(const char *text, size_t n) {
             }
             if (i < n && !jsonl_space(s[i]) && s[i] != ',' && s[i] != ']' && s[i] != '}')
                 return 0;
+            if (depth == 1 && integer_end == i && cJSON_IsNumber(field) &&
+                fabs(field->valuedouble) >= 9007199254740992.0) {
+                char *digits = cJSON_malloc(i - begin + 1);
+                if (!digits) return -1;
+                memcpy(digits, s + begin, i - begin);
+                digits[i - begin] = '\0';
+                errno = 0;
+                (void)strtoll(digits, NULL, 10);
+                /* Raw stores exact int64 text until the typed setter. Values
+                 * beyond int64 use the string path without rounding. */
+                field->type = errno == ERANGE ? cJSON_String : cJSON_Raw;
+                field->valuestring = digits;
+            }
         } else if (c >= 0x80 || (c < 0x20 && !jsonl_space(c))) return 0;
     }
     return 1;
@@ -612,8 +653,6 @@ static int process_jsonl_line(jsonl_decoder_state *st, const char *line, size_t 
     /* Skip empty lines */
     if (len == 0) return TF_OK;
 
-    if (!jsonl_valid_lexemes(line, len))
-        return handle_jsonl_malformed(st, line, len, line_no, "invalid JSON", side);
     const char *end = NULL;
     cJSON *obj = cJSON_ParseWithLengthOpts(line, len, &end, 0);
     if (!obj && cJSON_ParseHadAllocationFailure()) {
@@ -630,16 +669,27 @@ static int process_jsonl_line(jsonl_decoder_state *st, const char *line, size_t 
         return handle_jsonl_malformed(st, line, len, line_no, reason, side);
     }
 
+    int valid = jsonl_valid_lexemes(line, len, obj);
+    if (valid <= 0) {
+        cJSON_Delete(obj);
+        if (valid < 0) return TF_ERROR;
+        return handle_jsonl_malformed(st, line, len, line_no, "invalid JSON", side);
+    }
     if (!st->schema_ready) {
         /* Discover schema from first object */
         int n = cJSON_GetArraySize(obj);
         if (n < 0) { cJSON_Delete(obj); return TF_ERROR; }
+        if (!n) {
+            tf_set_last_error("jsonl: cannot establish columns from an empty first object");
+            cJSON_Delete(obj);
+            return TF_ERROR;
+        }
         size_t n_cols = (size_t)n;
-        if (n_cols > TF_MAX_COLUMNS) {
+        if (n_cols > st->max_columns) {
             char err[256];
             snprintf(err, sizeof(err),
                      "jsonl schema exceeds max_columns: max %zu columns, observed %zu",
-                     TF_MAX_COLUMNS, n_cols);
+                     st->max_columns, n_cols);
             tf_set_last_error(err);
             cJSON_Delete(obj);
             return TF_ERROR;
@@ -692,10 +742,17 @@ static int process_jsonl_line(jsonl_decoder_state *st, const char *line, size_t 
     cJSON_ArrayForEach(item, obj) {
         if (!item->string) continue;
         size_t c = jsonl_find_column(st, item->string);
-        if (c == st->n_cols) continue;
+        if (c == st->n_cols) {
+            if (!st->strict_schema) continue;
+            char msg[256];
+            snprintf(msg, sizeof(msg), "jsonl: unexpected field '%s' on line %zu", item->string, line_no);
+            tf_set_last_error(msg);
+            cJSON_Delete(obj);
+            return TF_ERROR;
+        }
         /* cJSON lookup historically selects the first duplicate value. */
         if (!st->values[c]) st->values[c] = item;
-        if (jsonl_widen_column(st, c, json_to_type(item)) != TF_OK) {
+        if (jsonl_widen_column(st, c, item) != TF_OK) {
             cJSON_Delete(obj);
             return TF_ERROR;
         }
@@ -704,7 +761,7 @@ static int process_jsonl_line(jsonl_decoder_state *st, const char *line, size_t 
         cJSON *value = st->values[st->aliases[c]];
         /* Duplicate schema names also receive that first value; ensure its
          * numeric range is representable before a typed setter casts it. */
-        if (value && jsonl_widen_column(st, c, json_to_type(value)) != TF_OK) {
+        if (value && jsonl_widen_column(st, c, value) != TF_OK) {
             cJSON_Delete(obj);
             return TF_ERROR;
         }
@@ -824,6 +881,7 @@ tf_decoder *tf_jsonl_decoder_create(const cJSON *args) {
 
     st->batch_size = DEFAULT_BATCH_SIZE;
     st->on_error = JSONL_ERROR_SKIP;
+    st->max_columns = TF_MAX_COLUMNS;
     st->max_error_bytes = DEFAULT_MAX_ERROR_BYTES;
     st->max_record_bytes = DEFAULT_MAX_RECORD_BYTES;
     if (args) {
@@ -831,6 +889,14 @@ tf_decoder *tf_jsonl_decoder_create(const cJSON *args) {
         int has_batch_size = tf_json_get_size_arg(args, "batch_size", 1, TF_MAX_BATCH_ROWS, &parsed_size, "jsonl");
         if (has_batch_size < 0) { free(st); return NULL; }
         if (has_batch_size > 0) st->batch_size = parsed_size;
+        int has_max_columns = tf_json_get_size_arg(args, "max_columns", 1, TF_MAX_COLUMNS, &parsed_size, "jsonl");
+        if (has_max_columns < 0) { free(st); return NULL; }
+        if (has_max_columns > 0) st->max_columns = parsed_size;
+        cJSON *strict = cJSON_GetObjectItemCaseSensitive(args, "strict_schema");
+        if (strict && !cJSON_IsBool(strict)) {
+            tf_set_last_error("jsonl: strict_schema must be boolean"); free(st); return NULL;
+        }
+        st->strict_schema = cJSON_IsTrue(strict);
         cJSON *on_error = cJSON_GetObjectItemCaseSensitive(args, "on_error");
         if (cJSON_IsString(on_error)) {
             if (!parse_jsonl_error_action(on_error->valuestring, &st->on_error)) {
@@ -868,6 +934,8 @@ typedef struct {
     size_t *key_prefix_lens;
     size_t  n_cols;
     int safe_integers;
+    int column_names;
+    int names_written;
 } jsonl_encoder_state;
 
 static int jsonl_write_hex_escape(tf_buffer *out, unsigned char ch) {
@@ -1000,6 +1068,16 @@ static int jsonl_encoder_ensure_cache(jsonl_encoder_state *st, const tf_batch *i
 
 static int jsonl_encode(tf_encoder *self, tf_batch *in, tf_buffer *out) {
     jsonl_encoder_state *st = self->state;
+    if (st->column_names) {
+        if (st->names_written) return TF_OK;
+        for (size_t c = 0; c < in->n_cols; ++c) {
+            if (tf_buffer_write_str(out, "{\"column\":") != TF_OK ||
+                jsonl_write_escaped_string(out, in->col_names[c]) != TF_OK ||
+                tf_buffer_write_str(out, "}\n") != TF_OK) return TF_ERROR;
+        }
+        st->names_written = 1;
+        return TF_OK;
+    }
     if (jsonl_encoder_ensure_cache(st, in) != TF_OK) return TF_ERROR;
     char numbuf[64];
 #define JSONL_WRITE(expr) do { if ((expr) != TF_OK) return TF_ERROR; } while (0)
@@ -1088,6 +1166,7 @@ tf_encoder *tf_jsonl_encoder_create(const cJSON *args) {
         tf_set_last_error("jsonl: safe_integers must be boolean"); free(st); return NULL;
     }
     st->safe_integers = cJSON_IsTrue(safe);
+    st->column_names = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(args, "column_names"));
     tf_encoder *enc = malloc(sizeof(tf_encoder));
     if (!enc) {
         free(st);

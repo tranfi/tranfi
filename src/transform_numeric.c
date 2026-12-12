@@ -1432,8 +1432,9 @@ static tf_transform_code finalize_numeric_column(
         if (!tf_transform_double_is_finite(scale) || scale < 0.0)
             return tf_transform_set_error(error, TF_TRANSFORM_NUMERIC_DOMAIN,
                 "robust scale became nonfinite");
-        /* Zero is a frozen constant column, including on unseen inputs. */
-        state->scale = scale == 0.0 ? 0.0 : scale + 1e-30;
+        /* Adding an absolute epsilon changes nonconstant results when the
+         * measurement unit changes. Apply already handles a zero divisor. */
+        state->scale = scale;
         return TF_TRANSFORM_OK;
     }
     if (recipe->normalize == TF_TRANSFORM_NORMALIZE_MINMAX) {

@@ -710,6 +710,18 @@ class TransformRecipe(_OwnedHandle):
         return _adopt_transferred_handle(
             handle, 'tf_transform_recipe_destroy', cls)
 
+    def sha256(self, schema, *, limits=None):
+        """Hash this recipe and input schema without fitting a plan."""
+        effective_limits = _resolved_limits(limits)
+        owner = _SchemaOwner(schema, effective_limits, None)
+        fingerprint = (ctypes.c_uint8 * 65)()
+        error = ctypes.c_void_p()
+        code = _ffi._load_lib().tf_transform_recipe_sha256(
+            self._require_open(), ctypes.byref(owner.view),
+            _limits_pointer(effective_limits), fingerprint, ctypes.byref(error))
+        _check(code, error)
+        return bytes(fingerprint[:64]).decode('ascii')
+
     def analyzer(self, schema, *, limits=None, cancel_token=None):
         effective_limits = _resolved_limits(limits)
         runtime, runtime_pointer = _runtime(

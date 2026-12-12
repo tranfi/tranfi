@@ -333,6 +333,7 @@ async function main() {
         new TextDecoder().decode(plan.schemaJSON('input')),
         `[{"dtype":"${inputDtype}","id":"x0","name":"x0"}]`
       )
+      assert.equal(recipe.sha256(inputSchema), plan.recipeSha256())
       assert.match(plan.recipeSha256(), /^[0-9a-f]{64}$/)
       if (item.recipe === 'numeric_none_none' && inputDtype === 'float64') {
         assert.equal(

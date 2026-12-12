@@ -25,6 +25,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
@@ -57,10 +59,10 @@ static void usage(const char *prog) {
         "\n"
         "Options:\n"
         "  --from FORMAT, --to FORMAT  Input/output: csv, tsv, jsonl, text (table output only)\n"
-        "  -f FILE   Read pipeline from file instead of argument\n"
-        "  -i FILE   Read input from file instead of stdin\n"
-        "  -o FILE   Write output to file instead of stdout\n"
-        "  -j        Output plan as JSON (compile only, don't execute)\n"
+        "  -f, --file FILE   Read pipeline from file instead of argument\n"
+        "  -i, --input FILE   Read input from file instead of stdin\n"
+        "  -o, --output FILE   Write output to file instead of stdout\n"
+        "  -j, --json        Output plan as JSON (compile only, don't execute)\n"
         "  --target NAME      Compile target: native, json, or sql\n"
         "  --dialect NAME     SQL dialect for --target sql (duckdb; sqlite/postgres planned)\n"
         "  --explain Output target/memory/emit/schema/state execution plan and exit\n"
@@ -71,7 +73,7 @@ static void usage(const char *prog) {
         "  --allow-blocking   Explicitly permit full-input native blocking steps\n"
         "  --fail-on-blocking  Refuse native execution plans with blocking steps (default)\n"
         "  -p, --progress  Show progress on stderr\n"
-        "  -q        Quiet mode (suppress stats on stderr)\n"
+        "  -q, --quiet        Quiet mode (suppress stats on stderr)\n"
         "  --raw     Force raw CSV stats output (disable report formatting)\n"
         "  -v        Show version\n"
         "  -R, --recipes  List built-in recipes\n"
@@ -306,13 +308,39 @@ static int cli_report_buffer_append(char **buf, size_t *len, size_t *cap,
     return 0;
 }
 
-static void cli_disable_report_buffer(FILE *fout, char **buf, size_t *len, size_t *cap) {
-    if (!buf || !len || !cap) return;
-    if (fout && *buf && *len > 0) fwrite(*buf, 1, *len, fout);
-    free(*buf);
-    *buf = NULL;
-    *len = 0;
-    *cap = 0;
+/* Open both destinations without truncation. Once open, aliases also resolve
+ * for previously absent files, including those reached via symlinked parents. */
+static FILE *open_destination(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT, 0666);
+    if (fd < 0) return NULL;
+    FILE *stream = fdopen(fd, "wb");
+    if (!stream) close(fd);
+    return stream;
+}
+
+static int prepare_destinations(FILE *in, const char *recipe, FILE *out, FILE *stats) {
+    struct stat files[4];
+    if (fstat(fileno(in), &files[0]) || (recipe && stat(recipe, &files[1])) ||
+        fstat(fileno(out), &files[2]) || (stats && fstat(fileno(stats), &files[3]))) {
+        perror("checking CLI files");
+        return -1;
+    }
+    for (int i = 2; i < (stats ? 4 : 3); i++) {
+        if (!S_ISREG(files[i].st_mode)) continue;
+        for (int j = 0; j < i; j++) {
+            if (j == 1 && !recipe) continue;
+            if (files[i].st_dev == files[j].st_dev && files[i].st_ino == files[j].st_ino) {
+                fprintf(stderr, "error: CLI output and another stream refer to the same file\n");
+                return -1;
+            }
+        }
+    }
+    if ((out != stdout && S_ISREG(files[2].st_mode) && ftruncate(fileno(out), 0)) ||
+        (stats && stats != stderr && S_ISREG(files[3].st_mode) && ftruncate(fileno(stats), 0))) {
+        perror("truncating CLI output");
+        return -1;
+    }
+    return 0;
 }
 
 static int cli_is_bare_dsl_token(const char *s) {
@@ -739,7 +767,8 @@ static int trailing_cli_option(const char *arg) {
         return 0;
     if (arg[1] && !arg[2])
         return strchr("hvRjqpfio", arg[1]) != NULL;
-    const char *names[] = {"--help",           "--version",
+    const char *names[] = {"--quiet", "--json", "--file", "--input", "--output",
+                           "--help",           "--version",
                            "--recipes",        "--explain",
                            "--allow-blocking", "--fail-on-blocking",
                            "--memory",         "--spill-dir",
@@ -776,7 +805,7 @@ int main(int argc, char **argv) {
         if (argv[argi][0] != '-') {
             /* A complete pipeline or recipe historically accepts trailing global flags. */
             if (single || argi + 1 >= argc || !trailing_cli_option(argv[argi + 1]) ||
-                (!strpbrk(argv[argi], "| {") && !tf_recipe_find_dsl(argv[argi])))
+                (!strpbrk(argv[argi], "|{ \t\r\n\v\f") && !tf_recipe_find_dsl(argv[argi])))
                 break;
             single = argv[argi++];
             continue;
@@ -815,7 +844,7 @@ int main(int argc, char **argv) {
                 printf("\n");
             }
             return 0;
-        } else if (strcmp(opt, "-j") == 0) {
+        } else if (strcmp(opt, "-j") == 0 || !strcmp(opt, "--json")) {
             json_mode = 1;
             sql_mode = 0;
         } else if (strcmp(opt, "--target") == 0 || strncmp(opt, "--target=", 9) == 0) {
@@ -916,7 +945,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "error: %s\n", err);
                 return 1;
             }
-        } else if (strcmp(opt, "-q") == 0) {
+        } else if (strcmp(opt, "-q") == 0 || !strcmp(opt, "--quiet")) {
             quiet = 1;
         } else if (strcmp(opt, "-p") == 0 || strcmp(opt, "--progress") == 0) {
             progress = 1;
@@ -937,27 +966,19 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "error: --stats-json requires a non-empty file path, or - for stderr\n");
                 return 1;
             }
-        } else if (strcmp(opt, "-f") == 0) {
-            argi++;
-            if (argi >= argc) {
-                fprintf(stderr, "error: -f requires a file argument\n");
+        } else if (!strcmp(opt, "-f") || !strcmp(opt, "--file") || !strncmp(opt, "--file=", 7) ||
+                   !strcmp(opt, "-i") || !strcmp(opt, "--input") || !strncmp(opt, "--input=", 8) ||
+                   !strcmp(opt, "-o") || !strcmp(opt, "--output") || !strncmp(opt, "--output=", 9)) {
+            char flag = opt[1] == '-' ? opt[2] : opt[1];
+            const char *eq = strchr(opt, '=');
+            const char *path = eq ? eq + 1 : ++argi < argc ? argv[argi] : NULL;
+            if (!path || !*path || !strncmp(path, "--", 2)) {
+                fprintf(stderr, "error: %s requires a file argument\n", opt);
                 return 1;
             }
-            pipeline_file = argv[argi];
-        } else if (strcmp(opt, "-i") == 0) {
-            argi++;
-            if (argi >= argc) {
-                fprintf(stderr, "error: -i requires a file argument\n");
-                return 1;
-            }
-            input_file = argv[argi];
-        } else if (strcmp(opt, "-o") == 0) {
-            argi++;
-            if (argi >= argc) {
-                fprintf(stderr, "error: -o requires a file argument\n");
-                return 1;
-            }
-            output_file = argv[argi];
+            if (flag == 'f') pipeline_file = path;
+            else if (flag == 'i') input_file = path;
+            else output_file = path;
         } else {
             fprintf(stderr, "error: unknown option '%s'\n", opt);
             return 1;
@@ -1154,7 +1175,7 @@ int main(int argc, char **argv) {
     }
 
     if (output_file) {
-        fout = fopen(output_file, "wb");
+        fout = open_destination(output_file);
         if (!fout) {
             fprintf(stderr, "error: cannot open output file '%s'\n", output_file);
             if (fin != stdin) fclose(fin);
@@ -1167,7 +1188,7 @@ int main(int argc, char **argv) {
         if (strcmp(stats_json_file, "-") == 0) {
             fstats = stderr;
         } else {
-            fstats = fopen(stats_json_file, "wb");
+            fstats = open_destination(stats_json_file);
             if (!fstats) {
                 fprintf(stderr, "error: cannot open stats JSON file '%s'\n", stats_json_file);
                 if (fin != stdin) fclose(fin);
@@ -1177,6 +1198,14 @@ int main(int argc, char **argv) {
             }
             close_stats = 1;
         }
+    }
+
+    if (prepare_destinations(fin, pipeline_file, fout, fstats) != 0) {
+        if (fin != stdin) fclose(fin);
+        if (fout != stdout) fclose(fout);
+        if (close_stats) fclose(fstats);
+        tf_pipeline_free(p);
+        return 1;
     }
 
     /* Decide whether to buffer output for report formatting.
@@ -1208,60 +1237,41 @@ int main(int argc, char **argv) {
         try_report = 0;
     }
 
+    int status = 1;
+    uint8_t pull_buf[PULL_BUF_SIZE];
+    size_t n;
     for (;;) {
         if (sampled) {
             nread = sampled;
             sampled = 0;
         } else {
-            ssize_t n = read(fileno(fin), read_buf, sizeof(read_buf));
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n < 0) {
+            ssize_t bytes = read(fileno(fin), read_buf, sizeof(read_buf));
+            if (bytes < 0 && errno == EINTR) continue;
+            if (bytes < 0) {
                 perror("read");
-                tf_pipeline_free(p);
-                free(out_buf);
-                return 1;
+                goto cleanup;
             }
-            if (!n)
-                break;
-            nread = (size_t)n;
+            nread = (size_t)bytes;
         }
-        if (tf_pipeline_push(p, read_buf, nread) != TF_OK) {
-            fprintf(stderr, "error: %s\n",
-                    tf_pipeline_error(p) ? tf_pipeline_error(p) : "push failed");
-            free(out_buf);
-            if (fin != stdin) fclose(fin);
-            if (fout != stdout) fclose(fout);
-            if (close_stats && fstats) fclose(fstats);
-            tf_pipeline_free(p);
-            return 1;
+        int rc = nread ? tf_pipeline_push(p, read_buf, nread) : tf_pipeline_finish(p);
+        if (rc != TF_OK) {
+            fprintf(stderr, "error: %s\n", tf_pipeline_error(p) ? tf_pipeline_error(p) :
+                    (nread ? "push failed" : "finish failed"));
+            goto cleanup;
         }
-
         total_bytes += nread;
-
-        /* Pull any available output immediately (streaming) */
-        uint8_t pull_buf[PULL_BUF_SIZE];
-        size_t n;
+        /* Finish can emit a final batch. Use the same checked drain as push. */
         while ((n = tf_pipeline_pull(p, TF_CHAN_MAIN, pull_buf, sizeof(pull_buf))) > 0) {
-            if (try_report && out_buf) {
-                if (cli_report_buffer_append(&out_buf, &out_len, &out_cap, pull_buf, n) != 0) {
-                    cli_disable_report_buffer(fout, &out_buf, &out_len, &out_cap);
-                    fwrite(pull_buf, 1, n, fout);
-                    try_report = 0;
-                }
-            } else {
-                fwrite(pull_buf, 1, n, fout);
+            if (try_report) {
+                if (!cli_report_buffer_append(&out_buf, &out_len, &out_cap, pull_buf, n))
+                    continue;
+                if (fwrite(out_buf, 1, out_len, fout) != out_len) goto write_error;
+                try_report = 0;
             }
+            if (fwrite(pull_buf, 1, n, fout) != n) goto write_error;
         }
-
-        if (fout == stdout && !try_report && fflush(fout) != 0) {
-            perror("write");
-            tf_pipeline_free(p);
-            free(out_buf);
-            return 1;
-        }
-
-        /* Show progress */
+        if (!nread) break;
+        if (fout == stdout && !try_report && fflush(fout)) goto write_error;
         if (progress) {
             char bytes_str[32];
             format_bytes(total_bytes, bytes_str, sizeof(bytes_str));
@@ -1269,45 +1279,15 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Finish */
-    if (tf_pipeline_finish(p) != TF_OK) {
-        fprintf(stderr, "error: %s\n",
-                tf_pipeline_error(p) ? tf_pipeline_error(p) : "finish failed");
-        free(out_buf);
-        if (fin != stdin) fclose(fin);
-        if (fout != stdout) fclose(fout);
-        if (close_stats && fstats) fclose(fstats);
-        tf_pipeline_free(p);
-        return 1;
-    }
-
-    /* Pull remaining output */
-    uint8_t pull_buf[PULL_BUF_SIZE];
-    size_t n;
-    while ((n = tf_pipeline_pull(p, TF_CHAN_MAIN, pull_buf, sizeof(pull_buf))) > 0) {
-        if (try_report && out_buf) {
-            if (cli_report_buffer_append(&out_buf, &out_len, &out_cap, pull_buf, n) != 0) {
-                cli_disable_report_buffer(fout, &out_buf, &out_len, &out_cap);
-                fwrite(pull_buf, 1, n, fout);
-                try_report = 0;
-            }
-        } else {
-            fwrite(pull_buf, 1, n, fout);
-        }
-    }
-
     /* Try report formatting, fall back to raw */
     if (try_report && out_buf && out_len > 0) {
         char *report = tf_report_format(out_buf, out_len, 1);
-        if (report) {
-            fwrite(report, 1, strlen(report), fout);
-            free(report);
-        } else {
-            fwrite(out_buf, 1, out_len, fout);
-        }
+        size_t length = report ? strlen(report) : out_len;
+        size_t written = fwrite(report ? report : out_buf, 1, length, fout);
+        free(report);
+        if (written != length) goto write_error;
     }
-    free(out_buf);
-    fflush(fout);
+    if (fflush(fout) || ferror(fout)) goto write_error;
 
     if (progress) {
         char bytes_str[32];
@@ -1315,24 +1295,32 @@ int main(int argc, char **argv) {
         fprintf(stderr, "\r%s processed (done)\n", bytes_str);
     }
 
-    /* Pull errors to stderr */
     while ((n = tf_pipeline_pull(p, TF_CHAN_ERRORS, pull_buf, sizeof(pull_buf))) > 0) {
-        fwrite(pull_buf, 1, n, stderr);
+        if (fwrite(pull_buf, 1, n, stderr) != n) goto write_error;
     }
-
-    /* Pull stats to the requested machine-readable path, or stderr unless quiet. */
-    FILE *stats_out = stats_json_file ? fstats : (!quiet ? stderr : NULL);
+    FILE *stats_out = fstats ? fstats : (!quiet ? stderr : NULL);
     if (stats_out) {
         while ((n = tf_pipeline_pull(p, TF_CHAN_STATS, pull_buf, sizeof(pull_buf))) > 0) {
-            fwrite(pull_buf, 1, n, stats_out);
+            if (fwrite(pull_buf, 1, n, stats_out) != n) goto write_error;
         }
-        fflush(stats_out);
+        if (fflush(stats_out) || ferror(stats_out)) goto write_error;
     }
+    status = 0;
+    goto cleanup;
 
-    /* Cleanup */
+write_error:
+    perror("write");
+cleanup:
+    free(out_buf);
     if (fin != stdin) fclose(fin);
-    if (fout != stdout) fclose(fout);
-    if (close_stats && fstats) fclose(fstats);
+    if (fout != stdout && fclose(fout)) {
+        perror("closing output");
+        status = 1;
+    }
+    if (close_stats && fclose(fstats)) {
+        perror("closing stats");
+        status = 1;
+    }
     tf_pipeline_free(p);
-    return 0;
+    return status;
 }

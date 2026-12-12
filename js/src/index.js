@@ -80,8 +80,10 @@ const codec = {
     return { op: 'codec.csv.encode', args }
   },
 
-  jsonl({ batchSize = 1024, onError = 'skip', maxErrorBytes = 4096, maxRecordBytes = 64 * 1024 * 1024 } = {}) {
+  jsonl({ batchSize = 1024, onError = 'skip', maxErrorBytes = 4096, maxRecordBytes = 64 * 1024 * 1024, strictSchema = false, maxColumns } = {}) {
     const args = {}
+    if (strictSchema !== false) args.strict_schema = strictSchema
+    if (maxColumns !== undefined) args.max_columns = maxColumns
     if (batchSize !== 1024) args.batch_size = batchSize
     if (onError !== 'skip') args.on_error = onError
     if (maxErrorBytes !== 4096) args.max_error_bytes = Number(maxErrorBytes)

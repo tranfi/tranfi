@@ -2159,6 +2159,17 @@ tf_transform_code tf_transform_schema_json_preflight(
     return check_build_budget(&budget, limits, 1, 1, error);
 }
 
+static int fingerprint_budget(tf_json_build_budget *budget,
+                              const tf_transform_recipe *recipe,
+                              const tf_transform_schema *schema) {
+    return build_budget_object(budget, 3)
+        && build_budget_child(budget, "inputSchema")
+        && build_budget_schema(schema, budget)
+        && build_budget_primitive(budget, "policyVersion")
+        && build_budget_child(budget, "recipe")
+        && build_budget_recipe(recipe, budget);
+}
+
 tf_transform_code tf_transform_plan_json_preflight(
     const tf_transform_plan *plan, const tf_transform_limits_v1 *limits,
     tf_transform_error **error) {
@@ -2203,12 +2214,7 @@ tf_transform_code tf_transform_plan_json_preflight(
                 "plan categories exceed configured limits");
         total_categories += count;
     }
-    if (!build_budget_object(&fingerprint, 3)
-        || !build_budget_child(&fingerprint, "inputSchema")
-        || !build_budget_schema(&plan->input_schema, &fingerprint)
-        || !build_budget_primitive(&fingerprint, "policyVersion")
-        || !build_budget_child(&fingerprint, "recipe")
-        || !build_budget_recipe(plan->recipe, &fingerprint)) goto overflow;
+    if (!fingerprint_budget(&fingerprint, plan->recipe, &plan->input_schema)) goto overflow;
     if (!build_budget_object(&plan_json, 7)
         || !build_budget_string_property(&plan_json, "format", 21)
         || !build_budget_child(&plan_json, "inputSchema")
@@ -2476,8 +2482,9 @@ static void digest_hex(const uint8_t digest[32], char out[65]) {
     out[64] = '\0';
 }
 
-tf_transform_code tf_transform_plan_recipe_fingerprint(
-    const tf_transform_plan *plan, const tf_transform_limits_v1 *limits,
+static tf_transform_code recipe_fingerprint(
+    const tf_transform_recipe *recipe, const tf_transform_schema *input,
+    const tf_transform_limits_v1 *limits,
     char out[65], tf_transform_error **error) {
     cJSON *object = NULL;
     cJSON *schema = NULL;
@@ -2486,14 +2493,14 @@ tf_transform_code tf_transform_plan_recipe_fingerprint(
     size_t canonical_len = 0;
     uint8_t digest[32];
     tf_transform_code code;
-    if (!plan || !limits || !out) return tf_transform_set_error(
+    if (!recipe || !input || !limits || !out) return tf_transform_set_error(
         error, TF_TRANSFORM_INVALID_ARGUMENT,
         "recipe fingerprint argument is null");
     object = cJSON_CreateObject();
     if (!object) return tf_transform_set_error(
         error, TF_TRANSFORM_ALLOCATION, "recipe fingerprint allocation failed");
-    schema = tf_transform_schema_to_json(&plan->input_schema);
-    recipe_json = tf_transform_recipe_to_json(plan->recipe);
+    schema = tf_transform_schema_to_json(input);
+    recipe_json = tf_transform_recipe_to_json(recipe);
     if (!schema || !recipe_json
         || !transfer_item(object, "inputSchema", &schema)) goto allocation_failed;
     if (!add_item(object, "policyVersion", json_number(1))
@@ -2513,6 +2520,44 @@ allocation_failed:
     code = tf_transform_set_error(
         error, TF_TRANSFORM_ALLOCATION, "recipe fingerprint JSON failed");
     goto done;
+}
+
+tf_transform_code tf_transform_plan_recipe_fingerprint(
+    const tf_transform_plan *plan, const tf_transform_limits_v1 *limits,
+    char out[65], tf_transform_error **error) {
+    return recipe_fingerprint(plan->recipe, &plan->input_schema, limits, out, error);
+}
+
+tf_transform_code tf_transform_recipe_sha256(
+    const tf_transform_recipe *recipe, const tf_schema_view_v1 *input_schema,
+    const tf_transform_limits_v1 *limits,
+    uint8_t out_hex[65], tf_transform_error **error) {
+    tf_transform_limits_v1 copied;
+    tf_transform_schema schema = {0};
+    tf_json_build_budget budget = {0};
+    tf_transform_code code;
+    tf_transform_clear_error(error);
+    if (out_hex) memset(out_hex, 0, 65);
+    if (!recipe || !input_schema || !out_hex)
+        return tf_transform_set_error(error, TF_TRANSFORM_INVALID_ARGUMENT,
+                                      "recipe SHA-256 argument is null");
+    code = tf_transform_copy_limits(limits, &copied, error);
+    if (code != TF_TRANSFORM_OK) return code;
+    code = tf_transform_schema_copy(input_schema, &copied, &schema, error);
+    if (code != TF_TRANSFORM_OK) return code;
+    if (schema.field_count != recipe->column_count)
+        code = tf_transform_set_error(error, TF_TRANSFORM_SCHEMA_MISMATCH,
+                                      "recipe columns do not match the input schema");
+    else if (schema.field_count > copied.max_steps ||
+             !fingerprint_budget(&budget, recipe, &schema))
+        code = tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT,
+                                      "recipe fingerprint exceeds configured limits");
+    else
+        code = check_build_budget(&budget, &copied, 1, 1, error);
+    if (code == TF_TRANSFORM_OK)
+        code = recipe_fingerprint(recipe, &schema, &copied, (char *)out_hex, error);
+    tf_transform_schema_clear(&schema);
+    return code;
 }
 
 static tf_transform_code imported_recipe_fingerprint(

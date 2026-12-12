@@ -4340,7 +4340,8 @@ await test('compileToSql frequency emits native-shaped value key', async () => {
   const sql = await compileToSql('csv | frequency a,b | csv')
   assert(sql.includes('AS "value"'), 'frequency SQL should project a native-shaped value column')
   assert(sql.includes('chr(1)'), 'multi-column frequency SQL should use the native key separator')
-  assert(sql.includes('GROUP BY "value"'), 'frequency SQL should group on the serialized value key')
+  assert(sql.includes('GROUP BY "a", "b"'), 'frequency SQL should group on the original columns')
+  assert(sql.includes("chr(92)||'x01'"), 'embedded separators must remain distinct from column boundaries')
 })
 
 await test('compileToSql rejects frequency without explicit columns', async () => {

@@ -205,6 +205,7 @@ def test_semantic_vectors_chunk_plan_and_apply_parity(case):
                     assert plan.schema_json('input') == (
                         ('[{"dtype":"' + input_dtype
                          + '","id":"x0","name":"x0"}]').encode())
+                    assert recipe.sha256(input_schema) == plan.recipe_sha256()
                     assert len(plan.recipe_sha256()) == 64
                     assert all(c in '0123456789abcdef'
                                for c in plan.recipe_sha256())
@@ -1250,6 +1251,32 @@ def test_fixed_dictionary_rejects_conflicting_contracts(mutation):
     assert error.value.code == 101
 
 
+def test_recipe_fingerprint_before_fit():
+    schema = [dict(SCHEMA64[0], name='都市\ncafé\t🌆')]
+    with tranfi.TransformRecipe.from_json(recipe_text('numeric_none_none')) as recipe:
+        fingerprint = recipe.sha256(schema)
+        assert fingerprint != recipe.sha256(SCHEMA64)
+        with recipe.analyzer(schema) as analyzer:
+            analyzer.push(make_table([1., 2.]))
+            with analyzer.finalize() as plan:
+                assert fingerprint == plan.recipe_sha256()
+        with pytest.raises(tranfi.TranfiTransformError):
+            recipe.sha256(schema, limits=tranfi.TransformLimits(max_allocations_per_session=9))
+
+
+@pytest.mark.parametrize('unit', [1., 1e-30, 1e-40])
+def test_robust_scale_invariance(unit):
+    config = json.loads(recipe_text('numeric_median_zero_none'))
+    config['columns'][0]['numeric']['normalize']['op'] = 'robust'
+    values = make_table([0., unit, 2 * unit])
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        with recipe.analyzer(SCHEMA64) as analyzer:
+            analyzer.push(values)
+            with analyzer.finalize() as plan:
+                with plan.apply(SCHEMA64) as apply:
+                    assert list(apply.run(values).data) == pytest.approx([-1., 0., 1.])
+
+
 @pytest.mark.parametrize('op', ['robust', 'robust_smooth'])
 @pytest.mark.parametrize('values', [[0., 1., 2., 3., 100.], [0., 0., 0., 0., 10.], [7., 7., 7.], [1., float('nan'), 3., 9.]])
 def test_robust_scaling_reference_and_roundtrip(op, values):
@@ -1263,7 +1290,7 @@ def test_robust_scaling_reference_and_roundtrip(op, values):
     if scale == 0:
         scale = .5 * (max(imputed) - min(imputed))
     probe = np.asarray([-10., 0., 2., 7., 100., 1e100])
-    expected = (probe - median) / (scale + 1e-30) if scale else np.zeros_like(probe)
+    expected = (probe - median) / scale if scale else np.zeros_like(probe)
     if op == 'robust_smooth':
         expected /= np.sqrt(1 + (expected / 3) ** 2)
     with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:

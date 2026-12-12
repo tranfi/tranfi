@@ -9,6 +9,7 @@ function check(backend) {
   for (const [name, op, train, probe, expected] of [
     ['numeric_median_zero_none', 'robust_smooth', [0, 0, 0, 0, 10], [0, 5, 10, 1e100], [0, 3 / Math.sqrt(10), 6 / Math.sqrt(13), 3]],
     ['numeric_median_zero_none', 'robust', [0, 1, 2, 3, 100], [0, 2, 100], [-1, 0, 49]],
+    ['numeric_median_zero_none', 'robust', [0, 1e-40, 2e-40], [0, 1e-40, 2e-40], [-1, 0, 1]],
     ['categorical_none_onehot_all_zero', 'onehot_binary', [1, 2], [1, 2, 9, NaN], [1, -1, 0, 0]]
   ]) {
     const spec = structuredClone(vectors.recipes[name])

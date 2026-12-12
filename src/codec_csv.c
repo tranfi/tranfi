@@ -2197,6 +2197,7 @@ tf_encoder *tf_csv_encoder_create(const cJSON *args) {
     st->header_written = 0;
 
     if (args) {
+        st->header_written = cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(args, "header"));
         cJSON *d = cJSON_GetObjectItemCaseSensitive(args, "delimiter");
         if (cJSON_IsString(d) && d->valuestring[0])
             st->delimiter = d->valuestring[0];

@@ -89,6 +89,10 @@ A single operation can take normal shell arguments. Files select their format
 by extension. Piped data is sampled for CSV, TSV, or JSON Lines. Output uses the
 input format unless an encoder, `--to`, or an output filename selects another.
 Use `--from text` for plain lines and `jsonl` for one JSON object per line.
+Put options before the operation. For CSV headers that resemble JSON, use
+`--from csv`. Use distinct output and stats files, separate from the input and
+pipeline. Check the exit status for write failures. `--to jsonl schema` emits
+one `{"column":"name"}` record per column. Use `sniff` for profiling.
 
 ```bash
 tranfi -q head 1 < data.csv | tranfi -q jsonl
@@ -271,6 +275,7 @@ const recipeSpec = {
 const schema = [{ id: 'x0', dtype: 'float64' }]
 
 const recipe = tf.TransformRecipe.fromJSON(recipeSpec)
+const expectedHash = recipe.sha256(schema) // available before fitting
 const analyzer = recipe.analyzer(schema)
 analyzer.push({ rows: 3, columns: [new Float64Array([1, NaN, 3])] })
 const plan = analyzer.finalize()
@@ -281,7 +286,7 @@ const fittedReference = apply.run({
   columns: [new Float64Array([1, NaN, 3])]
 })
 const planBytes = plan.toBytes() // canonical TFTR artifact
-const recipeSha256 = plan.recipeSha256() // canonical recipe + input-schema identity
+const recipeSha256 = plan.recipeSha256() // equals expectedHash
 
 apply.close()
 plan.close()
@@ -395,7 +400,7 @@ Start with a decoder and finish with an encoder. Input and output formats can di
 | Format | Decoder | Encoder |
 |--------|---------|---------|
 | CSV | `codec.csv(options)` | `codec.csvEncode({ delimiter })` |
-| JSON Lines | `codec.jsonl({ batchSize, onError, maxErrorBytes, maxRecordBytes })` | `codec.jsonlEncode()` |
+| JSON Lines | `codec.jsonl({ batchSize, onError, maxErrorBytes, maxRecordBytes, maxColumns, strictSchema })` | `codec.jsonlEncode({ safeIntegers })` |
 | Text (one `_line` column) | `codec.text({ batchSize, maxErrorBytes, maxRecordBytes })` | `codec.textEncode()` |
 | Markdown table | — | `codec.tableEncode({ maxWidth, maxRows })` |
 
@@ -452,6 +457,7 @@ All decoder size options are checked integers:
 | `maxErrorBytes` | `0..67108864` | Bounds raw diagnostic previews |
 | `maxRecordBytes` | `0..1073741824` | Default `67108864` bytes (64 MiB); `0` disables the record guard |
 | `maxColumns` (CSV) | `1..65536` | Default `8192`; overflow fails with `csv_too_many_columns` |
+| `maxColumns` (JSONL) | `1..65536` | Default `65536` fields in the initial schema |
 
 Record limits apply before a newline is seen, including CSV, JSONL and text.
 CSV record overflow fails with `csv_record_too_large`.
@@ -464,6 +470,14 @@ those controls as pseudo-column `raw`. CSV repair also accepts
 
 <details markdown="1">
 <summary>JSONL record and schema rules</summary>
+
+JSONL preserves top-level integer literals through signed 64-bit limits.
+Larger finite integer literals become decimal strings. If a batch mixes an
+integer outside the JavaScript safe range with a float in the same column,
+the column becomes strings. Quote IDs to preserve their spelling.
+By default, keys absent from the first record are ignored in later rows.
+Use `jsonl strict_schema=true` to reject unexpected keys. The builder option
+is `strictSchema`.
 
 Each record must be one complete UTF-8 JSON object. Invalid number syntax,
 trailing content, embedded NULs and numbers outside finite float64 range follow
@@ -876,7 +890,9 @@ default strict native memory policy.
 Numeric normalization accepts `robust` (median centering, IQR scaling) and
 `robust_smooth` (the same, followed by `z / sqrt(1 + (z/3)^2)`). Quartiles use
 linear interpolation after imputation. A zero IQR uses half the fitted range;
-constant training columns map to zero. Exact order statistics obey the existing
+constant training columns map to zero. Positive scales are used as fitted,
+including very small scales. Imported plans keep their saved scales.
+Exact order statistics obey the existing
 allocation and resident-state limits.
 
 Categorical `encode.op: "onehot_binary"` compresses exactly two fitted categories

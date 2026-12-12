@@ -38,7 +38,8 @@ static int check_format(const char *format, int input, char **error) {
         same(format, "text") || (!input && same(format, "table")))
         return 1;
     *error =
-        strdup(same(format, "json")           ? "JSON arrays are unsupported; use jsonl"
+        strdup(same(format, "multiline-json") ? "multiline JSON is unsupported; use JSONL or specify --from"
+               : same(format, "json")           ? "JSON arrays are unsupported; use jsonl"
                : same(format, "undetermined") ? "cannot detect format in 64 KiB; specify --from"
                : input                        ? "unsupported input format"
                                               : "unsupported output format");
@@ -66,6 +67,7 @@ const char *tf_cli_sniff(const unsigned char *data, size_t length, int final) {
         const char *parsed = NULL;
         cJSON *item =
             cJSON_ParseWithLengthOpts((const char *)data + token, end - token, &parsed, 0);
+        int parsed_line = item != NULL;
         if (item) {
             while (parsed < (const char *)data + end && isspace((unsigned char)*parsed))
                 ++parsed;
@@ -75,8 +77,19 @@ const char *tf_cli_sniff(const unsigned char *data, size_t length, int final) {
             if (complete)
                 return is_object ? "jsonl" : "json";
         }
-        if (data[token] == '[' && (token + 1 == end || data[token + 1] == '{'))
-            return "json";
+        size_t next = token + 1;
+        while (next < end && isspace(data[next])) next++;
+        /* An unfinished first line is not a JSONL record. Preserve ordinary
+         * header names such as {sku},qty and [sku],qty. */
+        if (next == end || (!parsed_line && data[next] == '"'))
+            return "multiline-json";
+        if (!parsed_line && data[token] == '[') {
+            size_t remaining = end - next;
+            if (data[next] == '{' || data[next] == '[' || data[next] == '-' || isdigit(data[next]) ||
+                (remaining >= 4 && (!memcmp(data + next, "true", 4) || !memcmp(data + next, "null", 4))) ||
+                (remaining >= 5 && !memcmp(data + next, "false", 5)))
+                return "multiline-json";
+        }
     }
     unsigned first[2] = {0}, fields[2] = {0};
     int quoted = 0, field_start = 1;
@@ -210,13 +223,14 @@ tf_ir_plan *tf_cli_resolve(size_t argc, const char *const *argv, const char *fro
     tf_ir_node *last = start < stop ? &body->nodes[stop - 1] : NULL;
     const char *inline_in = first ? node_format(first, 1) : NULL;
     const char *inline_out = last ? node_format(last, 0) : NULL;
-    int bare_encoder = 0;
+    const char *bare_encoder = NULL;
     size_t name_len = strcspn(word, " \t\n\r|");
     int short_codec = (name_len == 3 && (!strncmp(word, "csv", 3) || !strncmp(word, "tsv", 3))) ||
                       (name_len == 4 && !strncmp(word, "text", 4)) ||
                       (name_len == 5 && !strncmp(word, "jsonl", 5));
     if (!recipe && first && first == last && inline_in && short_codec) {
-        bare_encoder = 1;
+        bare_encoder = same(inline_in, "jsonl") ? "codec.jsonl.encode" :
+                       same(inline_in, "text") ? "codec.text.encode" : "codec.csv.encode";
         inline_out = inline_in;
         inline_in = NULL;
     }
@@ -231,15 +245,28 @@ tf_ir_plan *tf_cli_resolve(size_t argc, const char *const *argv, const char *fro
         in = detected;
     if (!check_format(in, 1, error) || !check_format(out, 0, error))
         goto done;
-    if (!in)
+    if (!in) {
+        /* Reject malformed plans before requesting any bytes from stdin. */
+        for (size_t i = start; i < stop; i++) {
+            const tf_ir_node *node = &body->nodes[i];
+            char message[256];
+            const char *op = bare_encoder ? bare_encoder : node->op;
+            if (tf_ir_check_options(op, node->args, message, sizeof(message)) != TF_OK) {
+                *error = strdup(message);
+                goto done;
+            }
+        }
         goto done; /* Host must sample. */
+    }
     cJSON *delimiter = NULL;
     if (!out) {
         out = in;
         if (inline_in)
             delimiter = cJSON_GetObjectItemCaseSensitive(first->args, "delimiter");
         if ((schema && !same(in, "tsv")) ||
-            (recipe && recipe->formats == TF_RECIPE_REPORT && same(in, "text")))
+            (same(in, "text") && ((recipe && recipe->formats == TF_RECIPE_REPORT) ||
+             (last && (same(last->op, "stats") || same(last->op, "scan") ||
+                       same(last->op, "frequency") || same(last->op, "schema-infer"))))))
             out = "csv";
     }
     plan = tf_ir_plan_create();
@@ -247,29 +274,29 @@ tf_ir_plan *tf_cli_resolve(size_t argc, const char *const *argv, const char *fro
         goto oom;
     if (!inline_in && add_codec(plan, in, 1, NULL) != 0)
         goto oom;
-    /* The CSV decoder can describe an input containing just its header. */
-    if (schema && (same(in, "csv") || same(in, "tsv")) && (same(out, "csv") || same(out, "tsv")) &&
-        !cJSON_AddNumberToObject(plan->nodes[0].args, "n_max", 0))
-        goto oom;
+    if (schema && same(out, "text")) {
+        *error = strdup("schema needs a tabular output format");
+        goto fail;
+    }
     for (size_t i = start; i < stop; i++) {
         const tf_ir_node *node = &body->nodes[i];
-        const char *op = node->op;
-        if (bare_encoder)
-            op = same(out, "jsonl")  ? "codec.jsonl.encode"
-                 : same(out, "text") ? "codec.text.encode"
-                                     : "codec.csv.encode";
-        if (schema && !same(out, "csv") && !same(out, "tsv")) {
-            /* A header-only result cannot carry names through a row-oriented sink. */
-            if (same(out, "text")) {
-                *error = strdup("schema needs a tabular output format");
-                goto fail;
-            }
-            if (tf_ir_plan_add_node(plan, "schema-infer", NULL) != 0)
-                goto oom;
-        } else if (tf_ir_plan_add_node(plan, op, node->args) != 0)
+        const char *op = bare_encoder ? bare_encoder : node->op;
+        if (tf_ir_plan_add_node(plan, op, node->args) != 0)
             goto oom;
     }
     if (!inline_out && add_codec(plan, out, 0, delimiter) != 0)
+        goto oom;
+    /* A direct zero-row preview needs a schema even on header-only CSV. */
+    if (plan->n_nodes >= 2 && same(plan->nodes[0].op, "codec.csv.decode") &&
+        same(plan->nodes[1].op, "head")) {
+        const cJSON *n = cJSON_GetObjectItemCaseSensitive(plan->nodes[1].args, "n");
+        cJSON *args = plan->nodes[0].args;
+        if (cJSON_IsNumber(n) && n->valuedouble == 0 &&
+            !cJSON_GetObjectItemCaseSensitive(args, "n_max") &&
+            !cJSON_AddNumberToObject(args, "n_max", 0)) goto oom;
+    }
+    if (schema && same(out, "jsonl") &&
+        !cJSON_AddBoolToObject(plan->nodes[plan->n_nodes - 1].args, "column_names", 1))
         goto oom;
     goto done;
 oom:

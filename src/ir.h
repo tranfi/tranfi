@@ -127,6 +127,7 @@ typedef struct {
 
 /* ---- Op registry API ---- */
 
+int tf_ir_check_options(const char *op, const cJSON *args, char *error, size_t size);
 const tf_op_entry *tf_op_registry_find(const char *name);
 size_t             tf_op_registry_count(void);
 const tf_op_entry *tf_op_registry_get(size_t index);

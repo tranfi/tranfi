@@ -954,9 +954,8 @@ uint32_t tf_wasm_transform_plan_schema_json(
     return tf_wasm_wrap_bytes(&data, &len, &limits, out_handle_offset);
 }
 
-TF_WASM_EXPORT
-uint32_t tf_wasm_transform_plan_recipe_sha256(
-    uint32_t plan_handle, uint32_t limits_offset,
+static uint32_t wasm_recipe_digest(
+    uint32_t handle, uint32_t type, uint32_t schema_offset, uint32_t limits_offset,
     uint32_t out_handle_offset, uint32_t out_error_offset) {
     tf_wasm_handle_slot *slot;
     tf_transform_limits_v1 limits;
@@ -967,7 +966,7 @@ uint32_t tf_wasm_transform_plan_recipe_sha256(
     tf_transform_code code = tf_wasm_prepare_outputs(
         out_handle_offset, out_error_offset);
     if (code != TF_TRANSFORM_OK) return code;
-    slot = tf_wasm_get_slot(plan_handle, TF_WASM_HANDLE_PLAN);
+    slot = tf_wasm_get_slot(handle, type);
     if (!slot) return TF_TRANSFORM_INVALID_ARGUMENT;
     code = tf_wasm_read_limits(limits_offset, &limits, &error);
     if (code != TF_TRANSFORM_OK)
@@ -978,8 +977,17 @@ uint32_t tf_wasm_transform_plan_recipe_sha256(
             "recipe fingerprint output exceeds allocation limit");
         return tf_wasm_transfer_error(&error, &limits, out_error_offset, code);
     }
-    code = tf_transform_plan_recipe_sha256(
-        (tf_transform_plan *)slot->pointer, &limits, fingerprint, &error);
+    if (type == TF_WASM_HANDLE_PLAN) {
+        code = tf_transform_plan_recipe_sha256(
+            (tf_transform_plan *)slot->pointer, &limits, fingerprint, &error);
+    } else {
+        tf_wasm_schema_owner schema = {0};
+        code = tf_wasm_parse_schema(schema_offset, &limits, NULL, &schema);
+        if (code == TF_TRANSFORM_OK)
+            code = tf_transform_recipe_sha256(
+                (tf_transform_recipe *)slot->pointer, &schema.view, &limits, fingerprint, &error);
+        tf_wasm_schema_clear(&schema);
+    }
     if (code != TF_TRANSFORM_OK)
         return tf_wasm_transfer_error(&error, &limits, out_error_offset, code);
     data = (uint8_t *)malloc(len);
@@ -991,6 +999,22 @@ uint32_t tf_wasm_transform_plan_recipe_sha256(
     }
     memcpy(data, fingerprint, len);
     return tf_wasm_wrap_bytes(&data, &len, &limits, out_handle_offset);
+}
+
+TF_WASM_EXPORT
+uint32_t tf_wasm_transform_plan_recipe_sha256(
+    uint32_t plan_handle, uint32_t limits_offset,
+    uint32_t out_handle_offset, uint32_t out_error_offset) {
+    return wasm_recipe_digest(plan_handle, TF_WASM_HANDLE_PLAN, 0, limits_offset,
+                              out_handle_offset, out_error_offset);
+}
+
+TF_WASM_EXPORT
+uint32_t tf_wasm_transform_recipe_sha256(
+    uint32_t recipe_handle, uint32_t schema_offset, uint32_t limits_offset,
+    uint32_t out_handle_offset, uint32_t out_error_offset) {
+    return wasm_recipe_digest(recipe_handle, TF_WASM_HANDLE_RECIPE, schema_offset,
+                              limits_offset, out_handle_offset, out_error_offset);
 }
 
 static tf_transform_code tf_wasm_get_schema_field(

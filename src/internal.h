@@ -447,6 +447,7 @@ tf_step *tf_skip_create(const cJSON *args);
 tf_step *tf_derive_create(const cJSON *args);
 tf_step *tf_source_name_create(const cJSON *args);
 tf_step *tf_across_create(const cJSON *args);
+int tf_stats_name_valid(const char *name);
 tf_step *tf_stats_create(const cJSON *args);
 tf_step *tf_scan_create(const cJSON *args);
 tf_step *tf_unique_create(const cJSON *args);

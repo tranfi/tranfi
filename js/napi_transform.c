@@ -1512,6 +1512,38 @@ static napi_value napi_transform_plan_schema_json(
     return result;
 }
 
+static napi_value napi_transform_recipe_sha256(napi_env env, napi_callback_info info) {
+    napi_value argv[3] = {0}, result;
+    size_t argc = 3;
+    tf_transform_limits_v1 limits;
+    napi_transform_schema_owner schema = {0};
+    uint8_t fingerprint[65];
+    tf_transform_error *error = NULL;
+    int provided;
+    if (!napi_transform_check(
+            env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL))) return NULL;
+    if (argc < 2) {
+        napi_throw_type_error(env, NULL, "transformRecipeSha256 requires recipe and schema");
+        return NULL;
+    }
+    napi_transform_handle *recipe = napi_transform_get_handle(env, argv[0], NAPI_TRANSFORM_RECIPE);
+    if (!recipe || !napi_transform_parse_limits(
+            env, argc >= 3 ? argv[2] : NULL, &limits, &provided)) return NULL;
+    if (!napi_transform_parse_schema(env, argv[1], &limits, NULL, &schema)) {
+        napi_transform_schema_clear(&schema);
+        return NULL;
+    }
+    tf_transform_code code = tf_transform_recipe_sha256(
+        (tf_transform_recipe *)recipe->pointer, &schema.view,
+        provided ? &limits : NULL, fingerprint, &error);
+    napi_transform_schema_clear(&schema);
+    if (code != TF_TRANSFORM_OK)
+        return napi_transform_throw_error(env, code, &error);
+    if (!napi_transform_check(env, napi_create_string_utf8(
+            env, (const char *)fingerprint, 64, &result))) return NULL;
+    return result;
+}
+
 static napi_value napi_transform_plan_recipe_sha256(
     napi_env env, napi_callback_info info) {
     napi_value argv[2] = {0};
@@ -1761,6 +1793,8 @@ napi_status tranfi_napi_define_transform(napi_env env, napi_value exports) {
         {"transformPlanImport", NULL, napi_transform_plan_import,
          NULL, NULL, NULL, napi_default, NULL},
         {"transformPlanSchemaJson", NULL, napi_transform_plan_schema_json,
+         NULL, NULL, NULL, napi_default, NULL},
+        {"transformRecipeSha256", NULL, napi_transform_recipe_sha256,
          NULL, NULL, NULL, napi_default, NULL},
         {"transformPlanRecipeSha256", NULL, napi_transform_plan_recipe_sha256,
          NULL, NULL, NULL, napi_default, NULL},

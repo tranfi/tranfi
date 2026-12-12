@@ -431,14 +431,25 @@ class TestParityColumnOps:
             tf.pipeline(dsl, engine='duckdb').run(input=data)
 
     def test_hash(self):
-        """Hash all columns: DuckDB hash(*) not supported, test native only."""
+        """DuckDB hashes the whole row with the same algorithm as explicit columns."""
         dsl = 'csv | hash | csv'
         native = tf.pipeline(dsl).run(input=CSV_CITIES)
         n_header = native.output_text.strip().split('\n')[0]
         assert '_hash' in n_header
+        all_cols = tf.pipeline(dsl, engine='duckdb').run(input=CSV_CITIES)
+        explicit = tf.pipeline('csv | hash name,age,city,score | csv',
+                               engine='duckdb').run(input=CSV_CITIES)
+        assert all_cols.output_text == explicit.output_text
+        # A source column must not hide the rest of the row via a table alias.
+        data = b'a,__tf_hash_row\n1,7\n2,7\n'
+        all_cols = tf.pipeline(dsl, engine='duckdb').run(input=data)
+        explicit = tf.pipeline('csv | hash a,__tf_hash_row | csv', engine='duckdb').run(input=data)
+        assert all_cols.output_text == explicit.output_text
+        hashes = [row.split(',')[-1] for row in all_cols.output_text.splitlines()[1:]]
+        assert len(set(hashes)) == 2
 
     def test_hash_columns(self):
-        """Hash specific columns -- parity check."""
+        """Each engine has its own hash. Check the actual values within each engine."""
         dsl = 'csv | hash name,age | csv'
         native = tf.pipeline(dsl).run(input=CSV_CITIES)
         duck = tf.pipeline(dsl, engine='duckdb').run(input=CSV_CITIES)
@@ -447,6 +458,13 @@ class TestParityColumnOps:
         n_lines = native.output_text.strip().split('\n')
         d_lines = duck.output_text.strip().split('\n')
         assert len(n_lines) == len(d_lines)
+        data = b'a,b\nA,12\nB,30\n'
+        dsl = 'csv | hash a,b | csv'
+        assert tf.pipeline(dsl).run(input=data).output_text == (
+            'a,b,_hash\nA,12,193445063\nB,30,193450308\n')
+        expected = duckdb.sql("SELECT hash('A', 12::BIGINT), hash('B', 30::BIGINT)").fetchall()[0]
+        assert tf.pipeline(dsl, engine='duckdb').run(input=data).output_text == (
+            f'a,b,_hash\nA,12,{expected[0]}\nB,30,{expected[1]}\n')
 
     def test_trim(self):
         """Explicit-column trim should match native for the selected columns."""
@@ -566,6 +584,12 @@ class TestParityAggregation:
     def test_frequency_multi_null_keys(self):
         data = b'a,b\nx,\n,1\n,\n'
         assert_parity('csv | frequency a,b | csv', data=data, ordered=True)
+
+    def test_frequency_escaped_keys(self):
+        data = b'a,b\n,bar\n\\N,bar\nx\x01y,z\nx,y\x01z\n'
+        for engine in ('native', 'duckdb'):
+            result = tf.pipeline('csv | frequency a,b | csv', engine=engine).run(input=data)
+            assert result.output_text == 'value,count\n\\N\x01bar,1\n\\\\N\x01bar,1\nx\x01y\\x01z,1\nx\\x01y\x01z,1\n'
 
 
 class TestParityReshape:

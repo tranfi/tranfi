@@ -10,7 +10,7 @@
  */
 
 const { Pipeline, getBackend, fileInputStream, fileSourceName, normalizeSqlDialect, recipes } = require('./pipeline.js')
-const { readFileSync, writeFileSync, openSync, closeSync } = require('fs')
+const { readFileSync, writeFileSync, openSync, closeSync, statSync, fstatSync, ftruncateSync, constants } = require('fs')
 const { version } = require('../package.json')
 
 function usage() {
@@ -30,10 +30,10 @@ Examples:
 
 Options:
   --from FORMAT, --to FORMAT  Input/output: csv, tsv, jsonl, text (table output only)
-  -f FILE   Read pipeline from file
-  -i FILE   Read input from file instead of stdin
-  -o FILE   Write output to file instead of stdout
-  -j        Compile only, output JSON plan
+  -f, --file FILE   Read pipeline from file
+  -i, --input FILE   Read input from file instead of stdin
+  -o, --output FILE   Write output to file instead of stdout
+  -j, --json        Compile only, output JSON plan
   --target native|json|sql  Execute or compile a pipeline
   --dialect NAME           SQL dialect (duckdb)
   --allow-blocking         Permit full-input operations on known-small data
@@ -41,7 +41,7 @@ Options:
   --memory SIZE            Native memory policy, e.g. max:64MB
   --spill-dir DIR          Existing private spill directory
   --stats-json FILE        Write stats NDJSON; - means stderr
-  -q        Quiet mode (suppress stats)
+  -q, --quiet        Quiet mode (suppress stats)
   -v        Show version
   -R        List built-in recipes
   -h        Show this help
@@ -81,6 +81,9 @@ async function main() {
   for (let i = 0; i < argv.length; i++) {
     const [arg, ...assigned] = argv[i].split('=')
     const inline = assigned.length ? assigned.join('=') : undefined
+    if (assigned.length && !valueFlags.includes(arg) && globalFlags.has(arg)) {
+      throw new Error(`${arg} does not take a value`)
+    }
     if (arg === '--') { words.push(...argv.slice(i + 1)); break }
     if (arg === '-h' || arg === '--help') { usage(); process.exit(0) }
     else if (arg === '-v' || arg === '--version') {
@@ -170,7 +173,7 @@ async function main() {
       options.inputStream = process.stdin
     }
 
-    await runPlan(plan, options, outputFile, statsFile, quiet)
+    await runPlan(plan, options, { inputFile, pipelineFile, outputFile, statsFile, quiet })
   } finally {
     if (iterator) await iterator.return()
   }
@@ -201,36 +204,62 @@ async function sniffInput(backend, iterator, limit) {
   return { format, replay: replay() }
 }
 
-async function runPlan(plan, options, outputFile, statsFile, quiet) {
+async function runPlan(plan, options, { inputFile, pipelineFile, outputFile, statsFile, quiet }) {
   const p = new Pipeline(null, { planJson: plan })
-  let result
-  if (outputFile) {
-    let fd
-    try {
-      result = await p.run({
+  const fileStats = path => statSync(path, { bigint: true })
+  const descriptorStats = fd => fstatSync(fd, { bigint: true })
+  const sources = [inputFile ? fileStats(inputFile) : descriptorStats(0)]
+  if (pipelineFile) sources.push(fileStats(pipelineFile))
+  const opened = []
+  function destination(path, fallback) {
+    const fd = path ? openSync(path, constants.O_WRONLY | constants.O_CREAT) : fallback
+    if (path) opened.push(fd)
+    const info = descriptorStats(fd)
+    if (info.isFile()) {
+      if (sources.some(s => s.dev === info.dev && s.ino === info.ino)) {
+        throw new Error('CLI output and another stream refer to the same file')
+      }
+      sources.push(info)
+    }
+    return fd
+  }
+
+  let output, stats
+  let prepared = false
+  function openDestinations() {
+    output = destination(outputFile, 1)
+    if (statsFile) stats = destination(statsFile === '-' ? null : statsFile, 2)
+  }
+  function prepare() {
+    if (prepared) return
+    if (output === undefined) openDestinations()
+    // Both names now resolve even if one of them previously did not exist.
+    for (const fd of opened) {
+      if (descriptorStats(fd).isFile()) ftruncateSync(fd, 0)
+    }
+    prepared = true
+  }
+
+  try {
+    // Streaming stdout cannot be recalled after discovering a stats collision.
+    if (!outputFile) openDestinations()
+    const result = outputFile
+      ? await p.run({
         ...options,
         collectOutput: false,
         onOutput(chunk) {
-          // Open only after plan validation; a rejected plan must not truncate output.
-          if (fd === undefined) fd = openSync(outputFile, 'w')
-          writeFileSync(fd, chunk)
+          prepare()
+          writeFileSync(output, chunk)
         }
       })
-      if (fd === undefined) fd = openSync(outputFile, 'w')
-    } finally {
-      if (fd !== undefined) closeSync(fd)
-    }
-  } else {
-    result = await p.writeTo(process.stdout, { ...options, end: false })
+      : await p.writeTo(process.stdout, { ...options, end: false })
+    prepare()
+    if (result.errors.length > 0) process.stderr.write(result.errors)
+    if (statsFile && statsFile !== '-') writeFileSync(stats, result.stats)
+    else if ((statsFile || !quiet) && result.stats.length > 0) process.stderr.write(result.stats)
+  } finally {
+    for (const fd of opened) closeSync(fd)
   }
-
-  // Errors to stderr
-  if (result.errors.length > 0) {
-    process.stderr.write(result.errors)
-  }
-
-  if (statsFile && statsFile !== '-') writeFileSync(statsFile, result.stats)
-  else if ((statsFile || !quiet) && result.stats.length > 0) process.stderr.write(result.stats)
 }
 
 main().catch(err => {

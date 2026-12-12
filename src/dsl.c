@@ -74,12 +74,12 @@ typedef struct {
     char  **items;
     size_t  count;
     size_t  cap;
+    size_t  first_arg_end;  /* One bare DSL argument can expand into several tokens. */
+    bool    shell;
 } token_list;
 
 static void tl_init(token_list *tl) {
-    tl->items = NULL;
-    tl->count = 0;
-    tl->cap = 0;
+    *tl = (token_list){0};
 }
 
 static int tl_push(token_list *tl, const char *s, size_t len) {
@@ -108,9 +108,7 @@ static int tl_push(token_list *tl, const char *s, size_t len) {
 static void tl_free(token_list *tl) {
     for (size_t i = 0; i < tl->count; i++) free(tl->items[i]);
     free(tl->items);
-    tl->items = NULL;
-    tl->count = 0;
-    tl->cap = 0;
+    *tl = (token_list){0};
 }
 
 static const char *dsl_find_top_level_comma(const char *start, const char *end) {
@@ -207,6 +205,7 @@ static int tokenize_stage(const char *stage, token_list *out) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
 
+        size_t before = out->count;
         if (*p == '"') {
             /* Quoted string — capture content without quotes */
             p++;
@@ -281,6 +280,7 @@ static int tokenize_stage(const char *stage, token_list *out) {
                 }
             }
         }
+        if (before == 1) out->first_arg_end = out->count;
     }
 
     return (out->count > 0) ? 0 : -1;
@@ -354,7 +354,7 @@ static char *resolve_codec(const char *name, int is_first, int is_last) {
 
 /* ---- Arg builders per op type ---- */
 
-static cJSON *build_codec_args(const token_list *tokens) {
+static cJSON *build_codec_args(const token_list *tokens, char **error) {
     /* tokens[0] is op name, rest are key=value pairs */
     cJSON *args = cJSON_CreateObject();
     if (!args) return NULL;
@@ -388,13 +388,19 @@ static cJSON *build_codec_args(const token_list *tokens) {
             continue;
         }
         char *eq = strchr(tokens->items[i], '=');
-        if (eq) {
+        if (!eq || eq == tokens->items[i]) {
+            set_errorf(error, "%s: unexpected argument '%s'", tokens->items[0], tokens->items[i]);
+            goto fail;
+        }
+        {
             *eq = '\0';
             const char *key = tokens->items[i];
             const char *val = eq + 1;
             /* Try to detect booleans and ints */
             int rc = TF_OK;
-            if (strcmp(val, "true") == 0 || strcmp(val, "false") == 0) {
+            if (!strcmp(key, "delimiter") || !strcmp(key, "comment")) {
+                rc = tf_json_add_string(args, key, val);
+            } else if (strcmp(val, "true") == 0 || strcmp(val, "false") == 0) {
                 rc = tf_json_add_bool(args, key, strcmp(val, "true") == 0);
             } else {
                 /* Check if integer */
@@ -1418,6 +1424,15 @@ invalid:
     return NULL;
 }
 
+/* Quoted DSL selectors are already single literals. Only shell list positions
+ * still need splitting, after each builder has consumed its scalar options. */
+static int add_list_arg(cJSON *array, const token_list *tokens, size_t i, char **error) {
+    const char *value = tokens->items[i];
+    if (tokens->shell && strchr(value, ','))
+        return add_comma_columns(array, value, error, tokens->items[0]);
+    return dsl_add_string_array_item(array, value);
+}
+
 static cJSON *build_select_args(const token_list *tokens, char **error) {
     /* select name,age or select name age — tokens[1..n] are column names */
     if (tokens->count < 2) {
@@ -1428,7 +1443,7 @@ static cJSON *build_select_args(const token_list *tokens, char **error) {
     cJSON *cols = cJSON_CreateArray();
     if (!args || !cols) goto oom;
     for (size_t i = 1; i < tokens->count; i++) {
-        if (dsl_add_string_array_item(cols, tokens->items[i]) != TF_OK) goto oom;
+        if (add_list_arg(cols, tokens, i, error) != TF_OK) goto oom;
     }
     if (tf_json_add_item(args, "columns", cols) != TF_OK) { cols = NULL; goto oom; }
     return args;
@@ -1491,7 +1506,7 @@ static cJSON *build_relocate_args(const token_list *tokens, char **error) {
             continue;
         }
 
-        if (add_comma_columns(cols, tok, error, "relocate") != 0) {
+        if (add_list_arg(cols, tokens, i, error) != 0) {
             cJSON_Delete(args);
             cJSON_Delete(cols);
             return NULL;
@@ -1800,8 +1815,8 @@ static cJSON *build_head_args(const token_list *tokens, char **error) {
 
 static cJSON *build_skip_args(const token_list *tokens, char **error) {
     /* skip N */
-    if (tokens->count < 2) {
-        set_error(error, "skip requires a count argument");
+    if (tokens->count != 2) {
+        set_error(error, "skip requires exactly one count argument");
         return NULL;
     }
     char *end;
@@ -2051,7 +2066,7 @@ static cJSON *build_stats_args(const token_list *tokens, char **error) {
         cJSON *stats = cJSON_CreateArray();
         if (!stats) goto oom;
         for (size_t i = 1; i < tokens->count; i++) {
-            if (dsl_add_string_array_item(stats, tokens->items[i]) != TF_OK) {
+            if (add_list_arg(stats, tokens, i, error) != TF_OK) {
                 cJSON_Delete(stats);
                 goto oom;
             }
@@ -2297,7 +2312,7 @@ static cJSON *build_unique_args(const token_list *tokens, char **error) {
             have_sorted = 1;
             continue;
         }
-        if (dsl_add_string_array_item(cols, tok) != TF_OK) goto oom;
+        if (add_list_arg(cols, tokens, i, error) != TF_OK) goto oom;
     }
     if (cJSON_GetArraySize(cols) > 0) {
         if (tf_json_add_item(args, "columns", cols) != TF_OK) { cols = NULL; goto oom; }
@@ -2323,10 +2338,14 @@ static cJSON *build_sort_args(const token_list *tokens, char **error) {
     }
     cJSON *args = cJSON_CreateObject();
     cJSON *columns = cJSON_CreateArray();
-    if (!args || !columns) goto oom;
+    cJSON *names = cJSON_CreateArray();
+    if (!args || !columns || !names) goto oom;
 
-    for (size_t i = 1; i < tokens->count; i++) {
-        const char *tok = tokens->items[i];
+    for (size_t i = 1; i < tokens->count; i++)
+        if (add_list_arg(names, tokens, i, error) != TF_OK) goto oom;
+    const cJSON *name;
+    cJSON_ArrayForEach(name, names) {
+        const char *tok = name->valuestring;
         int desc = 0;
         if (tok[0] == '-') {
             desc = 1;
@@ -2346,8 +2365,10 @@ static cJSON *build_sort_args(const token_list *tokens, char **error) {
     }
 
     if (tf_json_add_item(args, "columns", columns) != TF_OK) { columns = NULL; goto oom; }
+    cJSON_Delete(names);
     return args;
 oom:
+    cJSON_Delete(names);
     cJSON_Delete(columns);
     cJSON_Delete(args);
     set_oom_error_if_unset(error);
@@ -2371,7 +2392,7 @@ static cJSON *build_top_args_with_default(const token_list *tokens, char **error
                                           int default_desc,
                                           const char *op_label) {
     /* top 10 score, top n=10 score, bottom-k 10 score, top 10 -score */
-    if (tokens->count < 3) {
+    if (tokens->count != 3) {
         set_errorf(error, "%s requires N and column arguments", op_label);
         return NULL;
     }
@@ -2753,7 +2774,7 @@ static cJSON *build_unpivot_args(const token_list *tokens, char **error) {
         opt = parse_positive_option(tok, "max_output_rows_per_batch", &value, error, "unpivot");
         if (opt < 0) { cJSON_Delete(cols); cJSON_Delete(args); return NULL; }
         if (opt > 0) { if (tf_json_add_number(args, "max_output_rows_per_batch", (double)value) != TF_OK) goto oom; continue; }
-        if (dsl_add_string_array_item(cols, tok) != TF_OK) goto oom;
+        if (add_list_arg(cols, tokens, i, error) != TF_OK) goto oom;
     }
     if (cJSON_GetArraySize(cols) <= 0) {
         set_error(error, "unpivot requires at least one column name");
@@ -2790,12 +2811,13 @@ static cJSON *build_group_agg_args(const token_list *tokens, char **error) {
     cJSON *aggs = cJSON_CreateArray();
     if (!args || !group_by || !aggs) goto oom;
 
-    if (dsl_add_string_array_item(group_by, tokens->items[1]) != TF_OK) goto oom;
+    for (size_t i = 1; i < tokens->first_arg_end; ++i)
+        if (add_list_arg(group_by, tokens, i, error) != TF_OK) goto oom;
     if (tf_json_add_item(args, "group_by", group_by) != TF_OK) { group_by = NULL; goto oom; }
     group_by = NULL;
 
     int have_sorted = 0;
-    for (size_t i = 2; i < tokens->count; i++) {
+    for (size_t i = tokens->first_arg_end; i < tokens->count; i++) {
         const char *tok_s = tokens->items[i];
         if (strcmp(tok_s, "sorted") == 0 || strcmp(tok_s, "--sorted") == 0) {
             if (have_sorted) {
@@ -3002,7 +3024,7 @@ static cJSON *build_frequency_args(const token_list *tokens, char **error) {
             if (tf_json_add_string(args, "other", value) != TF_OK) goto oom;
             continue;
         }
-        if (dsl_add_string_array_item(cols, tok) != TF_OK) goto oom;
+        if (add_list_arg(cols, tokens, i, error) != TF_OK) goto oom;
     }
     if (overflow_other && !has_max_values) {
         set_error(error, "frequency: overflow=other requires max_values");
@@ -4045,10 +4067,13 @@ static cJSON *build_stack_args(const token_list *tokens, char **error) {
     cJSON *args = cJSON_CreateObject();
     if (!args || tf_json_add_string(args, "file", tokens->items[1]) != TF_OK) goto oom;
     for (size_t i = 2; i < tokens->count; i++) {
-        if (strcmp(tokens->items[i], "--tag") == 0 && i + 1 < tokens->count) {
-            if (tf_json_add_string(args, "tag", tokens->items[i + 1]) != TF_OK) goto oom;
-            i++;
+        if (i != 2 || strcmp(tokens->items[i], "--tag") || i + 1 >= tokens->count ||
+            !*tokens->items[i + 1]) {
+            set_error(error, "stack expects a file and optional --tag NAME");
+            cJSON_Delete(args);
+            return NULL;
         }
+        if (tf_json_add_string(args, "tag", tokens->items[++i]) != TF_OK) goto oom;
     }
     return args;
 oom:
@@ -4984,7 +5009,7 @@ static cJSON *build_normalize_args(const token_list *tokens, char **error) {
             if (method) { cJSON_Delete(args); set_error(error, "normalize: method specified more than once"); return NULL; }
             method = value;
         } else {
-            if (add_comma_columns(cols, arg, error, "normalize") != 0) {
+            if (add_list_arg(cols, tokens, i, error) != 0) {
                 cJSON_Delete(args);
                 return NULL;
             }
@@ -5155,10 +5180,17 @@ static tf_ir_plan *parse_stages(token_list stages, token_list *command, char **e
 
         /* Check if it's a codec (starts with "codec." or resolved from shorthand) */
         if (strncmp(op_name, "codec.", 6) == 0) {
-            args = build_codec_args(&tokens);
-            if (args && !strcmp(raw_op, "tsv") && dsl_set_string_arg(args, "delimiter", "\t") != TF_OK) {
-                cJSON_Delete(args);
-                args = NULL;
+            args = build_codec_args(&tokens, error);
+            if (args && !strcmp(raw_op, "tsv")) {
+                const cJSON *delimiter = cJSON_GetObjectItemCaseSensitive(args, "delimiter");
+                if (delimiter && (!cJSON_IsString(delimiter) || strcmp(delimiter->valuestring, "\t"))) {
+                    set_error(error, "tsv requires a tab delimiter");
+                    cJSON_Delete(args);
+                    args = NULL;
+                } else if (!delimiter && dsl_set_string_arg(args, "delimiter", "\t") != TF_OK) {
+                    cJSON_Delete(args);
+                    args = NULL;
+                }
             }
             if (!args) { set_oom_error_if_unset(error); free(resolved); tl_free(&tokens); goto fail; }
         } else if (strcmp(op_name, "filter") == 0) {
@@ -5387,7 +5419,7 @@ static tf_ir_plan *parse_stages(token_list stages, token_list *command, char **e
             if (!args) { free(resolved); tl_free(&tokens); goto fail; }
         } else {
             /* Unknown op — pass through with codec-style args, let validation catch it */
-            args = build_codec_args(&tokens);
+            args = build_codec_args(&tokens, error);
             if (!args) { set_oom_error_if_unset(error); free(resolved); tl_free(&tokens); goto fail; }
         }
 
@@ -5435,17 +5467,10 @@ static tf_ir_plan *dsl_parse(const char *text, size_t len, char **error, int opt
 
 tf_ir_plan *tf_dsl_parse_argv(size_t argc, const char *const *argv, char **error) {
     token_list command = {0}, stages = {0};
-    const char *op = resolve_op_alias(argv[0]);
-    /* Commas are list separators for column selectors; replacement strings,
-     * regexes and expressions are literal argv values. */
-    int selectors = !strcmp(op, "select") || !strcmp(op, "relocate") ||
-                    !strcmp(op, "reorder") || !strcmp(op, "sort") ||
-                    !strcmp(op, "unique") || !strcmp(op, "dedup");
+    command.shell = true;
+    command.first_arg_end = 2;
     for (size_t i = 0; i < argc; ++i) {
-        size_t len = strlen(argv[i]);
-        int rc = i && selectors && dsl_token_has_top_level_comma(argv[i], len)
-            ? tl_push_top_level_comma_split(&command, argv[i], len)
-            : tl_push(&command, argv[i], len);
+        int rc = tl_push(&command, argv[i], strlen(argv[i]));
         if (rc != 0) {
             tl_free(&command);
             set_oom_error_if_unset(error);

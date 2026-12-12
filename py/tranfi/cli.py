@@ -9,6 +9,8 @@ Usage:
 """
 
 import argparse
+import os
+import stat
 import sys
 from contextlib import ExitStack
 from . import _ffi
@@ -38,12 +40,61 @@ def main():
         raise SystemExit(f'error: {error}') from None
 
 
+def split_command(parser, argv):
+    # Keep operation arguments opaque to argparse (e.g. sort -age). All global
+    # options, including those after a complete DSL, must share one parse.
+    options = parser._option_string_actions
+    i = 0
+    while i < len(argv):
+        word = argv[i]
+        if word == '--':
+            return argv[:i], argv[i + 1:]
+        if not word.startswith('-'):
+            if (i + 1 < len(argv) and argv[i + 1].split('=')[0] in options and
+                    (any(c.isspace() or c in '|{' for c in word) or _ffi.recipe_find_dsl(word))):
+                return argv[:i] + argv[i + 1:], [word]
+            return argv[:i], argv[i:]
+        option = options.get(word)
+        i += 2 if option and option.nargs != 0 else 1
+    return argv, []
+
+
+def open_destinations(stack, args, fin):
+    def untruncated(path, flags):
+        return os.open(path, flags & ~os.O_TRUNC, 0o666)
+
+    def destination(path, default):
+        return stack.enter_context(open(path, 'wb', opener=untruncated)) if path else default
+
+    out = destination(args.output, sys.stdout.buffer)
+    stats = destination(args.stats_json, sys.stderr.buffer) if args.stats_json != '-' else sys.stderr.buffer
+    # Compare open files before either truncate, including aliases to new paths.
+    sources = [os.fstat(fin.fileno())]
+    if args.file:
+        sources.append(os.stat(args.file))
+    regular = []
+    for stream in (out, stats if args.stats_json else None):
+        if stream is None:
+            continue
+        info = os.fstat(stream.fileno())
+        if stat.S_ISREG(info.st_mode):
+            if any(os.path.samestat(info, other) for other in sources):
+                raise ValueError('CLI output and another stream refer to the same file')
+            sources.append(info)
+            if stream not in (sys.stdout.buffer, sys.stderr.buffer):
+                regular.append(stream)
+    for stream in regular:
+        stream.truncate(0)
+    return out, stats
+
+
 def run_cli():
     if len(sys.argv) > 1 and sys.argv[1] == 'serve':
         raise SystemExit('The dashboard is now StatSim Transform. Use JSEE to serve its schema; Tranfi provides the processing CLI and library.')
 
     parser = argparse.ArgumentParser(
         prog='tranfi',
+        allow_abbrev=False,
         description='Streaming ETL with a pipe-style DSL.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='''\
@@ -76,18 +127,12 @@ examples:
     parser.add_argument('--target', choices=('native', 'json', 'sql'), default='native')
     parser.add_argument('--dialect', default='duckdb', help='SQL dialect for --target sql')
 
-    args = parser.parse_args()
-    words = args.command
-    if words[:1] == ['--']:
-        words = words[1:]
-    elif len(words) > 1 and words[1].split('=')[0] in parser._option_string_actions:
-        # Keep trailing CLI options on a single complete pipeline or recipe.
-        if any(c in words[0] for c in ('|', ' ', '{')) or _ffi.recipe_find_dsl(words[0]):
-            original = words[0]
-            args = parser.parse_args(words[1:], namespace=args)
-            if args.command:
-                parser.error('unexpected extra pipeline argument')
-            words = [original]
+    options, words = split_command(parser, sys.argv[1:])
+    args = parser.parse_args(options)
+    if args.command:
+        parser.error('unexpected extra pipeline argument')
+    if '' in (args.file, args.input, args.output, args.stats_json):
+        parser.error('file arguments must be nonempty')
 
     if args.version:
         print(f'tranfi {_ffi.version()}')
@@ -135,23 +180,18 @@ examples:
             return
         if fin is None:
             fin = stack.enter_context(open(args.input, 'rb')) if args.input else sys.stdin.buffer
-        run_plan(args, plan_json, fin, sample)
+        run_plan(stack, args, plan_json, fin, sample)
 
 
-def run_plan(args, plan_json, fin, sample):
+def run_plan(stack, args, plan_json, fin, sample):
     plan_json = prepare_native_plan(plan_json, allow_blocking=args.allow_blocking,
                                     memory=args.memory, spill_dir=args.spill_dir)
     handle = _ffi.pipeline_create(plan_json, allow_fs=True, allow_rules_file=True,
                                   allow_spill=bool(args.spill_dir))
-    fout = None
-
     try:
         if args.input:
             _ffi.pipeline_set_source_name(handle, args.input)
-        if args.output:
-            fout = open(args.output, 'wb')
-        else:
-            fout = sys.stdout.buffer
+        fout, stats_out = open_destinations(stack, args, fin)
 
         # Stream input
         total_bytes = 0
@@ -197,17 +237,11 @@ def run_plan(args, plan_json, fin, sample):
             sys.stderr.buffer.write(data)
 
         if args.stats_json or not args.quiet:
-            stats = _ffi.pipeline_pull(handle, CHAN_STATS)
-            if args.stats_json and args.stats_json != '-':
-                with open(args.stats_json, 'wb') as stream:
-                    stream.write(stats)
-            else:
-                sys.stderr.buffer.write(stats)
+            stats_out.write(_ffi.pipeline_pull(handle, CHAN_STATS))
+            stats_out.flush()
 
     finally:
         _ffi.pipeline_free(handle)
-        if args.output and fout is not None:
-            fout.close()
 
 
 if __name__ == '__main__':

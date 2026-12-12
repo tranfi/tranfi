@@ -7,18 +7,25 @@
 
 #include "internal.h"
 #include "cJSON.h"
-#include "date_utils.h"
+#include "group_key.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
 typedef struct {
-    char    **keys;
-    size_t   *counts;
-    size_t   *errors;
-    size_t    count;
-    size_t    cap;
-    size_t    key_bytes;
+    char *key;
+    char *value;
+    size_t count;
+    size_t error;
+} freq_entry;
+
+typedef struct {
+    freq_entry *entries;
+    size_t *slots;  /* Entry index + 1, zero for empty. Twice cap, so load <= 1/2. */
+    size_t count;
+    size_t cap;
+    size_t key_bytes;  /* Historical tracked_key_bytes measures the display strings. */
+    size_t identity_bytes;
 } freq_map;
 
 typedef struct {
@@ -50,7 +57,8 @@ static int frequency_limit_error(const frequency_state *st, tf_side_channels *si
     snprintf(msg, sizeof(msg),
              "frequency: max_values=%zu exceeded while tracking exact counts",
              st->max_values);
-    return frequency_write_error(side, msg);
+    if (frequency_write_error(side, msg) != TF_OK) return TF_ERROR;
+    return TF_ERROR;
 }
 
 static int frequency_check_state_bytes(frequency_state *st, tf_side_channels *side) {
@@ -65,80 +73,37 @@ static int frequency_check_state_bytes(frequency_state *st, tf_side_channels *si
     return -1;
 }
 
-static int freq_buf_ensure(char **buf, size_t *cap, size_t len, size_t extra) {
-    size_t need = 0;
-    if (!buf || !*buf || !cap ||
-        tf_size_add(len, extra, &need) != TF_OK ||
-        tf_size_add(need, 1, &need) != TF_OK) {
-        return TF_ERROR;
-    }
-    if (need <= *cap) return TF_OK;
-
-    size_t new_cap = 0;
-    if (tf_size_grow_pow2(*cap, need, 256, &new_cap) != TF_OK) return TF_ERROR;
-    char *tmp = tf_reallocarray_checked(*buf, new_cap, sizeof(char));
-    if (!tmp) return TF_ERROR;
-    *buf = tmp;
-    *cap = new_cap;
-    return TF_OK;
-}
-
-static char *build_freq_key(const tf_batch *b, size_t row,
-                            int *col_indices, size_t n_keys) {
-    size_t buf_cap = 256;
-    char *buf = tf_mallocarray_checked(buf_cap, sizeof(char));
-    if (!buf) return NULL;
-    size_t buf_len = 0;
-    for (size_t k = 0; k < n_keys; k++) {
-        int c = col_indices[k];
-        if (k > 0) {
-            if (freq_buf_ensure(&buf, &buf_cap, buf_len, 1) != TF_OK) {
-                free(buf);
-                return NULL;
-            }
-            buf[buf_len++] = '\x01';
-        }
-        char val_buf[64];
-        const char *val;
-        size_t val_len;
-        if (c < 0 || tf_batch_is_null(b, row, c)) {
-            val = "\\N"; val_len = 2;
+static char *frequency_value(const tf_batch *b, size_t row, const int *cols, size_t n) {
+    size_t cap = 0, len = 0;
+    char *buf = NULL;
+    for (size_t k = 0; k < n; ++k) {
+        size_t c = (size_t)cols[k];
+        char tmp[64];
+        const char *value;
+        if (k && key_append(&buf, &cap, &len, "\x01", 1)) goto fail;
+        if (tf_batch_format_cell_as_string(b, row, c, TF_CELL_STRING_NUMERIC_TIME,
+                                           tmp, sizeof(tmp), &value) != TF_OK) goto fail;
+        if (!value) {
+            if (key_append_cstr(&buf, &cap, &len, "\\N")) goto fail;
+        } else if (b->col_types[c] == TF_TYPE_BOOL) {
+            if (key_append(&buf, &cap, &len, tf_batch_get_bool(b, row, c) ? "T" : "F", 1)) goto fail;
         } else {
-            switch (b->col_types[c]) {
-                case TF_TYPE_STRING: val = tf_batch_get_string(b, row, c); val_len = strlen(val); break;
-                case TF_TYPE_INT64:
-                    val_len = snprintf(val_buf, sizeof(val_buf), "%lld", (long long)tf_batch_get_int64(b, row, c));
-                    val = val_buf; break;
-                case TF_TYPE_FLOAT64:
-                    if (tf_format_float64(val_buf, sizeof(val_buf), tf_batch_get_float64(b, row, c)) != TF_OK) {
-                        free(buf);
-                        return NULL;
-                    }
-                    val_len = strlen(val_buf);
-                    val = val_buf; break;
-                case TF_TYPE_BOOL:
-                    val = tf_batch_get_bool(b, row, c) ? "T" : "F"; val_len = 1; break;
-                case TF_TYPE_DATE:
-                    val_len = snprintf(val_buf, sizeof(val_buf), "%d", (int)tf_batch_get_date(b, row, c));
-                    val = val_buf; break;
-                case TF_TYPE_TIMESTAMP:
-                    val_len = snprintf(val_buf, sizeof(val_buf), "%lld", (long long)tf_batch_get_timestamp(b, row, c));
-                    val = val_buf; break;
-                default: val = "\\N"; val_len = 2; break;
+            /* Keep the established separator and null spelling. Escape their
+             * literal occurrences so displayed tuples can be distinguished. */
+            for (;;) {
+                size_t plain = strcspn(value, "\\\x01");
+                if (key_append(&buf, &cap, &len, value, plain)) goto fail;
+                value += plain;
+                if (!*value) break;
+                if (key_append_cstr(&buf, &cap, &len, *value++ == '\\' ? "\\\\" : "\\x01")) goto fail;
             }
         }
-        if (freq_buf_ensure(&buf, &buf_cap, buf_len, val_len) != TF_OK) {
-            free(buf);
-            return NULL;
-        }
-        memcpy(buf + buf_len, val, val_len);
-        buf_len += val_len;
     }
-    buf[buf_len] = '\0';
     return buf;
+fail:
+    free(buf);
+    return NULL;
 }
-
-
 
 static const char *frequency_format_key_for_audit(frequency_state *st, const char *key,
                                                   const tf_batch *b, size_t row,
@@ -219,159 +184,117 @@ done:
     return rc;
 }
 
-static int freq_find(const freq_map *map, const char *key, size_t *idx_out) {
-    for (size_t i = 0; i < map->count; i++) {
-        if (strcmp(map->keys[i], key) == 0) {
-            if (idx_out) *idx_out = i;
-            return 1;
-        }
-    }
-    return 0;
+static size_t frequency_slot(const freq_map *map, const char *key) {
+    size_t mask = 2 * map->cap - 1;
+    size_t slot = group_hash(key) & mask;
+    while (map->slots[slot] && strcmp(map->entries[map->slots[slot] - 1].key, key))
+        slot = (slot + 1) & mask;
+    return slot;
 }
 
-static int freq_map_reserve(freq_map *map, size_t need) {
-    if (need <= map->cap) return 0;
-    size_t new_cap = 0;
-    if (tf_size_grow_pow2(map->cap, need, 64, &new_cap) != TF_OK) return -1;
-
-    char **new_keys = tf_callocarray_checked(new_cap, sizeof(char *));
-    size_t *new_counts = tf_callocarray_checked(new_cap, sizeof(size_t));
-    size_t *new_errors = tf_callocarray_checked(new_cap, sizeof(size_t));
-    if (!new_keys || !new_counts || !new_errors) {
-        free(new_keys);
-        free(new_counts);
-        free(new_errors);
-        return -1;
-    }
-    if (map->count > 0) {
-        size_t key_bytes = 0;
-        size_t count_bytes = 0;
-        if (tf_size_mul(map->count, sizeof(char *), &key_bytes) != TF_OK ||
-            tf_size_mul(map->count, sizeof(size_t), &count_bytes) != TF_OK) {
-            free(new_keys);
-            free(new_counts);
-            free(new_errors);
-            return -1;
-        }
-        memcpy(new_keys, map->keys, key_bytes);
-        memcpy(new_counts, map->counts, count_bytes);
-        memcpy(new_errors, map->errors, count_bytes);
-    }
-    free(map->keys);
-    free(map->counts);
-    free(map->errors);
-    map->keys = new_keys;
-    map->counts = new_counts;
-    map->errors = new_errors;
-    map->cap = new_cap;
-    return 0;
+static void frequency_index(freq_map *map) {
+    memset(map->slots, 0, 2 * map->cap * sizeof(size_t));
+    for (size_t i = 0; i < map->count; ++i)
+        map->slots[frequency_slot(map, map->entries[i].key)] = i + 1;
 }
 
-static int freq_map_add_entry(freq_map *map, const char *key,
-                              size_t count, size_t error) {
-    size_t need = 0;
-    if (tf_size_add(map->count, 1, &need) != TF_OK ||
-        freq_map_reserve(map, need) != 0) {
-        return -1;
-    }
-
-    char *dup = strdup(key);
-    if (!dup) return -1;
-    size_t key_bytes_delta = 0;
-    size_t new_key_bytes = 0;
-    if (tf_size_add(strlen(dup), 1, &key_bytes_delta) != TF_OK ||
-        tf_size_add(map->key_bytes, key_bytes_delta, &new_key_bytes) != TF_OK) {
-        free(dup);
-        return -1;
-    }
-    map->keys[map->count] = dup;
-    map->key_bytes = new_key_bytes;
-    map->counts[map->count] = count;
-    map->errors[map->count] = error;
-    map->count++;
-    return 0;
+static int frequency_grow(freq_map *map) {
+    size_t cap, slots;
+    if (tf_size_grow_pow2(map->cap, map->count + 1, 32, &cap) != TF_OK ||
+        tf_size_mul(cap, 2, &slots) != TF_OK) return TF_ERROR;
+    size_t *index = tf_mallocarray_checked(slots, sizeof(size_t));
+    if (!index) return TF_ERROR;
+    freq_entry *entries = tf_reallocarray_checked(map->entries, cap, sizeof(freq_entry));
+    if (!entries) { free(index); return TF_ERROR; }
+    free(map->slots);
+    map->slots = index;
+    map->entries = entries;
+    map->cap = cap;
+    frequency_index(map);
+    return TF_OK;
 }
 
-static size_t freq_approx_victim(const freq_map *map) {
+static int frequency_tiebreak(const freq_entry *a, const freq_entry *b) {
+    if (a->error != b->error) return a->error < b->error ? -1 : 1;
+    int cmp = strcmp(a->value, b->value);
+    return cmp ? cmp : strcmp(a->key, b->key);
+}
+
+static int frequency_compare(const void *left, const void *right) {
+    const freq_entry *a = left, *b = right;
+    if (a->count != b->count) return a->count > b->count ? -1 : 1;
+    return frequency_tiebreak(a, b);
+}
+
+static size_t frequency_victim(const freq_map *map) {
     size_t victim = 0;
-    for (size_t i = 1; i < map->count; i++) {
-        if (map->counts[i] < map->counts[victim] ||
-            (map->counts[i] == map->counts[victim] &&
-             (map->errors[i] < map->errors[victim] ||
-              (map->errors[i] == map->errors[victim] &&
-               strcmp(map->keys[i], map->keys[victim]) < 0)))) {
+    for (size_t i = 1; i < map->count; ++i) {
+        const freq_entry *a = &map->entries[i], *b = &map->entries[victim];
+        if (a->count < b->count || (a->count == b->count && frequency_tiebreak(a, b) < 0))
             victim = i;
-        }
     }
     return victim;
 }
 
-static int freq_approx_replace(frequency_state *st, const char *key) {
+static int freq_add(frequency_state *st, const char *key, const tf_batch *b,
+                    const int *cols, size_t n_cols, size_t row, size_t row_no, tf_side_channels *side) {
     freq_map *map = &st->map;
-    size_t victim = freq_approx_victim(map);
-    size_t old_count = map->counts[victim];
-    size_t new_count = 0;
-    size_t replacements = 0;
-    if (tf_size_add(old_count, 1, &new_count) != TF_OK ||
-        tf_size_add(st->approx_replacements, 1, &replacements) != TF_OK) {
-        return -1;
-    }
-
-    char *dup = strdup(key);
-    if (!dup) return -1;
-    size_t old_key_bytes = 0;
-    size_t new_key_bytes_delta = 0;
-    size_t new_key_bytes = 0;
-    if (tf_size_add(strlen(map->keys[victim]), 1, &old_key_bytes) != TF_OK ||
-        tf_size_add(strlen(dup), 1, &new_key_bytes_delta) != TF_OK ||
-        map->key_bytes < old_key_bytes ||
-        tf_size_add(map->key_bytes - old_key_bytes, new_key_bytes_delta, &new_key_bytes) != TF_OK) {
-        free(dup);
-        return -1;
-    }
-
-    free(map->keys[victim]);
-    map->keys[victim] = dup;
-    map->key_bytes = new_key_bytes;
-    map->counts[victim] = new_count;
-    map->errors[victim] = old_count;
-    st->approx_replacements = replacements;
-    return 0;
-}
-
-static int freq_add(frequency_state *st, const char *key, const tf_batch *b, size_t row, size_t row_no, tf_side_channels *side) {
-    freq_map *map = &st->map;
-    if (st->overflow_other && st->other_label && strcmp(key, st->other_label) == 0) {
-        if (tf_size_add(st->other_count, 1, &st->other_count) != TF_OK) return -1;
-        return 0;
-    }
-    size_t idx = 0;
-    if (freq_find(map, key, &idx)) {
-        if (tf_size_add(map->counts[idx], 1, &map->counts[idx]) != TF_OK) return -1;
-        return 0;
-    }
-    if (st->approximate) {
-        if (st->max_values == 0) return -1;
-        if (map->count < st->max_values) {
-            if (freq_map_add_entry(map, key, 1, 0) != 0) return -1;
-        } else {
-            if (freq_approx_replace(st, key) != 0) return -1;
+    if (map->count) {
+        size_t id = map->slots[frequency_slot(map, key)];
+        if (id) {
+            size_t *count = &map->entries[id - 1].count;
+            return tf_size_add(*count, 1, count);
         }
-        if (frequency_check_state_bytes(st, side) != 0) return -1;
-        return 0;
     }
-    if (st->max_values > 0 && map->count >= st->max_values) {
-        if (st->overflow_other) {
-            if (tf_size_add(st->other_count, 1, &st->other_count) != TF_OK) return -1;
-            if (emit_frequency_overflow_audit(st, key, b, row, row_no, side) != TF_OK) return -1;
-            return 0;
+    char *value = frequency_value(b, row, cols, n_cols);
+    if (!value) return TF_ERROR;
+    int full = st->max_values && map->count >= st->max_values;
+    int label = st->overflow_other && !strcmp(value, st->other_label);
+    if (label || (full && !st->approximate)) {
+        if (!st->overflow_other) {
+            free(value);
+            return frequency_limit_error(st, side);
         }
-        if (frequency_limit_error(st, side) != TF_OK) return -1;
-        return -1;
+        int rc = tf_size_add(st->other_count, 1, &st->other_count);
+        if (rc == TF_OK && !label)
+            rc = emit_frequency_overflow_audit(st, value, b, row, row_no, side);
+        free(value);
+        return rc;
     }
-    if (freq_map_add_entry(map, key, 1, 0) != 0) return -1;
-    if (frequency_check_state_bytes(st, side) != 0) return -1;
-    return 0;
+
+    /* Approximate mode replaces a minimum counter and inherits its error.
+     * Rebuild the bounded index to keep probe chains intact after eviction. */
+    if (!full && map->count == map->cap && frequency_grow(map) != TF_OK) goto fail;
+    size_t id = full ? frequency_victim(map) : map->count;
+    freq_entry old = full ? map->entries[id] : (freq_entry){0};
+    size_t key_bytes = map->key_bytes, identity_bytes = map->identity_bytes;
+    if (full) {
+        key_bytes -= strlen(old.value) + 1;
+        identity_bytes -= strlen(old.key) + 1;
+    }
+    if (tf_size_add(key_bytes, strlen(value) + 1, &key_bytes) != TF_OK ||
+        tf_size_add(identity_bytes, strlen(key) + 1, &identity_bytes) != TF_OK ||
+        old.count == SIZE_MAX || (full && st->approx_replacements == SIZE_MAX)) goto fail;
+    char *identity = strdup(key);
+    char *display = strdup(value);
+    if (!identity || !display) { free(identity); free(display); goto fail; }
+    free(value);
+    free(old.key);
+    free(old.value);
+    map->entries[id] = (freq_entry){identity, display, old.count + 1, old.count};
+    map->key_bytes = key_bytes;
+    map->identity_bytes = identity_bytes;
+    if (full) {
+        st->approx_replacements++;
+        frequency_index(map);
+    } else {
+        map->slots[frequency_slot(map, key)] = id + 1;
+        map->count++;
+    }
+    return frequency_check_state_bytes(st, side);
+fail:
+    free(value);
+    return TF_ERROR;
 }
 
 static int frequency_process(tf_step *self, tf_batch *in, tf_batch **out,
@@ -379,39 +302,33 @@ static int frequency_process(tf_step *self, tf_batch *in, tf_batch **out,
     frequency_state *st = self->state;
     *out = NULL;
 
-    size_t n_keys;
-    int *col_indices;
+    size_t n_keys = st->n_cols ? st->n_cols : in->n_cols;
+    int *col_indices = tf_mallocarray_checked(n_keys ? n_keys : 1, sizeof(int));
+    if (!col_indices) return TF_ERROR;
     if (st->n_cols > 0) {
-        n_keys = st->n_cols;
-        col_indices = tf_mallocarray_checked(n_keys ? n_keys : 1, sizeof(int));
-        if (!col_indices) return TF_ERROR;
         for (size_t k = 0; k < n_keys; k++) {
             col_indices[k] = tf_batch_col_index(in, st->cols[k]);
             if (col_indices[k] < 0) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "frequency: column '%s' not found",
                          st->cols[k] ? st->cols[k] : "");
-                int err_rc = frequency_write_error(side, msg);
                 free(col_indices);
-                if (err_rc != TF_OK) return TF_ERROR;
+                if (frequency_write_error(side, msg) != TF_OK) return TF_ERROR;
                 return TF_ERROR;
             }
         }
     } else {
-        n_keys = in->n_cols;
-        col_indices = tf_mallocarray_checked(n_keys ? n_keys : 1, sizeof(int));
-        if (!col_indices) return TF_ERROR;
         for (size_t k = 0; k < n_keys; k++) col_indices[k] = (int)k;
     }
 
     size_t row_base = st->row_index;
     for (size_t r = 0; r < in->n_rows; r++) {
-        char *key = build_freq_key(in, r, col_indices, n_keys);
+        char *key = build_group_key(in, r, col_indices, n_keys);
         if (!key) { free(col_indices); return TF_ERROR; }
         size_t row_no = 0;
         if (tf_size_add(row_base, r, &row_no) != TF_OK ||
             tf_size_add(row_no, 1, &row_no) != TF_OK ||
-            freq_add(st, key, in, r, row_no, side) != 0) {
+            freq_add(st, key, in, col_indices, n_keys, r, row_no, side) != 0) {
             free(key);
             free(col_indices);
             return TF_ERROR;
@@ -436,92 +353,40 @@ static int frequency_flush(tf_step *self, tf_batch **out, tf_side_channels *side
     if (tf_size_add(st->map.count, st->other_count > 0 ? 1u : 0u, &n) != TF_OK) return TF_ERROR;
     if (n == 0) return TF_OK;
 
-    const char **keys = tf_mallocarray_checked(n, sizeof(char *));
-    size_t *counts = tf_mallocarray_checked(n, sizeof(size_t));
-    size_t *errors = tf_mallocarray_checked(n, sizeof(size_t));
-    size_t *indices = tf_mallocarray_checked(n, sizeof(size_t));
-    if (!keys || !counts || !errors || !indices) {
-        free(keys); free(counts); free(errors); free(indices);
-        return TF_ERROR;
-    }
-    for (size_t i = 0; i < st->map.count; i++) {
-        keys[i] = st->map.keys[i];
-        counts[i] = st->map.counts[i];
-        errors[i] = st->map.errors[i];
-    }
-    if (st->other_count > 0) {
-        keys[st->map.count] = st->other_label ? st->other_label : "__other__";
-        counts[st->map.count] = st->other_count;
-        errors[st->map.count] = 0;
-    }
-    for (size_t i = 0; i < n; i++) indices[i] = i;
+    freq_entry *rows = tf_mallocarray_checked(n, sizeof(*rows));
+    if (!rows) return TF_ERROR;
+    if (st->map.count) memcpy(rows, st->map.entries, st->map.count * sizeof(*rows));
+    if (st->other_count)
+        rows[st->map.count] = (freq_entry){"", st->other_label, st->other_count, 0};
+    qsort(rows, n, sizeof(*rows), frequency_compare);
 
-    /* Simple sort by count desc, error asc, then value asc for deterministic ties. */
-    for (size_t i = 0; i < n - 1; i++) {
-        for (size_t j = i + 1; j < n; j++) {
-            size_t a = indices[i], b = indices[j];
-            if (counts[b] > counts[a] ||
-                (counts[b] == counts[a] &&
-                 (errors[b] < errors[a] ||
-                  (errors[b] == errors[a] && strcmp(keys[b], keys[a]) < 0)))) {
-                size_t tmp = indices[i]; indices[i] = indices[j]; indices[j] = tmp;
-            }
-        }
-    }
-
-    size_t out_cols = st->approximate ? 3u : 2u;
-    tf_batch *ob = tf_batch_create(out_cols, n);
-    if (!ob) { free(keys); free(counts); free(errors); free(indices); return TF_ERROR; }
-    if (tf_batch_set_schema(ob, 0, "value", TF_TYPE_STRING) != TF_OK ||
-        tf_batch_set_schema(ob, 1, "count", TF_TYPE_INT64) != TF_OK) {
-        tf_batch_free(ob);
-        free(keys); free(counts); free(errors); free(indices);
-        return TF_ERROR;
-    }
-    if (st->approximate &&
-        tf_batch_set_schema(ob, 2, "error", TF_TYPE_INT64) != TF_OK) {
-        tf_batch_free(ob);
-        free(keys); free(counts); free(errors); free(indices);
-        return TF_ERROR;
-    }
-
+    tf_batch *ob = tf_batch_create(st->approximate ? 3 : 2, n);
+    if (!ob || tf_batch_set_schema(ob, 0, "value", TF_TYPE_STRING) != TF_OK ||
+        tf_batch_set_schema(ob, 1, "count", TF_TYPE_INT64) != TF_OK ||
+        (st->approximate && tf_batch_set_schema(ob, 2, "error", TF_TYPE_INT64) != TF_OK))
+        goto fail;
     for (size_t i = 0; i < n; i++) {
         if (tf_batch_ensure_capacity(ob, i + 1) != TF_OK ||
-            tf_batch_set_string(ob, i, 0, keys[indices[i]]) != TF_OK ||
-            tf_batch_set_int64(ob, i, 1, (int64_t)counts[indices[i]]) != TF_OK) {
-            tf_batch_free(ob);
-            free(keys); free(counts); free(errors); free(indices);
-            return TF_ERROR;
-        }
-        if (st->approximate &&
-            tf_batch_set_int64(ob, i, 2, (int64_t)errors[indices[i]]) != TF_OK) {
-            tf_batch_free(ob);
-            free(keys); free(counts); free(errors); free(indices);
-            return TF_ERROR;
-        }
-        if (tf_batch_expose_row(ob, i) != TF_OK) {
-            tf_batch_free(ob);
-            free(keys); free(counts); free(errors); free(indices);
-            return TF_ERROR;
-        }
+            tf_batch_set_string(ob, i, 0, rows[i].value) != TF_OK ||
+            tf_batch_set_int64(ob, i, 1, (int64_t)rows[i].count) != TF_OK ||
+            (st->approximate && tf_batch_set_int64(ob, i, 2, (int64_t)rows[i].error) != TF_OK) ||
+            tf_batch_expose_row(ob, i) != TF_OK) goto fail;
     }
-
-    free(keys); free(counts); free(errors); free(indices);
+    free(rows);
     *out = ob;
     return TF_OK;
+fail:
+    free(rows);
+    tf_batch_free(ob);
+    return TF_ERROR;
 }
 
 static size_t frequency_retained_state_bytes(const frequency_state *st) {
     if (!st) return 0;
-    size_t slot_width = 0;
-    size_t slot_bytes = 0;
-    size_t bytes = st->map.key_bytes;
-    if (tf_size_add(sizeof(char *), sizeof(size_t), &slot_width) != TF_OK ||
-        tf_size_add(slot_width, sizeof(size_t), &slot_width) != TF_OK ||
-        tf_size_mul(st->map.cap, slot_width, &slot_bytes) != TF_OK ||
-        tf_size_add(bytes, slot_bytes, &bytes) != TF_OK) {
-        return SIZE_MAX;
-    }
+    size_t bytes, slots;
+    if (tf_size_mul(st->map.cap, sizeof(freq_entry) + 2 * sizeof(size_t), &slots) != TF_OK ||
+        tf_size_add(st->map.key_bytes, st->map.identity_bytes, &bytes) != TF_OK ||
+        tf_size_add(bytes, slots, &bytes) != TF_OK) return SIZE_MAX;
     if (st->other_label) {
         size_t label_bytes = 0;
         if (tf_size_add(strlen(st->other_label), 1, &label_bytes) != TF_OK ||
@@ -559,8 +424,12 @@ static void frequency_state_free(frequency_state *st) {
         }
         free(st->cols);
         free(st->other_label);
-        for (size_t i = 0; i < st->map.count; i++) free(st->map.keys[i]);
-        free(st->map.keys); free(st->map.counts); free(st->map.errors);
+        for (size_t i = 0; i < st->map.count; i++) {
+            free(st->map.entries[i].key);
+            free(st->map.entries[i].value);
+        }
+        free(st->map.entries);
+        free(st->map.slots);
         free(st);
     }
 }

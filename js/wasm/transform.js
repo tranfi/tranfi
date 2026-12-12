@@ -983,6 +983,23 @@ function createTransformAPI(wasm) {
       }
     }
 
+    sha256(schema, options = {}) {
+      var effective = resolvedLimits(options.limits)
+      var owner = schemaOwner(schema, effective)
+      var limits = null
+      try {
+        limits = limitsOwner(options.limits, effective)
+        return decoder.decode(bytesFromHandle(callForHandle(
+          'tf_wasm_transform_recipe_sha256', [
+            this._requireOpen(), owner.pointer, limits ? limits.pointer : 0
+          ]
+        )))
+      } finally {
+        free(limits)
+        owner.free()
+      }
+    }
+
     analyzer(schema, options) {
       var runtime = runtimeOptions(options)
       var schemaAllocation = null
