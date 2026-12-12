@@ -1499,7 +1499,8 @@ JSONL or text. It exits when the batch fills or input ends. The default is
 10 rows and the range is 1–100. The `(limit)` marker means the batch filled.
 There may be more rows. The viewer can read ahead in the current chunk and
 doesn't validate the rest of the stream. Each input record is limited to 1 MiB.
-CSV and TSV keep leading zeros. A null appears as `∅`.
+CSV and TSV keep leading zeros. JSONL numbers use the same round-trip
+format as JSONL output. A null appears as `∅`.
 
 Use `view 5 width=60` for a compact table or `view 2 vertical` to print
 name/value pairs for each record. Width follows the terminal where available,

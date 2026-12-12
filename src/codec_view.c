@@ -84,7 +84,7 @@ static int value(tf_batch *b, size_t r, size_t c, tf_buffer *out, size_t width,
     char buf[64];
     const char *text = "\xe2\x88\x85";
     if (!tf_batch_is_null(b, r, c) &&
-        tf_batch_format_cell_as_string(b, r, c, TF_CELL_STRING_HUMAN, buf, sizeof(buf), &text) != TF_OK)
+        tf_batch_format_cell_as_string(b, r, c, TF_CELL_STRING_ROUNDTRIP, buf, sizeof(buf), &text) != TF_OK)
         return TF_ERROR;
     return cell(out, text, width, measured, pad);
 }

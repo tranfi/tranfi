@@ -68,6 +68,8 @@ class CliFormats(unittest.TestCase):
         self.cases(['view'], b'name,age\n', b'name  age\n----  ---\n0 rows\n')
         self.cases(['view'], b'', b'0 rows\n')
         self.cases(['view'], b'id\n001\n', b'id\n---\n001\n1 row\n')
+        self.cases(['view'], b'{"x":1.2345678901234567}\n{"x":1.2345678901234565}\n',
+                   b'x\n------------------\n1.2345678901234567\n1.2345678901234565\n2 rows\n')
         self.cases(['view'], 'city,id\n東京,1\ne\u0301,2\n'.encode(),
                    'city  id\n----  --\n東京  1\ne\u0301     2\n2 rows\n'.encode())
         self.cases(['view', '1'], b'k\n"a\nb"\nother\n', b'k\n----\na\\nb\n1 row (limit)\n')
