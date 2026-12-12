@@ -760,7 +760,9 @@ their own compatibility tests and SQL-generation rules.
 
 ### Browser (WASM + DuckDB-WASM)
 
-In the browser, use `@duckdb/duckdb-wasm` with the tranfi WASM module:
+In the browser, use `@duckdb/duckdb-wasm` with the Tranfi WASM module.
+For this example, serve `duckdb-browser-mvp.worker.js` and `duckdb-mvp.wasm`
+from the same package's `dist/` directory at your site's root.
 
 <!-- readme-test: browser -->
 ```js
@@ -772,16 +774,23 @@ const tf = await createTranfi()
 // SQL generation (synchronous, no DuckDB needed)
 const sql = tf.compileToSql('csv | filter "age > 25" | csv', { dialect: 'duckdb' })
 
-// Full execution with DuckDB-WASM
-const db = new duckdb.AsyncDuckDB(...)
-await db.instantiate(...)
-
-const result = await tf.runDuckDB(db, 'csv | filter "age > 25" | csv', csvData)
-console.log(result.outputText)  // CSV output
-console.log(result.rows)        // Array of row objects
+const csvData = 'name,age\nAlice,30\nBetty,20\n'
+const worker = new Worker('/duckdb-browser-mvp.worker.js')
+const db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker)
+try {
+  await db.instantiate('/duckdb-mvp.wasm')
+  const result = await tf.runDuckDB(db, 'csv | filter "age > 25" | csv', csvData)
+  console.log(result.outputText)
+  console.log(result.rows)
+} finally {
+  await db.terminate()
+}
 ```
 
-`runDuckDB` accepts string, `Uint8Array`, or `File` objects as data input.
+`runDuckDB` accepts a string, a `Uint8Array` or a browser `File`. It copies
+input bytes before transferring them to the worker and registers files by
+handle. Each run closes its connection and removes its temporary file.
+The caller owns the database and can reuse it across runs.
 
 ## Advanced
 

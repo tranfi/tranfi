@@ -1,5 +1,8 @@
 
 var createTransformAPI = require('./transform.js')
+const { rowsToCsv } = require('../src/engines/duckdb_csv.js')
+// DuckDBDataProtocol.BROWSER_FILEREADER in the optional DuckDB-WASM peer.
+const BROWSER_FILEREADER = 2
 
 var BLOCKING_OPS = {
   'sort': true,
@@ -686,50 +689,29 @@ async function createTranfi() {
      * @returns {Promise<{output: Uint8Array, outputText: string, rows: Array}>}
      */
     async runDuckDB(db, dsl, data) {
-      var sql = this.compileToSql(dsl)
-      var conn = await db.connect()
-
+      const sql = this.compileToSql(dsl)
+      // DuckDB transfers the input buffer to its worker. Keep caller-owned
+      // bytes intact and give concurrent queries distinct virtual files.
+      const id = globalThis.crypto.getRandomValues(new Uint32Array(4)).join('_')
+      const file = `tranfi_${id}.csv`
+      const conn = await db.connect()
       try {
-        // Register input data as a table
         if (typeof data === 'string' || data instanceof Uint8Array) {
-          var buf = data instanceof Uint8Array ? data : new TextEncoder().encode(data)
-          await db.registerFileBuffer('input.csv', buf)
-          sql = sql.replaceAll('input_data', "read_csv('input.csv')")
-        } else if (data && data.name) {
-          // File object
-          await db.registerFileHandle(data.name, data)
-          sql = sql.replaceAll('input_data', "read_csv('" + data.name + "')")
+          const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data)
+          await db.registerFileBuffer(file, bytes)
+        } else if (typeof File !== 'undefined' && data instanceof File) {
+          await db.registerFileHandle(file, data, BROWSER_FILEREADER, true)
         } else {
           throw new Error('data must be a string, Uint8Array, or File')
         }
-
-        var result = await conn.query(sql)
-        var rows = result.toArray().map(function(row) { return row.toJSON() })
-
-        // Convert to CSV
-        var output = ''
-        if (rows.length > 0) {
-          var cols = Object.keys(rows[0])
-          output = cols.join(',') + '\n'
-          for (var i = 0; i < rows.length; i++) {
-            var vals = cols.map(function(c) {
-              var v = rows[i][c]
-              if (v === null || v === undefined) return ''
-              var s = String(v)
-              if (s.indexOf(',') >= 0 || s.indexOf('"') >= 0 || s.indexOf('\n') >= 0) {
-                return '"' + s.replace(/"/g, '""') + '"'
-              }
-              return s
-            })
-            output += vals.join(',') + '\n'
-          }
-        }
-
-        var outputBytes = new TextEncoder().encode(output)
-        return {
-          output: outputBytes,
-          rows: rows,
-          get outputText() { return output }
+        try {
+          await conn.query(`CREATE TEMP VIEW input_data AS SELECT * FROM read_csv('${file}', header=true)`)
+          const result = await conn.query(sql)
+          const rows = result.toArray().map(row => row.toJSON())
+          const outputText = rowsToCsv(rows, result.schema.fields.map(f => f.name))
+          return { output: new TextEncoder().encode(outputText), rows, outputText }
+        } finally {
+          await db.dropFile(file)
         }
       } finally {
         await conn.close()

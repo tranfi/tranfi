@@ -9,17 +9,9 @@ const { writeFile, unlink } = require('fs/promises')
 const { tmpdir } = require('os')
 const { join } = require('path')
 const { randomBytes } = require('crypto')
-const { PipelineResult } = require('../pipeline.js')
+const { PipelineResult, compileToSql } = require('../pipeline.js')
 const { memoryForEngine } = require('../memory_policy.js')
-
-let _compileToSql = null
-
-async function getCompileToSql() {
-  if (_compileToSql) return _compileToSql
-  const { compileToSql } = require('../pipeline.js')
-  _compileToSql = compileToSql
-  return _compileToSql
-}
+const { rowsToCsv } = require('./duckdb_csv.js')
 
 class DuckDBEngine {
   async run(dsl, { input, inputFile, memory, spillDir } = {}) {
@@ -33,8 +25,7 @@ class DuckDBEngine {
       )
     }
 
-    const compileToSql = await getCompileToSql()
-    let sql = await compileToSql(dsl)
+    const sql = await compileToSql(dsl)
 
     const db = new duckdb.Database(':memory:')
     const conn = db.connect()
@@ -55,19 +46,14 @@ class DuckDBEngine {
         if (optimizers.length) await runSql(conn, "SET disabled_optimizers = 'type_pushdown'")
       }
 
-      if (inputFile) {
-        sql = sql.replaceAll('input_data', `read_csv('${sqlString(inputFile)}', auto_detect=true, header=true)`)
-      } else if (input) {
-        const buf = typeof input === 'string' ? Buffer.from(input, 'utf-8') : input
+      if (!inputFile) {
+        if (input == null) throw new Error('Either input or inputFile must be provided')
         tmpPath = join(tmpdir(), `tranfi_${randomBytes(8).toString('hex')}.csv`)
-        await writeFile(tmpPath, buf)
-        sql = sql.replaceAll('input_data', `read_csv('${sqlString(tmpPath)}', auto_detect=true, header=true)`)
-      } else {
-        throw new Error('Either input or inputFile must be provided')
+        await writeFile(tmpPath, input)
       }
-
-      const rows = await queryAll(conn, sql)
-      const output = rowsToCsv(rows)
+      // Bind the relation without rewriting identifiers or literals in the query.
+      await runSql(conn, `CREATE TEMP VIEW input_data AS SELECT * FROM read_csv('${sqlString(inputFile || tmpPath)}', auto_detect=true, header=true)`)
+      const output = await queryCsv(conn, sql)
 
       return new PipelineResult(
         Buffer.from(output, 'utf-8'),
@@ -107,43 +93,22 @@ function queryAll(conn, sql) {
   })
 }
 
-function rowsToCsv(rows) {
-  if (!rows || rows.length === 0) return ''
-  const cols = Object.keys(rows[0])
-  const lines = [cols.join(',')]
-  for (const row of rows) {
-    const vals = cols.map(c => {
-      const v = row[c]
-      if (v === null || v === undefined) return ''
-      const s = formatDuckValue(v)
-      if (s.includes(',') || s.includes('"') || s.includes('\n')) {
-        return '"' + s.replace(/"/g, '""') + '"'
-      }
-      return s
+function queryCsv(conn, sql) {
+  return new Promise((resolve, reject) => {
+    const stmt = conn.prepare(sql, err => {
+      if (err) return reject(err)
+      stmt.all((err, rows) => {
+        try {
+          if (err) return reject(err)
+          resolve(rowsToCsv(rows, stmt.columns().map(c => c.name)))
+        } catch (error) {
+          reject(error)
+        } finally {
+          stmt.finalize()
+        }
+      })
     })
-    lines.push(vals.join(','))
-  }
-  return lines.join('\n') + '\n'
-}
-
-function formatDuckValue(value) {
-  if (typeof value !== 'number') return String(value)
-  if (!Number.isFinite(value)) return String(value)
-  if (Object.is(value, -0)) return '-0'
-  if (value === 0) return '0'
-  const sign = value < 0 ? '-' : ''
-  // Omitting fractionDigits requests shortest roundtrip digits, not a precision.
-  const [mantissa, scale] = Math.abs(value).toExponential().split('e')
-  const digits = mantissa.replace('.', '')
-  const exponent = Number(scale)
-  if (exponent >= -4 && exponent < 16) {
-    const point = exponent + 1
-    if (point <= 0) return sign + '0.' + '0'.repeat(-point) + digits
-    if (point >= digits.length) return sign + digits + '0'.repeat(point - digits.length)
-    return sign + digits.slice(0, point) + '.' + digits.slice(point)
-  }
-  return sign + mantissa + 'e' + (exponent < 0 ? '-' : '+') +
-    String(Math.abs(exponent)).padStart(2, '0')
+  })
 }
 
 let _engine = null

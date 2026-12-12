@@ -4508,6 +4508,21 @@ if (hasDuckDB) {
     }
   })
 
+  await test('duckdb preserves input_data identifiers and literals', async () => {
+    const input = 'input_data,my_input_data\ninput_data,7\nother,8\n'
+    const dsl = 'csv | grep input_data input_data | select input_data,my_input_data | csv'
+    const result = await pipeline(dsl, { engine: 'duckdb' }).run({ input })
+    assert(result.outputText === 'input_data,my_input_data\ninput_data,7\n', result.outputText)
+  })
+
+  await test('duckdb escapes CSV headers and preserves empty schemas', async () => {
+    const input = '"item,code",qty\nA,2\n'
+    const all = await pipeline('csv | csv', { engine: 'duckdb' }).run({ input })
+    assert(all.outputText === input, all.outputText)
+    const empty = await pipeline('csv | filter "qty > 5" | csv', { engine: 'duckdb' }).run({ input })
+    assert(empty.outputText === '"item,code",qty\n', empty.outputText)
+  })
+
   await test('duckdb filter', async () => {
     const r = await pipeline('csv | filter "col(\'age\') > 25" | csv', { engine: 'duckdb' })
       .run({ input: csvData })

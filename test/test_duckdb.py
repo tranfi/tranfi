@@ -112,6 +112,12 @@ class TestCompileToSql:
 
 
 class TestDuckDBEngine:
+    def test_input_relation_name_is_also_valid_data(self):
+        data = b'input_data,my_input_data\ninput_data,7\nother,8\n'
+        dsl = 'csv | grep input_data input_data | select input_data,my_input_data | csv'
+        r = tf.pipeline(dsl, engine='duckdb').run(input=data)
+        assert r.output_text == 'input_data,my_input_data\ninput_data,7\n'
+
     def test_passthrough(self):
         r = tf.pipeline('csv | csv', engine='duckdb').run(input=CSV_DATA)
         lines = r.output_text.strip().split('\n')

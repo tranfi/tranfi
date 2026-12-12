@@ -143,15 +143,20 @@ class DuckDBEngine:
                 conn.execute("SET disabled_optimizers = 'type_pushdown'")
 
             if input_file:
-                sql = sql.replace('input_data', f"read_csv('{_sql_string(input_file)}', auto_detect=true, header=true)")
+                source = input_file
             elif input is not None:
                 fd, tmp_path = tempfile.mkstemp(suffix='.csv')
-                os.write(fd, input)
-                os.close(fd)
-                sql = sql.replace('input_data', f"read_csv('{_sql_string(tmp_path)}', auto_detect=true, header=true)")
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(input)
+                source = tmp_path
             else:
                 raise ValueError("Either input or input_file must be provided")
 
+            # The relation name may also occur in column names or string literals.
+            conn.execute(
+                "CREATE TEMP VIEW input_data AS SELECT * FROM "
+                f"read_csv('{_sql_string(source)}', auto_detect=true, header=true)"
+            )
             result = conn.execute(sql)
             description = result.description
             df = _normalize_duckdb_dataframe(result.fetchdf(), description)

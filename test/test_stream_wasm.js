@@ -2,6 +2,44 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const createTranfi = require('../js/wasm')
 
+test('DuckDB runs isolate files and release them after success or failure', async () => {
+  const tf = await createTranfi()
+  const files = new Map()
+  let closed = 0
+  const dsl = 'csv | select input_data | csv'
+  const db = {
+    async registerFileBuffer(name, bytes) {
+      assert(!files.has(name))
+      files.set(name, structuredClone(bytes, { transfer: [bytes.buffer] }))
+    },
+    async dropFile(name) { assert(files.delete(name)) },
+    async connect() {
+      let file
+      return {
+        async query(sql) {
+          if (!file) {
+            file = sql.match(/read_csv\('([^']+)'/)[1]
+            assert(files.has(file))
+            return
+          }
+          assert.equal(sql, tf.compileToSql(dsl))
+          if (files.get(file)[0] === 0) throw new Error('query failed')
+          return { schema: { fields: [{ name: 'a,b' }] }, toArray: () => [] }
+        },
+        async close() { ++closed }
+      }
+    }
+  }
+  const input = new TextEncoder().encode('input_data\n123\n')
+  const [a, b] = await Promise.all([tf.runDuckDB(db, dsl, input), tf.runDuckDB(db, dsl, input)])
+  assert.equal(new TextDecoder().decode(input), 'input_data\n123\n')
+  assert.equal(a.outputText, '"a,b"\n')
+  assert.equal(b.outputText, a.outputText)
+  await assert.rejects(tf.runDuckDB(db, dsl, new Uint8Array([0])), /query failed/)
+  assert.equal(files.size, 0)
+  assert.equal(closed, 3)
+})
+
 test('streamed preview records preserve dates and integers beyond JSON precision', async () => {
   const tf = await createTranfi(), parts = []
   const bytes = new TextEncoder().encode('date,timestamp,id\n2020-02-03,2020-02-03T04:05:06Z,9007199254740993\n')
