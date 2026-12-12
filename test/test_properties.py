@@ -26,6 +26,8 @@ import io
 import json
 import struct
 import tempfile
+from fractions import Fraction
+import math
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'py'))
@@ -115,6 +117,43 @@ def test_frequency_matches_min_counter_replacement(limit):
     output = run_pipeline(f'csv batch_size=17 | frequency k mode=approx max_values={limit} | csv',
                           make_csv(['k'], [[k] for k in keys]), chunk_size=101)
     assert parse_csv_output(output) == (['value', 'count', 'error'], expected)
+
+
+def test_stats_promotes_only_the_mixed_metric_with_a_wide_endpoint():
+    data = b'id,y,z\n9007199254740993,1.25,a\n1,2.1,b\n'
+    for op in ('stats', 'scan'):
+        result = run_pipeline(f'csv | {op} min,max | jsonl', data)
+        assert parse_jsonl_output(result) == [
+            {'column': 'id', 'min': 1, 'max': '9007199254740993'},
+            {'column': 'y', 'min': 1.25, 'max': '2.1'},
+            {'column': 'z', 'min': None, 'max': None},
+        ]
+
+
+@settings(max_examples=100, deadline=None)
+@given(st.lists(st.floats(allow_nan=False, allow_infinity=False), min_size=1, max_size=40))
+def test_stats_sum_and_average_round_once(values):
+    total = sum(map(Fraction, values))
+    try:
+        expected = float(total)
+    except OverflowError:
+        expected = -math.inf if total < 0 else math.inf
+    data = make_csv(['x'], [[repr(v)] for v in values])
+    for batch in (1, 17):
+        _, rows = parse_csv_output(run_pipeline(
+            f'csv batch_size={batch} | stats sum,avg | csv', data))
+        assert float(rows[0][1]) == expected
+        assert float(rows[0][2]) == float(total / len(values))
+
+
+def test_stats_quartile_sketch_replays_prefix_in_order():
+    # The 65th observation switches to P². These are the streaming results
+    # for the original order, including all 64 observations in the prefix.
+    data = make_csv(['x'], [[i * 37 % 99] for i in range(1, 66)])
+    for batch in (1, 3, 64, 65):
+        _, rows = parse_csv_output(run_pipeline(
+            f'csv batch_size={batch} | stats median,p25,p75 | csv', data))
+        assert list(map(float, rows[0][1:])) == pytest.approx([49, 28.621769076554234, 73.70833333333333])
 
 
 def test_stats_subsets_match_full_profile():

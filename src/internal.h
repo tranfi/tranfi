@@ -465,6 +465,10 @@ typedef struct {
     tf_type types[TF_STAT_N];
 } tf_stats_layout;
 
+static inline bool tf_stats_integral(tf_type type) {
+    return type == TF_TYPE_INT64 || type == TF_TYPE_DATE || type == TF_TYPE_TIMESTAMP;
+}
+
 void tf_stats_select(tf_stats_layout *layout, const cJSON *args, int scan);
 int tf_stats_name_valid(const char *name);
 tf_step *tf_stats_create(const cJSON *args);

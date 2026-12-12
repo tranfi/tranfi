@@ -331,6 +331,42 @@ class CliFormats(unittest.TestCase):
         self.cases(['csv batch_size=1 | stats sum,avg | csv'],
                    b'x\n9007199254740993\n-9007199254740992\n', b'column,sum,avg\nx,1,0.5\n')
 
+    def test_stats_integer_endpoints(self):
+        data = b'x,name\n9007199254740993,a\n9007199254740992,b\n'
+        self.cases(['csv batch_size=1 | stats min,max | jsonl'], data,
+                   b'{"column":"x","min":9007199254740992,"max":9007199254740993}\n'
+                   b'{"column":"name","min":null,"max":null}\n')
+        limits = b'x\n9223372036854775807\n-9223372036854775808\n'
+        self.cases(['csv | scan min,max | jsonl safe_integers=true'], limits,
+                   b'{"column":"x","min":"-9223372036854775808","max":"9223372036854775807"}\n')
+        self.cases(['csv | stats min,max | csv'],
+                   b'x,y\n-9007199254740993,1.25\n9223372036854775807,2.1\n',
+                   b'column,min,max\nx,-9007199254740993,9223372036854775807\ny,1.25,2.1\n')
+        self.cases(['csv | stats max | jsonl'], b'x,y\n90,1.25\n',
+                   b'{"column":"x","max":90}\n{"column":"y","max":1.25}\n')
+
+    def test_stats_overflow_cancellation(self):
+        for rows, expected in [
+                ([1e308, 1e308, -1e308, -1e308], '0,0'),
+                ([-1e308, -1e308, 1, 1e308, 1e308], '1,0.2'),
+                ([1e308, 5e-324, 1e308, -1e308, -1e308], '5e-324,0'),
+                ([1e308, 1e308], 'inf,1e+308'),
+                ([sys.float_info.max] * 3 + [-sys.float_info.max] * 2,
+                 '1.7976931348623157e+308,3.5953862697246315e+307'),
+                ([1e283, -sys.float_info.max, 2.0**969, -2.0**969, -1.0, 1.0,
+                  sys.float_info.max, 1.0, -1e283], '1,0.1111111111111111'),
+                ([-sys.float_info.max] * 4, '-inf,-1.7976931348623157e+308')]:
+            data = 'x\n' + ''.join(f'{v}\n' for v in rows)
+            self.cases(['csv batch_size=1 | stats sum,avg | csv'], data.encode(),
+                       f'column,sum,avg\nx,{expected}\n'.encode())
+
+    def test_stats_quartile_buffer(self):
+        for rows, expected in [(range(1, 7), '3.5,2.25,4.75'),
+                               (range(64, 0, -1), '32.5,16.75,48.25')]:
+            data = 'x\n' + ''.join(f'{v}\n' for v in rows)
+            self.cases(['csv batch_size=1 | scan median,p25,p75 | csv'], data.encode(),
+                       f'column,median,p25,p75\nx,{expected}\n'.encode())
+
     def test_table_display(self):
         self.cases(['--allow-blocking', 'table', 'max_width=2', 'max_rows=2'],
                    'éñç,v\né🙂z,1\n東,2\nskip,3\n'.encode(),

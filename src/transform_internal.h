@@ -59,7 +59,8 @@ typedef enum tf_transform_output_role {
     TF_TRANSFORM_ROLE_VALUE = 0,
     TF_TRANSFORM_ROLE_LABEL,
     TF_TRANSFORM_ROLE_ONEHOT,
-    TF_TRANSFORM_ROLE_BINARY
+    TF_TRANSFORM_ROLE_BINARY,
+    TF_TRANSFORM_ROLE_MISSING
 } tf_transform_output_role;
 
 typedef enum tf_transform_schema_category_kind {
@@ -91,6 +92,7 @@ typedef struct tf_transform_recipe_column {
     char *source_id;
     size_t source_id_len;
     tf_transform_column_kind kind;
+    int missing_indicator;
     uint64_t infer_max_categories;
     tf_transform_impute_op impute;
     tf_transform_all_missing all_missing;
@@ -116,6 +118,7 @@ typedef struct tf_transform_recipe_column {
 struct tf_transform_recipe {
     atomic_uint refcount;
     size_t column_count;
+    size_t indicator_count;
     tf_transform_recipe_column *columns;
     uint64_t max_output_columns;
     uint64_t max_output_elements_per_apply;

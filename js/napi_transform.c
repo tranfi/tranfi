@@ -1056,10 +1056,14 @@ static int napi_transform_parse_table(
                 &data, &data_bytes, &item_size)) goto fail;
         stride = item_size;
         if (!direct_typed) {
+            napi_valuetype mask_type;
             if (!napi_transform_get_named_size(
                     env, config, "strideBytes", item_size, 0, &stride)
-                || !napi_transform_check(env, napi_has_named_property(
-                    env, config, "validity", &has_validity))) goto fail;
+                || !napi_transform_check(env, napi_get_named_property(
+                    env, config, "validity", &validity_value))
+                || !napi_transform_check(env, napi_typeof(
+                    env, validity_value, &mask_type))) goto fail;
+            has_validity = mask_type != napi_undefined && mask_type != napi_null;
         }
         if (handle->dtypes[i] == TF_VIEW_UTF8 && stride != item_size) {
             napi_throw_type_error(env, NULL, "UTF-8 arrays must be contiguous");
@@ -1070,9 +1074,7 @@ static int napi_transform_parse_table(
             goto fail;
         }
         if (has_validity) {
-            if (!napi_transform_check(env, napi_get_named_property(
-                    env, config, "validity", &validity_value))
-                || !napi_transform_parse_validity(
+            if (!napi_transform_parse_validity(
                     env, validity_value, &validity, &validity_bytes)
                 || !napi_transform_get_named_size(
                     env, config, "validityBitOffset", 0, 0, &bit_offset)

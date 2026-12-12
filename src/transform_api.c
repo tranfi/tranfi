@@ -888,16 +888,16 @@ static int generated_id_byte_is_plain(uint8_t byte) {
         || (byte >= (uint8_t)'0' && byte <= (uint8_t)'9');
 }
 
-static tf_transform_code generated_label_length(
-    const char *source, size_t source_len,
+static tf_transform_code generated_field_length(
+    const char *source, size_t source_len, const char *suffix,
     const tf_transform_runtime_copy *runtime, size_t *out,
     tf_transform_error **error) {
-    static const size_t suffix_len = sizeof("%3Alabel") - 1;
+    size_t suffix_len = strlen(suffix);
     size_t length = 0;
     if (!source || !runtime || !out)
         return tf_transform_set_error(
             error, TF_TRANSFORM_INTERNAL,
-            "generated label length arguments are invalid");
+            "generated field length arguments are invalid");
     for (size_t i = 0; i < source_len; ++i) {
         size_t added = generated_id_byte_is_plain((uint8_t)source[i]) ? 1u : 3u;
         if (i % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
@@ -907,35 +907,35 @@ static tf_transform_code generated_label_length(
         if (added > SIZE_MAX - length)
             return tf_transform_set_error(
                 error, TF_TRANSFORM_RESOURCE_LIMIT,
-                "generated label length overflows");
+                "generated field length overflows");
         length += added;
     }
     if (suffix_len > SIZE_MAX - length)
         return tf_transform_set_error(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
-            "generated label length overflows");
+            "generated field length overflows");
     length += suffix_len;
     if ((uint64_t)length > runtime->limits.max_string_bytes
         || (uint64_t)length + 1 > runtime->limits.max_allocation_bytes)
         return tf_transform_set_error(
             error, TF_TRANSFORM_RESOURCE_LIMIT,
-            "generated label string exceeds limits");
+            "generated field string exceeds limits");
     *out = length;
     return tf_transform_poll_cancel(runtime, error);
 }
 
-static tf_transform_code generated_label_write(
+static tf_transform_code generated_field_write(
     char *destination, size_t destination_len,
-    const char *source, size_t source_len,
+    const char *source, size_t source_len, const char *suffix,
     const tf_transform_runtime_copy *runtime,
     tf_transform_error **error) {
     static const char digits[] = "0123456789ABCDEF";
-    static const char suffix[] = "%3Alabel";
+    size_t suffix_len = strlen(suffix);
     size_t offset = 0;
     if (!destination || !source || !runtime)
         return tf_transform_set_error(
             error, TF_TRANSFORM_INTERNAL,
-            "generated label output arguments are invalid");
+            "generated field output arguments are invalid");
     for (size_t i = 0; i < source_len; ++i) {
         uint8_t byte = (uint8_t)source[i];
         if (i % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
@@ -949,37 +949,37 @@ static tf_transform_code generated_label_write(
             destination[offset++] = digits[byte & 15u];
         }
     }
-    if (sizeof(suffix) - 1 > destination_len - offset)
+    if (suffix_len > destination_len - offset)
         return tf_transform_set_error(
             error, TF_TRANSFORM_INTERNAL,
-            "generated label output length drifted");
-    memcpy(destination + offset, suffix, sizeof(suffix) - 1);
-    offset += sizeof(suffix) - 1;
+            "generated field output length drifted");
+    memcpy(destination + offset, suffix, suffix_len);
+    offset += suffix_len;
     if (offset != destination_len)
         return tf_transform_set_error(
             error, TF_TRANSFORM_INTERNAL,
-            "generated label output length drifted");
+            "generated field output length drifted");
     destination[offset] = '\0';
     return tf_transform_poll_cancel(runtime, error);
 }
 
-static tf_transform_code generated_label_matches(
+static tf_transform_code generated_field_matches(
     const char *candidate, size_t candidate_len,
-    const char *source, size_t source_len,
+    const char *source, size_t source_len, const char *suffix,
     const tf_transform_runtime_copy *runtime, int *matches,
     tf_transform_error **error) {
     static const char digits[] = "0123456789ABCDEF";
-    static const char suffix[] = "%3Alabel";
+    size_t suffix_len = strlen(suffix);
     size_t expected_len = 0;
     size_t offset = 0;
     tf_transform_code code;
     if (!candidate || !source || !runtime || !matches)
         return tf_transform_set_error(
             error, TF_TRANSFORM_INTERNAL,
-            "generated label comparison arguments are invalid");
+            "generated field comparison arguments are invalid");
     *matches = 0;
-    code = generated_label_length(
-        source, source_len, runtime, &expected_len, error);
+    code = generated_field_length(
+        source, source_len, suffix, runtime, &expected_len, error);
     if (code != TF_TRANSFORM_OK) return code;
     if (candidate_len != expected_len) return TF_TRANSFORM_OK;
     for (size_t i = 0; i < source_len; ++i) {
@@ -997,7 +997,7 @@ static tf_transform_code generated_label_matches(
                 return TF_TRANSFORM_OK;
         }
     }
-    if (memcmp(candidate + offset, suffix, sizeof(suffix) - 1) != 0)
+    if (memcmp(candidate + offset, suffix, suffix_len) != 0)
         return TF_TRANSFORM_OK;
     *matches = 1;
     return tf_transform_poll_cancel(runtime, error);
@@ -1023,19 +1023,12 @@ static tf_transform_code generated_onehot_length(
     const char *source, size_t source_len, uint64_t ordinal,
     const tf_transform_runtime_copy *runtime, size_t *out,
     tf_transform_error **error) {
-    static const size_t label_suffix_len = sizeof("%3Alabel") - 1;
     static const size_t suffix_len = sizeof("%3Aonehot%3A") - 1;
-    size_t label_len = 0;
     size_t prefix_len;
     size_t decimal_len = generated_decimal_length(ordinal);
-    tf_transform_code code = generated_label_length(
-        source, source_len, runtime, &label_len, error);
+    tf_transform_code code = generated_field_length(
+        source, source_len, "", runtime, &prefix_len, error);
     if (code != TF_TRANSFORM_OK) return code;
-    if (label_len < label_suffix_len)
-        return tf_transform_set_error(
-            error, TF_TRANSFORM_INTERNAL,
-            "generated one-hot prefix length drifted");
-    prefix_len = label_len - label_suffix_len;
     if (suffix_len > SIZE_MAX - prefix_len
         || decimal_len > SIZE_MAX - prefix_len - suffix_len)
         return tf_transform_set_error(
@@ -1241,6 +1234,7 @@ tf_transform_code tf_transform_output_schema_requirements(
         return tf_transform_set_error(
             error, TF_TRANSFORM_INTERNAL,
             "output schema requirement arguments are invalid");
+    count = generated = recipe->indicator_count;
     for (size_t i = 0; i < input->field_count; ++i) {
         const tf_transform_recipe_column *column = &recipe->columns[i];
         tf_transform_column_kind resolved_kind;
@@ -1316,7 +1310,10 @@ tf_transform_code tf_transform_output_schema_requirements(
             strings += bytes;
             allocations += extra_allocations;
         }
-        for (uint64_t ordinal = 0; ordinal < width; ++ordinal) {
+        for (uint64_t slot = 0; slot < width + column->missing_indicator; ++slot) {
+            int indicator = column->missing_indicator && slot == 0;
+            uint64_t ordinal = indicator ? 0 : slot - column->missing_indicator;
+            const char *suffix = indicator ? "%3Amissing" : "%3Alabel";
             size_t id_len = source->id_len;
             size_t name_len = source->name_len;
             uint64_t field_strings;
@@ -1324,10 +1321,10 @@ tf_transform_code tf_transform_output_schema_requirements(
                 code = tf_transform_poll_cancel(runtime, error);
                 if (code != TF_TRANSFORM_OK) return code;
             }
-            if (resolved_kind == TF_TRANSFORM_KIND_CATEGORICAL
-                && column->categorical_encode == TF_TRANSFORM_ENCODE_LABEL) {
-                code = generated_label_length(
-                    source->id, source->id_len, runtime, &id_len, error);
+            if (indicator || (resolved_kind == TF_TRANSFORM_KIND_CATEGORICAL
+                && column->categorical_encode == TF_TRANSFORM_ENCODE_LABEL)) {
+                code = generated_field_length(
+                    source->id, source->id_len, suffix, runtime, &id_len, error);
                 if (code != TF_TRANSFORM_OK) return code;
                 name_len = id_len;
             } else if (resolved_kind == TF_TRANSFORM_KIND_CATEGORICAL
@@ -1448,7 +1445,10 @@ tf_transform_code tf_transform_output_schema_build(
         onehot = resolved_kind == TF_TRANSFORM_KIND_CATEGORICAL
             && tf_transform_is_onehot(column->categorical_encode);
         if (onehot) categorical = &states[i].value.categorical;
-        for (uint64_t ordinal = 0; ordinal < width; ++ordinal) {
+        for (uint64_t slot = 0; slot < width + column->missing_indicator; ++slot) {
+            int indicator = column->missing_indicator && slot == 0;
+            uint64_t ordinal = indicator ? 0 : slot - column->missing_indicator;
+            const char *suffix = indicator ? "%3Amissing" : "%3Alabel";
             tf_transform_schema_field_owned *field;
             size_t id_len = source->id_len;
             if (output_index >= result.field_count) {
@@ -1462,13 +1462,13 @@ tf_transform_code tf_transform_output_schema_build(
                 if (code != TF_TRANSFORM_OK) goto failed;
             }
             field = &result.fields[output_index++];
-            if (label) {
-                code = generated_label_length(
-                    source->id, source->id_len, runtime, &id_len, error);
+            if (indicator || label) {
+                code = generated_field_length(
+                    source->id, source->id_len, suffix, runtime, &id_len, error);
                 if (code != TF_TRANSFORM_OK) goto failed;
                 field->id_len = id_len;
                 field->name_len = id_len;
-                field->role = TF_TRANSFORM_ROLE_LABEL;
+                field->role = indicator ? TF_TRANSFORM_ROLE_MISSING : TF_TRANSFORM_ROLE_LABEL;
             } else if (onehot) {
                 code = generated_onehot_length(
                     source->id, source->id_len, ordinal,
@@ -1519,10 +1519,10 @@ tf_transform_code tf_transform_output_schema_build(
                     "output schema string allocation failed");
                 goto failed;
             }
-            if (label) {
-                code = generated_label_write(
+            if (indicator || label) {
+                code = generated_field_write(
                     field->id, field->id_len, source->id, source->id_len,
-                    runtime, error);
+                    suffix, runtime, error);
             } else if (onehot) {
                 code = generated_onehot_write(
                     field->id, field->id_len, source->id, source->id_len,
@@ -1533,7 +1533,7 @@ tf_transform_code tf_transform_output_schema_build(
                     runtime, error);
             }
             if (code != TF_TRANSFORM_OK) goto failed;
-            if (label || onehot)
+            if (indicator || label || onehot)
                 code = tf_transform_copy_bytes_runtime(
                     field->name, field->id, field->id_len + 1,
                     runtime, error);
@@ -1700,7 +1700,10 @@ tf_transform_code tf_transform_output_schema_validate_contract(
                     error, mismatch_code,
                     "one-hot output width exceeds the recipe contract");
         }
-        for (uint64_t ordinal = 0; ordinal < width; ++ordinal) {
+        for (uint64_t slot = 0; slot < width + column->missing_indicator; ++slot) {
+            int indicator = column->missing_indicator && slot == 0;
+            uint64_t ordinal = indicator ? 0 : slot - column->missing_indicator;
+            const char *suffix = indicator ? "%3Amissing" : "%3Alabel";
             const tf_transform_schema_field_owned *field;
             int source_equal = 0;
             if (output_index >= output->field_count)
@@ -1725,27 +1728,27 @@ tf_transform_code tf_transform_output_schema_validate_contract(
                 return tf_transform_set_error(
                     error, mismatch_code,
                     "output schema source ID is inconsistent");
-            if (label) {
+            if (indicator || label) {
                 int id_matches = 0;
                 int name_matches = 0;
-                if (field->role != TF_TRANSFORM_ROLE_LABEL
+                if (field->role != (indicator ? TF_TRANSFORM_ROLE_MISSING : TF_TRANSFORM_ROLE_LABEL)
                     || field->category_kind
                         != TF_TRANSFORM_SCHEMA_CATEGORY_NONE)
                     return tf_transform_set_error(
                         error, mismatch_code,
-                        "label output metadata is inconsistent");
-                code = generated_label_matches(
+                        "generated output metadata is inconsistent");
+                code = generated_field_matches(
                     field->id, field->id_len, source->id, source->id_len,
-                    runtime, &id_matches, error);
+                    suffix, runtime, &id_matches, error);
                 if (code != TF_TRANSFORM_OK) return code;
-                code = generated_label_matches(
+                code = generated_field_matches(
                     field->name, field->name_len, source->id, source->id_len,
-                    runtime, &name_matches, error);
+                    suffix, runtime, &name_matches, error);
                 if (code != TF_TRANSFORM_OK) return code;
                 if (!id_matches || !name_matches)
                     return tf_transform_set_error(
                         error, mismatch_code,
-                        "generated label output name is inconsistent");
+                        "generated output name is inconsistent");
             } else if (onehot) {
                 int id_matches = 0;
                 int name_matches = 0;

@@ -186,6 +186,7 @@ learned statistics.
 | Task | Supported methods |
 |------|-------------------|
 | Fill missing numeric values | Zero, constant, mean, exact median, or leave missing |
+| Flag missing inputs | Optional `missingIndicator` on each recipe column |
 | Scale numeric values | Standard, min-max, robust, smoothed robust, or no scaling |
 | Handle categories | Mode imputation, label encoding, one-hot encoding or signed binary encoding, discovered or fixed numeric and UTF-8 dictionaries |
 | Choose numeric or categorical handling | Optional inference from finite integer values and a category limit |
@@ -241,6 +242,15 @@ For a fixed UTF-8 dictionary, set `encode.categories` to an array such as
 `[{"t":"str","v":"North"},{"t":"str","v":"東京"}]`. Values must be unique and
 sorted by UTF-8 bytes. Unknown training values follow the configured policy
 and never vote for mode. The empty string is a valid category.
+
+Set `"missingIndicator": true` alongside a recipe column's `sourceId` to emit a
+float64 field immediately before that column's value or encoded block. The
+indicator is 1 for a masked cell or numeric NaN before imputation and 0 for
+other inputs, including unseen categories. Its role is `missing`, with ID
+and name formed from the escaped source ID plus `%3Amissing`. It counts toward
+the output limits in both layouts. Omitting the option or setting it to false
+keeps the original recipe hash and output schema. Plans with indicators require
+a reader supporting this field.
 
 </details>
 
@@ -1079,8 +1089,9 @@ If any counted column is redacted or hash-protected, the composite source value 
 
 `stats` also accepts the profile counters explicitly, for example `stats count,missing,complete_rate`. Both operations use the same numerical rules.
 
-- `sum` and `avg` use compensated summation. Numeric results such as `min`, `max` and `sum` use binary64, so some integers beyond 2^53 round to a neighboring value. Partial sums can still overflow.
-- For one to five numeric observations, `p25`, `median` and `p75` use linear interpolation at zero-based rank `(n - 1) * q`. Larger samples use the online P² estimator, whose result can depend on input order.
+- `min` and `max` keep int64 values exact when the numeric inputs are integral. For mixed integer and float inputs, each metric uses float64 unless one of its integer endpoints falls outside the safe range from -(2^53 - 1) to 2^53 - 1. In that case the entire metric column uses round-trip decimal strings, including in JSONL. Non-numeric rows have null endpoints.
+- `sum` and `avg` accumulate finite inputs exactly in fixed-size integer storage and round each result once to binary64. A final total outside binary64 range can overflow while the average remains finite. A partial overflow followed by cancellation no longer loses the result.
+- For one to 64 numeric observations, `p25`, `median` and `p75` use linear interpolation at zero-based rank `(n - 1) * q`. At observation 65, the online P² estimator processes the buffered values in arrival order and continues streaming. Its result can depend on input order.
 - `distinct` uses a bounded HyperLogLog estimate. For exact counts, use exact `frequency`, `unique` or `dedup` with bounded or spilled key state.
 
 </details>

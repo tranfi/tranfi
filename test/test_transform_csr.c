@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static tf_transform_plan *fit(const char *name,
+static tf_transform_plan *fit(const char *name, int indicator,
                              const tf_schema_view_v1 *schema,
                              const tf_table_view_v1 *table) {
     FILE *file = fopen("test/vectors/prepared_transform_v1.json", "rb");
@@ -21,8 +21,13 @@ static tf_transform_plan *fit(const char *name,
     bytes[length] = 0;
     cJSON *vectors = cJSON_Parse(bytes);
     assert(vectors);
-    char *json = cJSON_PrintUnformatted(cJSON_GetObjectItemCaseSensitive(
-        cJSON_GetObjectItemCaseSensitive(vectors, "recipes"), name));
+    cJSON *spec = cJSON_GetObjectItemCaseSensitive(
+        cJSON_GetObjectItemCaseSensitive(vectors, "recipes"), name);
+    if (indicator) {
+        cJSON *columns = cJSON_GetObjectItemCaseSensitive(spec, "columns");
+        assert(cJSON_AddTrueToObject(cJSON_GetArrayItem(columns, 0), "missingIndicator"));
+    }
+    char *json = cJSON_PrintUnformatted(spec);
     assert(json);
     tf_transform_recipe *recipe = NULL;
     tf_transform_analyzer *analyzer = NULL;
@@ -70,7 +75,7 @@ int main(void) {
     tf_table_view_v1 table = {1, sizeof(table), 2048, 1, &column, sizeof(column)};
     const char *recipes[] = {"categorical_none_onehot_all_zero", "numeric_none_none"};
     for (size_t kind = 0; kind < 2; ++kind) {
-        tf_transform_plan *plan = fit(recipes[kind], &schema, &table);
+        tf_transform_plan *plan = fit(recipes[kind], 0, &schema, &table);
         if (kind == 1) { values[0] = -0.; values[1] = NAN; }
         tf_transform_apply *apply = NULL;
         assert(tf_transform_apply_create(plan, &schema, NULL, &apply, NULL) == TF_TRANSFORM_OK);
@@ -129,6 +134,22 @@ int main(void) {
         tf_transform_apply_destroy(&apply);
         tf_transform_plan_destroy(&plan);
     }
+    /* Every missing row emits both the flag and a nonzero imputed value. */
+    tf_transform_plan *plan = fit("numeric_median_none", 1, &schema, &table);
+    tf_transform_apply *apply = NULL;
+    assert(tf_transform_apply_create(plan, &schema, NULL, &apply, NULL) == TF_TRANSFORM_OK);
+    for (size_t i = 0; i < table.row_count; ++i) values[i] = NAN;
+    tf_owned_csr_v1 sparse;
+    tf_owned_dense_v1 dense;
+    assert(tf_transform_apply_run_csr(apply, &table, &sparse, NULL) == TF_TRANSFORM_OK);
+    assert(tf_transform_apply_run(apply, &table, &dense, NULL) == TF_TRANSFORM_OK);
+    assert(sparse.columns == 2 && sparse.nnz == 2 * table.row_count);
+    assert(sparse.data[0] == 1 && sparse.data[1] == 512);
+    compare(&sparse, &dense);
+    tf_owned_csr_free(&sparse);
+    tf_owned_dense_free(&dense);
+    tf_transform_apply_destroy(&apply);
+    tf_transform_plan_destroy(&plan);
     puts("prepared CSR tests: OK");
     return 0;
 }

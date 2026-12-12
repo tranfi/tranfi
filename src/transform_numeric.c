@@ -1885,9 +1885,7 @@ static void emit_apply_value(tf_owned_dense_v1 *dense, tf_owned_csr_v1 *csr,
     if (!csr) {
         ((double *)dense->data)[row * dense->columns + column] = value;
     } else if (tf_transform_double_bits(value) != 0) {
-        /* Each source column emits at most one nonzero, in output-column order.
-         * Capacity is rows * input_columns, independent of one-hot width. Keep
-         * NaN and signed zero explicit so expansion is bit-identical to dense. */
+        /* Preserve NaN and signed zero so expansion is bit-identical to dense. */
         csr->data[csr->nnz] = value;
         csr->indices[csr->nnz++] = (int32_t)column;
     }
@@ -1972,8 +1970,11 @@ static tf_transform_code apply_run_output(
                                           "CSR shape exceeds int32 capacity");
             goto guarded_failed;
         }
+        /* At most one nonzero per source block, plus its optional indicator.
+         * Both fit within the validated output width, independent of one-hot size. */
         code = checked_mul_size(table->row_count,
-            apply->plan->input_schema.field_count, &capacity, error,
+            apply->plan->input_schema.field_count + apply->plan->recipe->indicator_count,
+            &capacity, error,
             "CSR capacity overflows");
         if (code != TF_TRANSFORM_OK) goto guarded_failed;
         if (capacity > INT32_MAX) {
@@ -2059,6 +2060,9 @@ static tf_transform_code apply_run_output(
                         "infinite apply input is not supported");
                     goto guarded_failed;
                 }
+            }
+            if (apply->plan->recipe->columns[column_index].missing_indicator) {
+                emit_apply_value(&pending, sparse, row, output_column++, missing ? 1.0 : 0.0);
             }
             if (column_state->kind == TF_TRANSFORM_KIND_CATEGORICAL) {
                 const tf_transform_categorical_state *categorical

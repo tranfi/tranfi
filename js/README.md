@@ -308,10 +308,11 @@ Recipe fields use the same names in all bindings.
 
 | Recipe field | Choices / behavior |
 |--------------|--------------------|
+| Column `missingIndicator` | Optional boolean. When enabled, prepend 1 for masked inputs or numeric NaNs and 0 otherwise, before imputation. |
 | Numeric `impute.op` | `none`, `zero`, `constant`, `mean`, exact `median` |
 | Numeric `normalize.op` | `none`, `standard`, `minmax`, `robust`, `robust_smooth` |
 | Categorical `impute.op` | `none` or mode; mode supports `allMissing` of `error` or `zero` |
-| Categorical `encode.op` | `none`, `label`, `onehot` |
+| Categorical `encode.op` | `none`, `label`, `onehot`, `onehot_binary` |
 | Label unknown policy | `error`, `sentinel`, `other` |
 | One-hot unknown policy | `error`, `all_zero`, `other` |
 

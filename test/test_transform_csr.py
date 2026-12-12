@@ -80,3 +80,61 @@ def test_sparse_signed_zero_nan_and_empty():
                     assert len(result.data) == 3
                     assert expand(result).tobytes() == apply.run(table(values)).data.tobytes()
                     assert list(apply.run_csr(table(array('d'))).indptr) == [0]
+
+
+def test_missing_indicator_precedes_each_imputed_block():
+    schema = [dict(id='x0', dtype='float64'), dict(id='city!', dtype='utf8')]
+    spec = json.loads(json.dumps(VECTORS['recipes']['numeric_median_none']))
+    text = VECTORS['recipes']['categorical_mode_onehot_all_zero']['columns'][0]
+    spec['columns'].append(dict(text, sourceId='city!'))
+    for column in spec['columns']:
+        column['missingIndicator'] = True
+    train = dict(rows=2, columns=[dict(data=array('d', [2, 4])), dict(data=['é', 'a'])])
+    query = dict(rows=3, columns=[
+        dict(data=array('d', [math.nan, 99, 3]), validity=b'\x05'),
+        dict(data=[None, 'é', 'other'], validity=b'\x06')])
+    with TransformRecipe.from_json(json.dumps(spec)) as recipe, recipe.analyzer(schema) as analyzer:
+        analyzer.push(train)
+        with analyzer.finalize() as plan:
+            saved = plan.to_bytes()
+    with TransformPlan.from_bytes(saved) as plan:
+        fields = json.loads(plan.schema_json())
+        assert [f['role'] for f in fields] == ['missing', 'value', 'missing', 'onehot', 'onehot']
+        assert fields[0]['id'] == 'x0%3Amissing'
+        assert fields[2]['name'] == 'city%21%3Amissing'
+        assert fields[2]['sourceId'] == 'city!' and fields[2]['category'] is None
+        with plan.apply(schema) as apply:
+            dense = apply.run(query)
+            assert list(dense.data) == [1, 3, 1, 1, 0, 1, 3, 0, 0, 1, 0, 3, 0, 0, 0]
+            assert expand(apply.run_csr(query)).tobytes() == dense.data.tobytes()
+        assert plan.to_bytes() == saved
+
+
+def test_missing_indicator_validation():
+    spec = json.loads(json.dumps(VECTORS['recipes']['numeric_none_none']))
+    schema = [dict(id='x0', dtype='float64')]
+    with TransformRecipe.from_json(json.dumps(spec)) as recipe:
+        digest = recipe.sha256(schema)
+    spec['columns'][0]['missingIndicator'] = False
+    with TransformRecipe.from_json(json.dumps(spec)) as recipe:
+        assert recipe.sha256(schema) == digest
+    for invalid in [None, 1, 'true']:
+        spec['columns'][0]['missingIndicator'] = invalid
+        with pytest.raises(TranfiTransformError) as error:
+            TransformRecipe.from_json(json.dumps(spec))
+        assert error.value.code == 101
+    spec['columns'][0]['missingIndicator'] = True
+    with TransformRecipe.from_json(json.dumps(spec)) as recipe:
+        assert recipe.sha256(schema) != digest
+    spec['semanticLimits']['maxOutputColumns'] = 1
+    with pytest.raises(TranfiTransformError) as error:
+        TransformRecipe.from_json(json.dumps(spec))
+    assert error.value.code == 101
+    spec['semanticLimits']['maxOutputColumns'] = 3
+    spec['columns'].append(dict(spec['columns'][0], sourceId='x0%3Amissing', missingIndicator=False))
+    schema.append(dict(id='x0%3Amissing', dtype='float64'))
+    with TransformRecipe.from_json(json.dumps(spec)) as recipe, recipe.analyzer(schema) as analyzer:
+        analyzer.push(dict(rows=1, columns=[dict(data=array('d', [1]))] * 2))
+        with pytest.raises(TranfiTransformError) as error:
+            analyzer.finalize()
+        assert error.value.code == 102

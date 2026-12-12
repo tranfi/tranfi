@@ -1432,7 +1432,7 @@ static tf_transform_code parse_recipe_column(
     tf_transform_resource_ledger *ledger,
     tf_transform_recipe_column *out, tf_transform_error **error) {
     static const char *const column_keys[] = {
-        "categorical", "kind", "numeric", "sourceId"
+        "categorical", "kind", "numeric", "sourceId", "missingIndicator"
     };
     static const char *const kind_keys[] = {
         "maxCategories", "op", "rule", "value"
@@ -1450,9 +1450,12 @@ static tf_transform_code parse_recipe_column(
     memset(out, 0, sizeof(*out));
     const tf_transform_limits_v1 *limits = &runtime->limits;
     tf_transform_code code;
-    if (!exact_keys(value, column_keys, 4))
+    const cJSON *indicator = required_item(value, "missingIndicator");
+    if (!exact_keys(value, column_keys, indicator ? 5 : 4)
+        || (indicator && !cJSON_IsBool(indicator)))
         return tf_transform_set_error(
             error, TF_TRANSFORM_INVALID_RECIPE, "recipe column shape is invalid");
+    out->missing_indicator = cJSON_IsTrue(indicator);
     kind = required_item(value, "kind");
     if (!exact_keys(kind, kind_keys, 4))
         return tf_transform_set_error(
@@ -1652,6 +1655,12 @@ static tf_transform_code recipe_from_json_value(
         code = parse_recipe_column(
             column_json, runtime, ledger, &recipe->columns[i], error);
         if (code != TF_TRANSFORM_OK) goto done;
+        if (recipe->columns[i].missing_indicator && ++recipe->indicator_count > max_columns - count) {
+            code = tf_transform_set_error(
+                error, TF_TRANSFORM_INVALID_RECIPE,
+                "missing indicators exceed the recipe output column limit");
+            goto done;
+        }
         for (size_t j = 0; j < i; ++j) {
             int equal = 0;
             code = runtime_span_equal(
@@ -1873,6 +1882,16 @@ static int build_budget_tagged(
         && build_budget_string_property(budget, "v", value_bytes);
 }
 
+static const char *output_role_name(tf_transform_output_role role) {
+    switch (role) {
+        case TF_TRANSFORM_ROLE_MISSING: return "missing";
+        case TF_TRANSFORM_ROLE_LABEL: return "label";
+        case TF_TRANSFORM_ROLE_ONEHOT: return "onehot";
+        case TF_TRANSFORM_ROLE_BINARY: return "binary";
+        default: return "value";
+    }
+}
+
 static int build_budget_schema(
     const tf_transform_schema *schema, tf_json_build_budget *budget) {
     if (!schema || !build_budget_array(budget)) return 0;
@@ -1899,8 +1918,7 @@ static int build_budget_schema(
                 budget, "name", (uint64_t)field->name_len)) return 0;
         if (schema->is_output
             && (!build_budget_string_property(
-                    budget, "role",
-                    (field->role == TF_TRANSFORM_ROLE_ONEHOT || field->role == TF_TRANSFORM_ROLE_BINARY) ? 6 : 5)
+                    budget, "role", strlen(output_role_name(field->role)))
                 || !build_budget_string_property(
                     budget, "sourceId", (uint64_t)field->source_id_len))) return 0;
     }
@@ -1990,7 +2008,8 @@ static int build_budget_recipe(
         || !build_budget_array(budget)) return 0;
     for (size_t i = 0; i < recipe->column_count; ++i) {
         const tf_transform_recipe_column *column = &recipe->columns[i];
-        if (!build_budget_object(budget, 4)
+        if (!build_budget_object(budget, 4 + column->missing_indicator)
+            || (column->missing_indicator && !build_budget_primitive(budget, "missingIndicator"))
             || !build_budget_child(budget, "kind")
             || !build_budget_object(budget, 4)
             || (column->kind == TF_TRANSFORM_KIND_INFER
@@ -2414,6 +2433,7 @@ cJSON *tf_transform_recipe_to_json(const tf_transform_recipe *recipe) {
             || !transfer_item(kind, "rule", &rule)
             || !transfer_item(kind, "value", &kind_value)
             || !transfer_item(entry, "kind", &kind)
+            || (column->missing_indicator && !add_item(entry, "missingIndicator", cJSON_CreateTrue()))
             || !transfer_item(entry, "numeric", &numeric)
             || !add_item(entry, "sourceId", json_string(column->source_id))
             || !transfer_array_item(
@@ -2480,9 +2500,7 @@ cJSON *tf_transform_schema_to_json(const tf_transform_schema *schema) {
             || !add_item(entry, "name", json_string(field->name))) goto entry_fail;
         if (schema->is_output
             && (!add_item(entry, "role", json_string(
-                    field->role == TF_TRANSFORM_ROLE_LABEL ? "label"
-                    : field->role == TF_TRANSFORM_ROLE_ONEHOT ? "onehot"
-                    : field->role == TF_TRANSFORM_ROLE_BINARY ? "binary" : "value"))
+                    output_role_name(field->role)))
                 || !add_item(entry, "sourceId", json_string(field->source_id))))
             goto entry_fail;
         if (!transfer_array_item(array, &entry)) goto entry_fail;
@@ -2923,6 +2941,7 @@ static tf_transform_code parse_schema_json(
                 runtime, &id_len, error);
             if (code != TF_TRANSFORM_OK) goto done;
             if ((!json_string_equals(role, "value")
+                 && !json_string_equals(role, "missing")
                  && !json_string_equals(role, "label")
                  && !json_string_equals(role, "onehot")
                  && !json_string_equals(role, "binary"))
@@ -3014,7 +3033,9 @@ static tf_transform_code parse_schema_json(
                 source_id_len + 1, runtime, error);
             if (code != TF_TRANSFORM_OK) break;
             out->fields[i].source_id_len = source_id_len;
-            if (json_string_equals(role, "label"))
+            if (json_string_equals(role, "missing"))
+                out->fields[i].role = TF_TRANSFORM_ROLE_MISSING;
+            else if (json_string_equals(role, "label"))
                 out->fields[i].role = TF_TRANSFORM_ROLE_LABEL;
             else if (json_string_equals(role, "onehot"))
                 out->fields[i].role = TF_TRANSFORM_ROLE_ONEHOT;
@@ -3751,7 +3772,7 @@ tf_transform_code tf_transform_plan_from_json(
     }
     {
         const cJSON *step = steps->child;
-        uint64_t expected_output_columns = 0;
+        uint64_t expected_output_columns = plan->recipe->indicator_count;
         uint64_t preflight_total_categories = 0;
         for (size_t i = 0; i < plan->input_schema.field_count;
              ++i, step = step->next) {

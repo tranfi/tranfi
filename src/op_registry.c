@@ -1043,9 +1043,21 @@ static int infer_schema_group_agg(const tf_ir_node *node,
 /* stats/scan: output schema is known from requested or profile-default stats */
 static int infer_schema_stats(const tf_ir_node *node,
                               const tf_schema *in, tf_schema *out) {
-    (void)in;
     tf_stats_layout layout;
     tf_stats_select(&layout, node->args, !strcmp(node->op, "scan"));
+    /* Mixed or inferred input needs the actual extrema to choose a lossless type. */
+    bool integers = false, floats = false, unknown = !in || !in->known;
+    if (!unknown) {
+        for (size_t c = 0; c < in->n_cols; ++c) {
+            integers |= tf_stats_integral(in->col_types[c]);
+            floats |= in->col_types[c] == TF_TYPE_FLOAT64;
+            unknown |= in->col_types[c] == TF_TYPE_NULL;
+        }
+    }
+    tf_type type = unknown || (integers && floats) ? TF_TYPE_NULL :
+                   integers ? TF_TYPE_INT64 : TF_TYPE_FLOAT64;
+    for (tf_stat_id id = TF_STAT_MIN; id <= TF_STAT_MAX; ++id)
+        if (layout.index[id]) layout.types[layout.index[id]] = type;
     if (registry_schema_alloc_known(out, layout.n_cols) != TF_OK) return TF_ERROR;
     for (size_t i = 0; i < layout.n_cols; ++i) {
         if (registry_schema_set_col(out, i, layout.names[i], layout.types[i]) != TF_OK) {

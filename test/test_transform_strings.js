@@ -20,7 +20,7 @@ test('fixed UTF-8 categories preserve byte order and produce identical native an
     const analyzer = recipe.analyzer(schema)
     let plan, loaded, apply
     try {
-      analyzer.push(table(['😀', '東京', 'X', 'X']))
+      analyzer.push({ rows: 4, columns: [{ data: ['😀', '東京', 'X', 'X'], validity: undefined }] })
       plan = analyzer.finalize()
       analyzer.close()
       recipe.close()
@@ -114,3 +114,30 @@ for (const [name, backend] of [['native', async () => native], ['wasm', createWa
   })
 
 }
+
+test('missing indicators distinguish masked values from unknown categories across runtimes', async () => {
+  const spec = structuredClone(vectors.recipes.categorical_mode_label_sentinel)
+  spec.columns[0].missingIndicator = true
+  const plans = []
+  for (const tf of [native, await createWasm()]) {
+    const recipe = tf.TransformRecipe.fromJSON(spec)
+    const analyzer = recipe.analyzer(schema)
+    let plan, loaded, apply
+    try {
+      analyzer.push(table(['é', 'é', 'a']))
+      plan = analyzer.finalize()
+      plans.push(Buffer.from(plan.toBytes()))
+      loaded = tf.TransformPlan.fromBytes(plans[0])
+      assert.deepEqual(JSON.parse(Buffer.from(loaded.schemaJSON()).toString()).map(f => f.role),
+        ['missing', 'label'])
+      apply = loaded.apply(schema)
+      const input = table([null, 'new', null], 2)
+      const sentinel = spec.columns[0].categorical.encode.sentinelLabel
+      assert.deepEqual([...apply.run(input).data], [1, 1, 0, sentinel, 1, 1])
+      const sparse = apply.runCSR(input)
+      assert.deepEqual([...sparse.indices], [0, 1, 1, 0, 1])
+      assert.deepEqual([...sparse.data], [1, 1, sentinel, 1, 1])
+    } finally { for (const item of [apply, loaded, plan, analyzer, recipe]) item?.close() }
+  }
+  assert.deepEqual(plans[0], plans[1])
+})
