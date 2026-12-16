@@ -42,7 +42,7 @@ result = tf.pipeline('csv | filter "col(age) > 25" | top-k 100 age | csv').run(i
 pip install tranfi
 ```
 
-Requires Python 3.9 or newer. On Linux x86_64 with glibc 2.34 or newer, pip
+Requires Python 3.9 or newer. On Linux x86_64 with glibc 2.28 or newer, pip
 can install the prebuilt wheel for CPython. Building from the source
 distribution requires a C compiler. Python on Windows and macOS is untested.
 

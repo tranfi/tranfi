@@ -92,6 +92,8 @@ jobs:
         run: |
           npm ci
           npm install -g node-gyp
+          # The install hook validates the generated Wasm runtime.
+          make build-wasm
           (cd js && npm ci)
 
       - name: Python and property tests
