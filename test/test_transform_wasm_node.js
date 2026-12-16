@@ -80,32 +80,10 @@ function largeCancellationFixture() {
 }
 
 async function cancelOnNativePoll(token, flag) {
-  const start = new Int32Array(new SharedArrayBuffer(4))
-  const worker = new Worker(`
-    const { parentPort, workerData } = require('worker_threads')
-    const start = new Int32Array(workerData.start)
-    const flag = new Int32Array(workerData.flag)
-    parentPort.postMessage('ready')
-    Atomics.wait(start, 0, 0)
-    Atomics.store(flag, 0, 1)
-    Atomics.notify(flag, 0)
-  `, {
-    eval: true,
-    workerData: { start: start.buffer, flag: flag.buffer }
-  })
-  const exit = once(worker, 'exit')
-  await once(worker, 'message')
-  let observed = false
-  token._observeNextPoll(() => {
-    observed = true
-    Atomics.store(start, 0, 1)
-    Atomics.notify(start, 0)
-  })
-  return async function finish() {
-    await exit
-    assert.equal(observed, true)
-    assert.equal(Atomics.load(flag, 0), 1)
-  }
+  const cancellation = await cancelAfterSignal(flag)
+  // Let the first poll proceed so we still test cancellation during the operation.
+  token._observeNextPoll(() => token._observeNextPoll(cancellation.signal))
+  return cancellation.finish
 }
 
 async function cancelAfterSignal(flag) {
@@ -128,6 +106,8 @@ async function cancelAfterSignal(flag) {
     signal() {
       Atomics.store(signal, 0, 1)
       Atomics.notify(signal, 0)
+      // On a single CPU the operation can finish before the worker is scheduled.
+      assert.notEqual(Atomics.wait(flag, 0, 0, 5000), 'timed-out')
     },
     async finish() {
       await exit
