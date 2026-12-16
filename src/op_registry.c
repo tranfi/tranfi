@@ -1773,7 +1773,7 @@ static tf_op_entry builtin_ops[] = {
         .args = csv_decode_args,
         .n_args = sizeof(csv_decode_args) / sizeof(*csv_decode_args),
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_csv_decoder_create,
+        .create_decoder = tf_csv_decoder_create,
     },
     {
         .name = "codec.csv.encode",
@@ -1787,7 +1787,7 @@ static tf_op_entry builtin_ops[] = {
         .args = csv_encode_args,
         .n_args = sizeof(csv_encode_args) / sizeof(*csv_encode_args),
         .infer_schema = infer_schema_sink,
-        .create_native = (void *(*)(const cJSON *))tf_csv_encoder_create,
+        .create_encoder = tf_csv_encoder_create,
     },
     {
         .name = "codec.jsonl.decode",
@@ -1801,7 +1801,7 @@ static tf_op_entry builtin_ops[] = {
         .args = jsonl_decode_args,
         .n_args = sizeof(jsonl_decode_args) / sizeof(*jsonl_decode_args),
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_jsonl_decoder_create,
+        .create_decoder = tf_jsonl_decoder_create,
     },
     {
         .name = "codec.jsonl.encode",
@@ -1815,7 +1815,7 @@ static tf_op_entry builtin_ops[] = {
         .args = jsonl_encode_args,
         .n_args = sizeof(jsonl_encode_args) / sizeof(*jsonl_encode_args),
         .infer_schema = infer_schema_sink,
-        .create_native = (void *(*)(const cJSON *))tf_jsonl_encoder_create,
+        .create_encoder = tf_jsonl_encoder_create,
     },
     {
         .name = "codec.text.decode",
@@ -1829,7 +1829,7 @@ static tf_op_entry builtin_ops[] = {
         .args = text_decode_args,
         .n_args = sizeof(text_decode_args) / sizeof(*text_decode_args),
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_text_decoder_create,
+        .create_decoder = tf_text_decoder_create,
     },
     {
         .name = "codec.text.encode",
@@ -1843,7 +1843,7 @@ static tf_op_entry builtin_ops[] = {
         .args = text_encode_args,
         .n_args = 0,
         .infer_schema = infer_schema_sink,
-        .create_native = (void *(*)(const cJSON *))tf_text_encoder_create,
+        .create_encoder = tf_text_encoder_create,
     },
     {
         .name = "grep",
@@ -1857,7 +1857,7 @@ static tf_op_entry builtin_ops[] = {
         .args = grep_args,
         .n_args = 4,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_grep_create,
+        .create_step = tf_grep_create,
     },
     {
         .name = "filter",
@@ -1871,7 +1871,7 @@ static tf_op_entry builtin_ops[] = {
         .args = filter_args,
         .n_args = 9,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_filter_create,
+        .create_step = tf_filter_create,
     },
     {
         .name = "select",
@@ -1885,7 +1885,7 @@ static tf_op_entry builtin_ops[] = {
         .args = select_args,
         .n_args = 1,
         .infer_schema = infer_schema_select,
-        .create_native = (void *(*)(const cJSON *))tf_select_create,
+        .create_step = tf_select_create,
     },
     {
         .name = "rename",
@@ -1899,7 +1899,7 @@ static tf_op_entry builtin_ops[] = {
         .args = rename_args,
         .n_args = 1,
         .infer_schema = infer_schema_rename,
-        .create_native = (void *(*)(const cJSON *))tf_rename_create,
+        .create_step = tf_rename_create,
     },
     {
         .name = "head",
@@ -1913,7 +1913,7 @@ static tf_op_entry builtin_ops[] = {
         .args = head_args,
         .n_args = 1,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_head_create,
+        .create_step = tf_head_create,
     },
     {
         .name = "slice-head",
@@ -1927,7 +1927,7 @@ static tf_op_entry builtin_ops[] = {
         .args = head_args,
         .n_args = 1,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_head_create,
+        .create_step = tf_head_create,
     },
     {
         .name = "skip",
@@ -1941,7 +1941,7 @@ static tf_op_entry builtin_ops[] = {
         .args = skip_args,
         .n_args = 1,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_skip_create,
+        .create_step = tf_skip_create,
     },
     {
         .name = "derive",
@@ -1955,7 +1955,7 @@ static tf_op_entry builtin_ops[] = {
         .args = derive_args,
         .n_args = 1,
         .infer_schema = infer_schema_derive,
-        .create_native = (void *(*)(const cJSON *))tf_derive_create,
+        .create_step = tf_derive_create,
     },
 
     {
@@ -1970,7 +1970,7 @@ static tf_op_entry builtin_ops[] = {
         .args = source_name_args,
         .n_args = 2,
         .infer_schema = infer_schema_source_name,
-        .create_native = (void *(*)(const cJSON *))tf_source_name_create,
+        .create_step = tf_source_name_create,
     },
 
     {
@@ -1985,7 +1985,7 @@ static tf_op_entry builtin_ops[] = {
         .args = across_args,
         .n_args = 5,
         .infer_schema = infer_schema_across,
-        .create_native = (void *(*)(const cJSON *))tf_across_create,
+        .create_step = tf_across_create,
     },
     {
         .name = "stats",
@@ -1999,7 +1999,7 @@ static tf_op_entry builtin_ops[] = {
         .args = stats_args,
         .n_args = 1,
         .infer_schema = infer_schema_stats,
-        .create_native = (void *(*)(const cJSON *))tf_stats_create,
+        .create_step = tf_stats_create,
     },
     {
         .name = "scan",
@@ -2013,7 +2013,7 @@ static tf_op_entry builtin_ops[] = {
         .args = scan_args,
         .n_args = 1,
         .infer_schema = infer_schema_stats,
-        .create_native = (void *(*)(const cJSON *))tf_scan_create,
+        .create_step = tf_scan_create,
     },
     {
         .name = "unique",
@@ -2027,7 +2027,7 @@ static tf_op_entry builtin_ops[] = {
         .args = unique_args,
         .n_args = 12,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_unique_create,
+        .create_step = tf_unique_create,
     },
     {
         .name = "sort",
@@ -2041,7 +2041,7 @@ static tf_op_entry builtin_ops[] = {
         .args = sort_args,
         .n_args = 5,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_sort_create,
+        .create_step = tf_sort_create,
     },
     /* ---- Aliases ---- */
     {
@@ -2056,7 +2056,7 @@ static tf_op_entry builtin_ops[] = {
         .args = select_args,
         .n_args = 1,
         .infer_schema = infer_schema_select,
-        .create_native = (void *(*)(const cJSON *))tf_select_create,
+        .create_step = tf_select_create,
     },
     {
         .name = "relocate",
@@ -2070,7 +2070,7 @@ static tf_op_entry builtin_ops[] = {
         .args = relocate_args,
         .n_args = 3,
         .infer_schema = infer_schema_relocate,
-        .create_native = (void *(*)(const cJSON *))tf_relocate_create,
+        .create_step = tf_relocate_create,
     },
     {
         .name = "dedup",
@@ -2084,7 +2084,7 @@ static tf_op_entry builtin_ops[] = {
         .args = unique_args,
         .n_args = 12,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_unique_create,
+        .create_step = tf_unique_create,
     },
     /* ---- Simple streaming ---- */
     {
@@ -2099,7 +2099,7 @@ static tf_op_entry builtin_ops[] = {
         .args = validate_args,
         .n_args = 16,
         .infer_schema = infer_schema_validate,
-        .create_native = (void *(*)(const cJSON *))tf_validate_create,
+        .create_step = tf_validate_create,
     },
     {
         .name = "assert",
@@ -2113,7 +2113,7 @@ static tf_op_entry builtin_ops[] = {
         .args = assert_args,
         .n_args = 19,
         .infer_schema = infer_schema_assert,
-        .create_native = (void *(*)(const cJSON *))tf_assert_create,
+        .create_step = tf_assert_create,
     },
     {
         .name = "quarantine",
@@ -2127,7 +2127,7 @@ static tf_op_entry builtin_ops[] = {
         .args = quarantine_args,
         .n_args = 9,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_quarantine_create,
+        .create_step = tf_quarantine_create,
     },
     {
         .name = "tee",
@@ -2141,7 +2141,7 @@ static tf_op_entry builtin_ops[] = {
         .args = tee_args,
         .n_args = 13,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_tee_create,
+        .create_step = tf_tee_create,
     },
     {
         .name = "schema",
@@ -2155,7 +2155,7 @@ static tf_op_entry builtin_ops[] = {
         .args = schema_args,
         .n_args = 13,
         .infer_schema = infer_schema_schema,
-        .create_native = (void *(*)(const cJSON *))tf_schema_create,
+        .create_step = tf_schema_create,
     },
     {
         .name = "schema-infer",
@@ -2169,7 +2169,7 @@ static tf_op_entry builtin_ops[] = {
         .args = schema_infer_args,
         .n_args = 1,
         .infer_schema = infer_schema_schema_infer,
-        .create_native = (void *(*)(const cJSON *))tf_schema_infer_create,
+        .create_step = tf_schema_infer_create,
     },
     {
         .name = "trim",
@@ -2183,7 +2183,7 @@ static tf_op_entry builtin_ops[] = {
         .args = trim_args,
         .n_args = 1,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_trim_create,
+        .create_step = tf_trim_create,
     },
     {
         .name = "fill-null",
@@ -2197,7 +2197,7 @@ static tf_op_entry builtin_ops[] = {
         .args = fill_null_args,
         .n_args = 9,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_fill_null_create,
+        .create_step = tf_fill_null_create,
     },
     {
         .name = "cast",
@@ -2211,7 +2211,7 @@ static tf_op_entry builtin_ops[] = {
         .args = cast_args,
         .n_args = sizeof(cast_args) / sizeof(*cast_args),
         .infer_schema = infer_schema_cast,
-        .create_native = (void *(*)(const cJSON *))tf_cast_create,
+        .create_step = tf_cast_create,
     },
     {
         .name = "clip",
@@ -2225,7 +2225,7 @@ static tf_op_entry builtin_ops[] = {
         .args = clip_args,
         .n_args = 3,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_clip_create,
+        .create_step = tf_clip_create,
     },
     {
         .name = "replace",
@@ -2239,7 +2239,7 @@ static tf_op_entry builtin_ops[] = {
         .args = replace_args,
         .n_args = 12,
         .infer_schema = infer_schema_replace,
-        .create_native = (void *(*)(const cJSON *))tf_replace_create,
+        .create_step = tf_replace_create,
     },
     {
         .name = "hash",
@@ -2253,7 +2253,7 @@ static tf_op_entry builtin_ops[] = {
         .args = hash_args,
         .n_args = 1,
         .infer_schema = infer_schema_add_hash,
-        .create_native = (void *(*)(const cJSON *))tf_hash_create,
+        .create_step = tf_hash_create,
     },
     {
         .name = "bin",
@@ -2267,7 +2267,7 @@ static tf_op_entry builtin_ops[] = {
         .args = bin_args,
         .n_args = 4,
         .infer_schema = infer_schema_unknown,  /* adds column at runtime */
-        .create_native = (void *(*)(const cJSON *))tf_bin_create,
+        .create_step = tf_bin_create,
     },
     /* ---- Stateful streaming ---- */
     {
@@ -2282,7 +2282,7 @@ static tf_op_entry builtin_ops[] = {
         .args = fill_down_args,
         .n_args = 1,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_fill_down_create,
+        .create_step = tf_fill_down_create,
     },
     {
         .name = "step",
@@ -2296,7 +2296,7 @@ static tf_op_entry builtin_ops[] = {
         .args = step_args,
         .n_args = 3,
         .infer_schema = infer_schema_unknown,  /* adds column at runtime */
-        .create_native = (void *(*)(const cJSON *))tf_step_create,
+        .create_step = tf_step_create,
     },
     {
         .name = "window",
@@ -2310,7 +2310,7 @@ static tf_op_entry builtin_ops[] = {
         .args = window_args,
         .n_args = 6,
         .infer_schema = infer_schema_unknown,  /* adds column at runtime */
-        .create_native = (void *(*)(const cJSON *))tf_window_create,
+        .create_step = tf_window_create,
     },
     {
         .name = "rolling-sum",
@@ -2324,7 +2324,7 @@ static tf_op_entry builtin_ops[] = {
         .args = rolling_args,
         .n_args = 5,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_rolling_sum_create,
+        .create_step = tf_rolling_sum_create,
     },
     {
         .name = "rolling-mean",
@@ -2338,7 +2338,7 @@ static tf_op_entry builtin_ops[] = {
         .args = rolling_args,
         .n_args = 5,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_rolling_mean_create,
+        .create_step = tf_rolling_mean_create,
     },
     {
         .name = "rolling-min",
@@ -2352,7 +2352,7 @@ static tf_op_entry builtin_ops[] = {
         .args = rolling_args,
         .n_args = 5,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_rolling_min_create,
+        .create_step = tf_rolling_min_create,
     },
     {
         .name = "rolling-max",
@@ -2366,7 +2366,7 @@ static tf_op_entry builtin_ops[] = {
         .args = rolling_args,
         .n_args = 5,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_rolling_max_create,
+        .create_step = tf_rolling_max_create,
     },
     {
         .name = "rolling-any",
@@ -2380,7 +2380,7 @@ static tf_op_entry builtin_ops[] = {
         .args = rolling_bool_args,
         .n_args = 4,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_rolling_any_create,
+        .create_step = tf_rolling_any_create,
     },
     {
         .name = "rolling-all",
@@ -2394,7 +2394,7 @@ static tf_op_entry builtin_ops[] = {
         .args = rolling_bool_args,
         .n_args = 4,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_rolling_all_create,
+        .create_step = tf_rolling_all_create,
     },
     /* ---- Row-multiplying streaming ---- */
     {
@@ -2409,7 +2409,7 @@ static tf_op_entry builtin_ops[] = {
         .args = explode_args,
         .n_args = 2,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_explode_create,
+        .create_step = tf_explode_create,
     },
     {
         .name = "split",
@@ -2423,7 +2423,7 @@ static tf_op_entry builtin_ops[] = {
         .args = split_args,
         .n_args = 3,
         .infer_schema = infer_schema_unknown,  /* adds columns at runtime */
-        .create_native = (void *(*)(const cJSON *))tf_split_create,
+        .create_step = tf_split_create,
     },
     {
         .name = "unpivot",
@@ -2437,7 +2437,7 @@ static tf_op_entry builtin_ops[] = {
         .args = unpivot_args,
         .n_args = 1,
         .infer_schema = infer_schema_unknown,  /* schema changes at runtime */
-        .create_native = (void *(*)(const cJSON *))tf_unpivot_create,
+        .create_step = tf_unpivot_create,
     },
     /* ---- Buffering ---- */
     {
@@ -2452,7 +2452,7 @@ static tf_op_entry builtin_ops[] = {
         .args = tail_args,
         .n_args = 1,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_tail_create,
+        .create_step = tf_tail_create,
     },
     {
         .name = "slice-tail",
@@ -2466,7 +2466,7 @@ static tf_op_entry builtin_ops[] = {
         .args = tail_args,
         .n_args = 1,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_tail_create,
+        .create_step = tf_tail_create,
     },
     {
         .name = "top",
@@ -2480,7 +2480,7 @@ static tf_op_entry builtin_ops[] = {
         .args = top_args,
         .n_args = 3,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_top_create,
+        .create_step = tf_top_create,
     },
     {
         .name = "top-k",
@@ -2494,7 +2494,7 @@ static tf_op_entry builtin_ops[] = {
         .args = top_args,
         .n_args = 3,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_top_k_create,
+        .create_step = tf_top_k_create,
     },
     {
         .name = "bottom-k",
@@ -2508,7 +2508,7 @@ static tf_op_entry builtin_ops[] = {
         .args = top_args,
         .n_args = 3,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_bottom_k_create,
+        .create_step = tf_bottom_k_create,
     },
     {
         .name = "slice-min",
@@ -2522,7 +2522,7 @@ static tf_op_entry builtin_ops[] = {
         .args = top_args,
         .n_args = 4,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_slice_min_create,
+        .create_step = tf_slice_min_create,
     },
     {
         .name = "slice-max",
@@ -2536,7 +2536,7 @@ static tf_op_entry builtin_ops[] = {
         .args = top_args,
         .n_args = 4,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_slice_max_create,
+        .create_step = tf_slice_max_create,
     },
     {
         .name = "sample",
@@ -2550,7 +2550,7 @@ static tf_op_entry builtin_ops[] = {
         .args = sample_args,
         .n_args = 2,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_sample_create,
+        .create_step = tf_sample_create,
     },
     {
         .name = "group-agg",
@@ -2564,7 +2564,7 @@ static tf_op_entry builtin_ops[] = {
         .args = group_agg_args,
         .n_args = 9,
         .infer_schema = infer_schema_group_agg,
-        .create_native = (void *(*)(const cJSON *))tf_group_agg_create,
+        .create_step = tf_group_agg_create,
     },
     {
         .name = "frequency",
@@ -2578,7 +2578,7 @@ static tf_op_entry builtin_ops[] = {
         .args = frequency_args,
         .n_args = 13,
         .infer_schema = infer_schema_frequency,
-        .create_native = (void *(*)(const cJSON *))tf_frequency_create,
+        .create_step = tf_frequency_create,
     },
     /* ---- Complex ---- */
     {
@@ -2593,7 +2593,7 @@ static tf_op_entry builtin_ops[] = {
         .args = datetime_args,
         .n_args = 4,
         .infer_schema = infer_schema_unknown,  /* adds columns at runtime */
-        .create_native = (void *(*)(const cJSON *))tf_datetime_create,
+        .create_step = tf_datetime_create,
     },
     {
         .name = "json-extract",
@@ -2607,7 +2607,7 @@ static tf_op_entry builtin_ops[] = {
         .args = json_extract_args,
         .n_args = 4,
         .infer_schema = infer_schema_json_extract,
-        .create_native = (void *(*)(const cJSON *))tf_json_extract_create,
+        .create_step = tf_json_extract_create,
     },
     {
         .name = "json-filter",
@@ -2621,7 +2621,7 @@ static tf_op_entry builtin_ops[] = {
         .args = json_filter_args,
         .n_args = 5,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_json_filter_create,
+        .create_step = tf_json_filter_create,
     },
     {
         .name = "json-schema",
@@ -2635,7 +2635,7 @@ static tf_op_entry builtin_ops[] = {
         .args = json_schema_args,
         .n_args = 12,
         .infer_schema = infer_schema_json_schema,
-        .create_native = (void *(*)(const cJSON *))tf_json_schema_create,
+        .create_step = tf_json_schema_create,
     },
     {
         .name = "json-flatten",
@@ -2649,7 +2649,7 @@ static tf_op_entry builtin_ops[] = {
         .args = json_flatten_args,
         .n_args = 2,
         .infer_schema = infer_schema_json_flatten,
-        .create_native = (void *(*)(const cJSON *))tf_json_flatten_create,
+        .create_step = tf_json_flatten_create,
     },
     {
         .name = "flatten",
@@ -2663,7 +2663,7 @@ static tf_op_entry builtin_ops[] = {
         .args = NULL,
         .n_args = 0,
         .infer_schema = infer_schema_unknown,
-        .create_native = NULL,  /* passthrough — no-op at runtime */
+        .create_step = NULL,  /* passthrough — no-op at runtime */
     },
     /* ---- Pivot / Join ---- */
     {
@@ -2678,7 +2678,7 @@ static tf_op_entry builtin_ops[] = {
         .args = pivot_args,
         .n_args = 10,
         .infer_schema = infer_schema_pivot,
-        .create_native = (void *(*)(const cJSON *))tf_pivot_create,
+        .create_step = tf_pivot_create,
     },
     {
         .name = "join",
@@ -2692,7 +2692,7 @@ static tf_op_entry builtin_ops[] = {
         .args = join_args,
         .n_args = 14,
         .infer_schema = infer_schema_unknown,  /* schema depends on lookup file */
-        .create_native = (void *(*)(const cJSON *))tf_join_create,
+        .create_step = tf_join_create,
     },
     {
         .name = "semi-join",
@@ -2706,7 +2706,7 @@ static tf_op_entry builtin_ops[] = {
         .args = join_args,
         .n_args = 14,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_semi_join_create,
+        .create_step = tf_semi_join_create,
     },
     {
         .name = "anti-join",
@@ -2720,7 +2720,7 @@ static tf_op_entry builtin_ops[] = {
         .args = join_args,
         .n_args = 14,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_anti_join_create,
+        .create_step = tf_anti_join_create,
     },
     {
         .name = "intersect",
@@ -2734,7 +2734,7 @@ static tf_op_entry builtin_ops[] = {
         .args = set_file_args,
         .n_args = 12,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_intersect_create,
+        .create_step = tf_intersect_create,
     },
     {
         .name = "setdiff",
@@ -2748,7 +2748,7 @@ static tf_op_entry builtin_ops[] = {
         .args = set_file_args,
         .n_args = 12,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_setdiff_create,
+        .create_step = tf_setdiff_create,
     },
     {
         .name = "intersect-all",
@@ -2762,7 +2762,7 @@ static tf_op_entry builtin_ops[] = {
         .args = set_file_args,
         .n_args = 12,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_intersect_all_create,
+        .create_step = tf_intersect_all_create,
     },
     {
         .name = "setdiff-all",
@@ -2776,7 +2776,7 @@ static tf_op_entry builtin_ops[] = {
         .args = set_file_args,
         .n_args = 12,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_setdiff_all_create,
+        .create_step = tf_setdiff_all_create,
     },
     {
         .name = "union",
@@ -2790,7 +2790,7 @@ static tf_op_entry builtin_ops[] = {
         .args = union_args,
         .n_args = 11,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_union_create,
+        .create_step = tf_union_create,
     },
     {
         .name = "union-all",
@@ -2804,7 +2804,7 @@ static tf_op_entry builtin_ops[] = {
         .args = union_all_args,
         .n_args = 3,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_union_all_create,
+        .create_step = tf_union_all_create,
     },
     {
         .name = "stack",
@@ -2818,7 +2818,7 @@ static tf_op_entry builtin_ops[] = {
         .args = stack_args,
         .n_args = 3,
         .infer_schema = infer_schema_passthrough,
-        .create_native = (void *(*)(const cJSON *))tf_stack_create,
+        .create_step = tf_stack_create,
     },
     {
         .name = "lead",
@@ -2832,7 +2832,7 @@ static tf_op_entry builtin_ops[] = {
         .args = lead_args,
         .n_args = 3,
         .infer_schema = infer_schema_lead,
-        .create_native = (void *(*)(const cJSON *))tf_lead_create,
+        .create_step = tf_lead_create,
     },
     {
         .name = "lag",
@@ -2846,7 +2846,7 @@ static tf_op_entry builtin_ops[] = {
         .args = lag_args,
         .n_args = 3,
         .infer_schema = infer_schema_lag,
-        .create_native = (void *(*)(const cJSON *))tf_lag_create,
+        .create_step = tf_lag_create,
     },
     {
         .name = "shift",
@@ -2860,7 +2860,7 @@ static tf_op_entry builtin_ops[] = {
         .args = shift_args,
         .n_args = 4,
         .infer_schema = infer_schema_shift,
-        .create_native = (void *(*)(const cJSON *))tf_shift_create,
+        .create_step = tf_shift_create,
     },
     {
         .name = "rowid",
@@ -2874,7 +2874,7 @@ static tf_op_entry builtin_ops[] = {
         .args = rowid_args,
         .n_args = 5,
         .infer_schema = infer_schema_rowid,
-        .create_native = (void *(*)(const cJSON *))tf_rowid_create,
+        .create_step = tf_rowid_create,
     },
     {
         .name = "rleid",
@@ -2888,7 +2888,7 @@ static tf_op_entry builtin_ops[] = {
         .args = rleid_args,
         .n_args = 2,
         .infer_schema = infer_schema_rleid,
-        .create_native = (void *(*)(const cJSON *))tf_rleid_create,
+        .create_step = tf_rleid_create,
     },
     {
         .name = "date-trunc",
@@ -2902,7 +2902,7 @@ static tf_op_entry builtin_ops[] = {
         .args = date_trunc_args,
         .n_args = 5,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_date_trunc_create,
+        .create_step = tf_date_trunc_create,
     },
     {
         .name = "onehot",
@@ -2916,7 +2916,7 @@ static tf_op_entry builtin_ops[] = {
         .args = onehot_args,
         .n_args = 6,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_onehot_create,
+        .create_step = tf_onehot_create,
     },
     {
         .name = "label-encode",
@@ -2930,7 +2930,7 @@ static tf_op_entry builtin_ops[] = {
         .args = label_encode_args,
         .n_args = 6,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_label_encode_create,
+        .create_step = tf_label_encode_create,
     },
     {
         .name = "ewma",
@@ -2944,7 +2944,7 @@ static tf_op_entry builtin_ops[] = {
         .args = ewma_args,
         .n_args = 5,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_ewma_create,
+        .create_step = tf_ewma_create,
     },
     {
         .name = "diff",
@@ -2958,7 +2958,7 @@ static tf_op_entry builtin_ops[] = {
         .args = diff_args,
         .n_args = 3,
         .infer_schema = infer_schema_diff,
-        .create_native = (void *(*)(const cJSON *))tf_diff_create,
+        .create_step = tf_diff_create,
     },
     {
         .name = "anomaly",
@@ -2972,7 +2972,7 @@ static tf_op_entry builtin_ops[] = {
         .args = anomaly_args,
         .n_args = 5,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_anomaly_create,
+        .create_step = tf_anomaly_create,
     },
     {
         .name = "split-data",
@@ -2986,7 +2986,7 @@ static tf_op_entry builtin_ops[] = {
         .args = split_data_args,
         .n_args = 3,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_split_data_create,
+        .create_step = tf_split_data_create,
     },
     {
         .name = "interpolate",
@@ -3000,7 +3000,7 @@ static tf_op_entry builtin_ops[] = {
         .args = interpolate_args,
         .n_args = 4,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_interpolate_create,
+        .create_step = tf_interpolate_create,
     },
     {
         .name = "normalize",
@@ -3014,7 +3014,7 @@ static tf_op_entry builtin_ops[] = {
         .args = normalize_args,
         .n_args = 12,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_normalize_create,
+        .create_step = tf_normalize_create,
     },
     {
         .name = "acf",
@@ -3028,7 +3028,7 @@ static tf_op_entry builtin_ops[] = {
         .args = acf_args,
         .n_args = 4,
         .infer_schema = infer_schema_unknown,
-        .create_native = (void *(*)(const cJSON *))tf_acf_create,
+        .create_step = tf_acf_create,
     },
     {
         .name = "codec.view.encode",
@@ -3042,7 +3042,7 @@ static tf_op_entry builtin_ops[] = {
         .args = view_args,
         .n_args = sizeof(view_args) / sizeof(*view_args),
         .infer_schema = infer_schema_sink,
-        .create_native = (void *(*)(const cJSON *))tf_view_encoder_create,
+        .create_encoder = tf_view_encoder_create,
     },
     {
         .name = "codec.table.encode",
@@ -3056,7 +3056,7 @@ static tf_op_entry builtin_ops[] = {
         .args = table_encode_args,
         .n_args = sizeof(table_encode_args) / sizeof(*table_encode_args),
         .infer_schema = infer_schema_sink,
-        .create_native = (void *(*)(const cJSON *))tf_table_encoder_create,
+        .create_encoder = tf_table_encoder_create,
     },
 };
 

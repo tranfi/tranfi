@@ -18,6 +18,9 @@ typedef struct cJSON cJSON;
 typedef struct tf_ir_node tf_ir_node;
 typedef struct tf_schema tf_schema;
 typedef struct tf_host_policy tf_host_policy;
+typedef struct tf_decoder tf_decoder;
+typedef struct tf_step tf_step;
+typedef struct tf_encoder tf_encoder;
 
 /* ---- Capability flags ---- */
 
@@ -120,9 +123,11 @@ typedef struct {
      * Returns TF_OK or TF_ERROR. */
     int (*infer_schema)(const tf_ir_node *node,
                         const tf_schema *in, tf_schema *out);
-    /* Native target constructor (NULL for ecosystem ops).
-     * Returns an opaque pointer (tf_decoder*, tf_step*, or tf_encoder*). */
-    void *(*create_native)(const cJSON *args);
+    /* Typed native target constructors (NULL when inapplicable, for ecosystem
+     * ops, or for no-op transforms). Exactly the slot matching `kind` is set. */
+    tf_decoder *(*create_decoder)(const cJSON *args);
+    tf_encoder *(*create_encoder)(const cJSON *args);
+    tf_step    *(*create_step)(const cJSON *args);
 } tf_op_entry;
 
 /* ---- Op registry API ---- */
@@ -199,11 +204,6 @@ typedef struct tf_eval_result {
 } tf_eval_result;
 
 /* ---- Compiler ---- */
-
-/* Forward declarations of internal types */
-typedef struct tf_decoder tf_decoder;
-typedef struct tf_step tf_step;
-typedef struct tf_encoder tf_encoder;
 
 int tf_compile_native(const tf_ir_plan *plan,
                       tf_decoder **decoder, tf_step ***steps,

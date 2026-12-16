@@ -181,7 +181,7 @@ static int build_step_stats_from_plan(const tf_ir_plan *plan,
     size_t count = 0;
     for (size_t i = 0; i < plan->n_nodes; i++) {
         const tf_op_entry *entry = tf_op_registry_find(plan->nodes[i].op);
-        if (entry && entry->kind == TF_OP_TRANSFORM && entry->create_native) count++;
+        if (entry && entry->kind == TF_OP_TRANSFORM && entry->create_step) count++;
     }
     if (count == 0) return TF_OK;
 
@@ -192,7 +192,7 @@ static int build_step_stats_from_plan(const tf_ir_plan *plan,
     for (size_t i = 0; i < plan->n_nodes; i++) {
         const tf_ir_node *node = &plan->nodes[i];
         const tf_op_entry *entry = tf_op_registry_find(node->op);
-        if (!entry || entry->kind != TF_OP_TRANSFORM || !entry->create_native) continue;
+        if (!entry || entry->kind != TF_OP_TRANSFORM || !entry->create_step) continue;
 
         stats[j].op = strdup(node->op);
         stats[j].state_estimate = strdup(node->state_estimate ? node->state_estimate : "unknown");

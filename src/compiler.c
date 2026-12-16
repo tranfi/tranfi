@@ -2,7 +2,7 @@
  * compiler.c — L2 IR → L1 native target compilation.
  *
  * Iterates IR nodes, looks up each op in the registry,
- * and calls create_native() to build live decoder/steps/encoder structs.
+ * and calls the typed native constructor to build live decoder/steps/encoder structs.
  * This is the single native construction path for JSON IR plans.
  */
 
@@ -19,6 +19,16 @@ static void set_error(char **error, const char *msg) {
         *error = malloc(len);
         if (*error) memcpy(*error, msg, len);
     }
+}
+
+static void set_create_error(char **error, const char *op) {
+    const char *detail = tf_last_error();
+    char buf[512];
+    if (detail && detail[0])
+        snprintf(buf, sizeof(buf), "failed to create '%s': %s", op, detail);
+    else
+        snprintf(buf, sizeof(buf), "failed to create '%s'", op);
+    set_error(error, buf);
 }
 
 int tf_compile_native(const tf_ir_plan *plan,
@@ -57,49 +67,75 @@ int tf_compile_native(const tf_ir_plan *plan,
             goto fail;
         }
 
-        if (!entry->create_native) {
-            if (entry->tier == TF_TIER_ECOSYSTEM) {
-                /* Ecosystem stubs are skipped — host must handle */
-                char buf[256];
-                snprintf(buf, sizeof(buf), "op '%s' has no native target", node->op);
-                set_error(error, buf);
-                goto fail;
-            }
-            /* Core ops with NULL constructor are no-ops (e.g. flatten) */
-            continue;
-        }
-
-        void *obj = entry->create_native(node->args);
-        if (!obj) {
-            const char *detail = tf_last_error();
-            char buf[512];
-            if (detail && detail[0])
-                snprintf(buf, sizeof(buf), "failed to create '%s': %s", node->op, detail);
-            else
-                snprintf(buf, sizeof(buf), "failed to create '%s'", node->op);
-            set_error(error, buf);
-            goto fail;
-        }
-
         switch (entry->kind) {
         case TF_OP_DECODER:
-            if (decoder) {
-                ((tf_decoder *)obj)->destroy((tf_decoder *)obj);
-                set_error(error, "multiple decoders");
-                goto fail;
+            if (!entry->create_decoder) {
+                if (entry->tier == TF_TIER_ECOSYSTEM) {
+                    char buf[256];
+                    snprintf(buf, sizeof(buf), "op '%s' has no native target", node->op);
+                    set_error(error, buf);
+                    goto fail;
+                }
+                continue;
             }
-            decoder = (tf_decoder *)obj;
+            {
+                tf_decoder *d = entry->create_decoder(node->args);
+                if (!d) {
+                    set_create_error(error, node->op);
+                    goto fail;
+                }
+                if (decoder) {
+                    d->destroy(d);
+                    set_error(error, "multiple decoders");
+                    goto fail;
+                }
+                decoder = d;
+            }
             break;
         case TF_OP_ENCODER:
-            if (encoder) {
-                ((tf_encoder *)obj)->destroy((tf_encoder *)obj);
-                set_error(error, "multiple encoders");
-                goto fail;
+            if (!entry->create_encoder) {
+                if (entry->tier == TF_TIER_ECOSYSTEM) {
+                    char buf[256];
+                    snprintf(buf, sizeof(buf), "op '%s' has no native target", node->op);
+                    set_error(error, buf);
+                    goto fail;
+                }
+                continue;
             }
-            encoder = (tf_encoder *)obj;
+            {
+                tf_encoder *e = entry->create_encoder(node->args);
+                if (!e) {
+                    set_create_error(error, node->op);
+                    goto fail;
+                }
+                if (encoder) {
+                    e->destroy(e);
+                    set_error(error, "multiple encoders");
+                    goto fail;
+                }
+                encoder = e;
+            }
             break;
         case TF_OP_TRANSFORM:
-            steps[n_steps++] = (tf_step *)obj;
+            if (!entry->create_step) {
+                if (entry->tier == TF_TIER_ECOSYSTEM) {
+                    /* Ecosystem stubs are skipped — host must handle */
+                    char buf[256];
+                    snprintf(buf, sizeof(buf), "op '%s' has no native target", node->op);
+                    set_error(error, buf);
+                    goto fail;
+                }
+                /* Core ops with NULL constructor are no-ops (e.g. flatten) */
+                continue;
+            }
+            {
+                tf_step *s = entry->create_step(node->args);
+                if (!s) {
+                    set_create_error(error, node->op);
+                    goto fail;
+                }
+                steps[n_steps++] = s;
+            }
             break;
         }
     }

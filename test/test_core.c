@@ -4601,6 +4601,17 @@ static void test_registry_count_and_iterate(void) {
         const tf_op_entry *e = tf_op_registry_get(i);
         assert(e != NULL);
         assert(e->name != NULL);
+        if (e->kind == TF_OP_DECODER) {
+            assert(e->create_decoder != NULL);
+            assert(e->create_encoder == NULL && e->create_step == NULL);
+        } else if (e->kind == TF_OP_ENCODER) {
+            assert(e->create_encoder != NULL);
+            assert(e->create_decoder == NULL && e->create_step == NULL);
+        } else {
+            assert(e->kind == TF_OP_TRANSFORM);
+            assert(e->create_decoder == NULL && e->create_encoder == NULL);
+            assert((e->create_step == NULL) == (strcmp(e->name, "flatten") == 0));
+        }
     }
     assert(tf_op_registry_get(count) == NULL);
 }
