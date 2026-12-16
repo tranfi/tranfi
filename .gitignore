@@ -42,6 +42,7 @@ package-lock.json
 packages/js/build/
 packages/js/wasm/
 js/csrc/
+js/prebuilds/
 js/build/
 js/app/
 py/csrc/

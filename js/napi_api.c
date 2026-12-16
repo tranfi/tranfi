@@ -4,6 +4,18 @@
  * Exposes the C pipeline API as native Node functions.
  */
 
+/* node-gyp --arch selects a target but does not supply a cross compiler. */
+#if (defined(TF_NODE_TARGET_x64) && !defined(__x86_64__) && !defined(_M_X64)) || \
+    (defined(TF_NODE_TARGET_arm64) && !defined(__aarch64__) && !defined(_M_ARM64)) || \
+    (defined(TF_NODE_TARGET_ia32) && !defined(__i386__) && !defined(_M_IX86)) || \
+    (defined(TF_NODE_TARGET_arm) && !defined(__arm__) && !defined(_M_ARM)) || \
+    (defined(TF_NODE_TARGET_ppc64) && !defined(__powerpc64__)) || \
+    (defined(TF_NODE_TARGET_s390x) && !defined(__s390x__)) || \
+    (defined(TF_NODE_TARGET_riscv64) && __riscv_xlen != 64) || \
+    (defined(TF_NODE_TARGET_loong64) && !defined(__loongarch64))
+#error "Tranfi compiler does not match the requested Node architecture"
+#endif
+
 #include <node_api.h>
 #include "tranfi.h"
 #include "internal.h"

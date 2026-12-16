@@ -99,6 +99,7 @@
         "csrc/recipes.c",
         "csrc/report.c"
       ],
+      "defines": ["TF_NODE_TARGET_<(target_arch)"],
       "include_dirs": [
         "csrc"
       ],

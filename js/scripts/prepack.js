@@ -21,6 +21,11 @@ function run(cmd, args, cwd, extraEnv = {}) {
 
 run(process.execPath, [path.join(scriptsDir, 'sync-csrc.js')], pkgDir)
 
+// A release checkout can retain a prebuild across edits and repeated packs.
+if (fs.existsSync(path.join(pkgDir, 'prebuilds/linux-x64/tranfi_napi.node'))) {
+  run(process.execPath, [path.join(repoDir, 'scripts/build-node-prebuild.js'), '--check'], pkgDir)
+}
+
 const wasmFile = path.join(pkgDir, 'wasm', 'tranfi_core.js')
 if (!fs.existsSync(wasmFile)) {
   const env = { EM_CACHE: process.env.EM_CACHE || path.join(repoDir, 'build-wasm', '.emcache') }

@@ -120,8 +120,12 @@ def smoke_npm(node: str, npm: str, tarball: Path, mode: str = 'native') -> None:
             'TRANFI_SKIP_NATIVE_BUILD': '',
         }
         if mode == 'no-toolchain':
-            env.update(NODE_GYP_FORCE_PYTHON=str(tmp_path / 'missing-python'),
+            # Exercise the compiler failure even when a prebuilt addon is eligible.
+            env.update(npm_config_build_from_source='true',
+                       NODE_GYP_FORCE_PYTHON=str(tmp_path / 'missing-python'),
                        CC=str(tmp_path / 'missing-cc'), CXX=str(tmp_path / 'missing-cxx'))
+        if mode == 'skip':
+            env['TRANFI_SKIP_NATIVE_BUILD'] = '1'
         if mode != 'native':
             env['TRANFI_EXPECT_WASM'] = '1'
         run([npm, 'init', '-y'], cwd=tmp_path, env=env)
@@ -177,7 +181,7 @@ def main() -> int:
     if args.python_sdist:
         smoke_python(args.python, expand_one(args.python_sdist))
     if args.npm_tarball:
-        for mode in ('native', 'no-toolchain', 'ignore-scripts'):
+        for mode in ('native', 'no-toolchain', 'skip', 'ignore-scripts'):
             smoke_npm(args.node, args.npm, expand_one(args.npm_tarball), mode)
     return 0
 

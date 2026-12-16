@@ -64,6 +64,7 @@ exclude:
   - js/build/
   - js/csrc/
   - js/node_modules/
+  - js/prebuilds/
   - js/scripts/
   - js/src/
   - js/wasm/

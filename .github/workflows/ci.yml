@@ -107,8 +107,22 @@ jobs:
       - name: README examples and CLI commands
         run: make test-readme
 
+      - name: Build Linux x64 Node-API addon on glibc 2.28
+        run: |
+          make sync-js-csrc
+          node_root=$(dirname "$(dirname "$(node -p process.execPath)")")
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$node_root:/node:ro" -v "$PWD:/repo" -w /repo \
+            quay.io/pypa/manylinux_2_28_x86_64@sha256:a68affc83eb85ea2d53c3ae9a72166148da53633b0a0e78b09b4ada08d958f5e \
+            /node/bin/node scripts/build-node-prebuild.js
+
       - name: Package audits and clean install smokes
         run: make test-packaging
+
+      - name: Check prebuilt installation and browser bundle isolation
+        run: |
+          npm install --prefix "$RUNNER_TEMP/bundle-test" --no-audit --no-fund esbuild@0.27.7
+          NODE_PATH="$RUNNER_TEMP/bundle-test/node_modules" node test/test_prebuilt_package.js build/npm-install-smoke/tranfi-*.tgz
 
       - name: Upload packed npm artifact for Windows WASM smoke
         uses: actions/upload-artifact@v4

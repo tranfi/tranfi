@@ -26,6 +26,7 @@
     "src/",
     "wasm/",
     "csrc/",
+    "prebuilds/linux-x64/tranfi_napi.node",
     "napi_api.c",
     "napi_transform.c",
     "napi_transform.h",

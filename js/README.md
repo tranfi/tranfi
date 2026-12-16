@@ -48,16 +48,22 @@ const result = await pipeline('csv | filter "col(age) > 25" | top-k 100 age | cs
 npm install tranfi
 ```
 
-No Python or compiler is required to install the npm package. Installation tries
-an optional native build on Linux/macOS and uses packaged WebAssembly if that
-build fails. Windows uses WebAssembly. `npm run build:native` explicitly builds
-the addon and reports compilation errors.
+On Linux x64 with glibc 2.28 or newer and Node-API 8 or newer, the installer
+checks that the bundled native addon loads. If the addon is unavailable or
+fails that check, Linux and macOS try a local build. Windows and systems
+without a working compiler can use the bundled WebAssembly runtime.
+
+For a Wasm-only install, set `TRANFI_SKIP_NATIVE_BUILD=1`. This skips both the
+prebuilt addon and compilation. To compile from source instead, set
+`npm_config_build_from_source=true`. The build uses up to eight jobs by
+default, subject to CPU and memory limits. Set `JOBS` to choose a different
+limit. Use `npm install --foreground-scripts tranfi` to see build output.
 
 The root `tranfi` entry automatically falls back for ordinary pipelines. Its
 synchronous prepared-transform classes still need native support; check
 `hasNativePreparedTransforms()` before using them. For portable prepared
 transforms, use `await require('tranfi/wasm')()`. The same WASM entry works in
-browsers. `TRANFI_SKIP_NATIVE_BUILD=1` explicitly skips the optional build.
+browsers.
 
 | | Linux | Windows | macOS |
 |---|---|---|---|

@@ -52,6 +52,8 @@ NPM_REQUIRED = {
     'napi_transform.c',
     'napi_transform.h',
     'scripts/install-native.js',
+    'scripts/check-native.js',
+    'scripts/check-wasm.js',
     'scripts/prepack.js',
     'scripts/sync-csrc.js',
     'src/cli.js',
