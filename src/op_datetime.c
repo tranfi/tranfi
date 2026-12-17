@@ -31,12 +31,19 @@ static int parse_date(const char *s, int *y, int *mo, int *d, int *h, int *mi, i
         const int64_t limit = INT64_MAX / 1000000;
         if (!isfinite(epoch) || epoch < -limit || epoch > limit) return 0;
         int frac;
-        tf_timestamp_to_parts((int64_t)epoch * 1000000, y, mo, d, h, mi, se, &frac);
+        tf_timestamp_to_parts((int64_t)floor(epoch) * 1000000, y, mo, d, h, mi, se, &frac);
         return 1;
     }
 
-    int n = sscanf(s, "%4d-%2d-%2d%*[T ]%2d:%2d:%2d", y, mo, d, h, mi, se);
-    return n >= 3 && *mo >= 1 && *mo <= 12 && *d >= 1 && *d <= 31;
+    size_t len = strlen(s);
+    int32_t days;
+    int64_t us;
+    int frac;
+    if (tf_parse_iso_date(s, len, &days)) tf_date_to_ymd(days, y, mo, d);
+    else if (tf_parse_iso_timestamp(s, len, &us))
+        tf_timestamp_to_parts(us, y, mo, d, h, mi, se, &frac);
+    else return 0;
+    return 1;
 }
 
 static int datetime_is_temporal_type(tf_type type) {

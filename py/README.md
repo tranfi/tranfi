@@ -44,7 +44,10 @@ pip install tranfi
 
 Requires Python 3.9 or newer. On Linux x86_64 with glibc 2.28 or newer, pip
 can install the prebuilt wheel for CPython. Building from the source
-distribution requires a C compiler. Python on Windows and macOS is untested.
+distribution requires a C compiler and setuptools 77 or newer. If system pip
+loads an older setuptools, create a virtual environment with
+`python -m venv .venv` and install with `.venv/bin/python -m pip install tranfi`.
+Python on Windows and macOS is untested.
 
 Or from source:
 
@@ -637,6 +640,14 @@ Plan-internal file reads are denied by default in Python. Pass `allow_fs=True` f
 ## DuckDB engine
 
 Run pipelines on DuckDB instead of the native C streaming core. The DSL is transpiled to SQL in C, then executed by DuckDB.
+
+The DuckDB execution adapters accept CSV input and output. They support
+`header` and `delimiter` on both ends and `infer=false`, `skip`, and `n_max`
+on input. Headerless input uses `col1`, `col2`, and so on. DuckDB controls
+batching and type inference and disambiguates duplicate column names.
+Other codecs and unsupported CSV options fail
+before the adapter opens the input. Standalone SQL expects an existing
+`input_data` relation and leaves file handling to the caller.
 
 ```bash
 pip install tranfi[duckdb]

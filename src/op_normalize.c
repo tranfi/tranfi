@@ -75,10 +75,6 @@ static const char *method_name(norm_method method) {
     return method == NORM_ZSCORE ? "zscore" : "minmax";
 }
 
-static int normalize_is_numeric(tf_type type) {
-    return type == TF_TYPE_INT64 || type == TF_TYPE_FLOAT64;
-}
-
 static int normalize_parse_missing_policy(const cJSON *args, norm_missing_policy *out) {
     *out = NORM_MISSING_ERROR;
     const cJSON *j = cJSON_GetObjectItemCaseSensitive(args, "missing");
@@ -121,7 +117,7 @@ static int normalize_set_col_error(normalize_state *st, const tf_batch *in, size
         tf_set_last_error(msg);
         return TF_ERROR;
     }
-    if (!normalize_is_numeric(in->col_types[st->stats[i].col_idx])) {
+    if (!tf_type_numeric_or_null(in->col_types[st->stats[i].col_idx])) {
         char msg[256];
         snprintf(msg, sizeof(msg), "normalize: column '%s' must be numeric", st->columns[i]);
         tf_set_last_error(msg);
@@ -261,7 +257,7 @@ static int normalize_resolve_columns(normalize_state *st, const tf_batch *in) {
             else cs->missing_null = 1;
             continue;
         }
-        if (!normalize_is_numeric(in->col_types[cs->col_idx])) {
+        if (!tf_type_numeric_or_null(in->col_types[cs->col_idx])) {
             if (st->on_type_error == NORM_TYPE_FAIL) return normalize_set_col_error(st, in, i);
             cs->type_null = 1;
         }
@@ -277,8 +273,20 @@ static int normalize_process(tf_step *self, tf_batch *in, tf_batch **out,
 
     if (!st->has_schema) {
         if (normalize_capture_schema(st, in) != TF_OK) return TF_ERROR;
-        if (normalize_resolve_columns(st, in) != TF_OK) return TF_ERROR;
+    } else {
+        if (in->n_cols != st->schema_n_cols) {
+            tf_set_last_error("normalize: column count changed");
+            return TF_ERROR;
+        }
+        for (size_t c = 0; c < in->n_cols; c++) {
+            if (strcmp(in->col_names[c], st->schema_names[c]) != 0) {
+                tf_set_last_error("normalize: column names changed");
+                return TF_ERROR;
+            }
+            st->schema_types[c] = in->col_types[c];
+        }
     }
+    if (normalize_resolve_columns(st, in) != TF_OK) return TF_ERROR;
 
     for (size_t r = 0; r < in->n_rows; r++) {
         if (add_row(st, in, r) != TF_OK) return TF_ERROR;
@@ -352,7 +360,7 @@ static int normalize_flush(tf_step *self, tf_batch **out, tf_side_channels *side
         tf_batch *rb = st->rows[r].batch;
         for (size_t c = 0; c < st->schema_n_cols; c++) {
             if (normalize_is_output_norm_col(st, c)) continue;
-            if (tf_batch_copy_cell(ob, r, c, rb, 0, c) != TF_OK) {
+            if (tf_batch_copy_retained_cell(ob, r, rb, 0, c) != TF_OK) {
                 tf_batch_free(ob);
                 return TF_ERROR;
             }

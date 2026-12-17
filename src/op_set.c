@@ -561,7 +561,7 @@ static char *format_set_key(const tf_batch *b, size_t row, const int *cols, size
                 if (keybuf_append_field(&kb, 'I', tmp) != TF_OK) goto fail;
                 break;
             case TF_TYPE_FLOAT64:
-                snprintf(tmp, sizeof(tmp), "%.17g", tf_batch_get_float64(b, row, (size_t)col));
+                snprintf(tmp, sizeof(tmp), "%.17g", tf_float_key(tf_batch_get_float64(b, row, (size_t)col)));
                 if (keybuf_append_field(&kb, 'F', tmp) != TF_OK) goto fail;
                 break;
             case TF_TYPE_STRING:
@@ -1217,7 +1217,7 @@ static char *set_spill_build_key(const set_state *st, const set_spill_row *row, 
                 if (keybuf_append(&kb, tmp, strlen(tmp)) != TF_OK) goto fail;
                 break;
             case TF_TYPE_FLOAT64: {
-                int n = snprintf(tmp, sizeof(tmp), "F:%.17g", cell->f64);
+                int n = snprintf(tmp, sizeof(tmp), "F:%.17g", tf_float_key(cell->f64));
                 if (n < 0 || keybuf_append(&kb, tmp, (size_t)n) != TF_OK) goto fail;
                 break;
             }

@@ -131,6 +131,7 @@ test('missing indicators distinguish masked values from unknown categories acros
       assert.deepEqual(JSON.parse(Buffer.from(loaded.schemaJSON()).toString()).map(f => f.role),
         ['missing', 'label'])
       apply = loaded.apply(schema)
+      assert.throws(() => apply.run(table([, 'new', null], 2)), { code: 100, message: /must be strings/ })
       const input = table([null, 'new', null], 2)
       const sentinel = spec.columns[0].categorical.encode.sentinelLabel
       assert.deepEqual([...apply.run(input).data], [1, 1, 0, sentinel, 1, 1])

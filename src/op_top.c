@@ -16,8 +16,9 @@ typedef struct {
     int       desc;       /* 1 = highest first (default) */
     tf_batch *buf;
     size_t   *heap;       /* row indices in buf; root is worst retained row */
+    uint64_t *ordinals;   /* Input order survives slot replacement. */
+    uint64_t  next_ordinal;
     size_t    heap_len;
-    size_t    replacements_since_compact;
     int       has_schema;
     int       col_idx;
 } top_state;
@@ -76,8 +77,11 @@ static int top_compare_cells(const tf_batch *a, size_t ra,
     return desc ? -cmp : cmp;
 }
 
-static int top_heap_worse(const top_state *st, size_t a, size_t b) {
-    return top_compare_cells(st->buf, a, st->buf, b, st->col_idx, st->desc) > 0;
+static int top_compare_retained(const void *ctx, size_t a, size_t b) {
+    const top_state *st = ctx;
+    int cmp = top_compare_cells(st->buf, a, st->buf, b, st->col_idx, st->desc);
+    if (cmp != 0) return cmp;
+    return (st->ordinals[a] > st->ordinals[b]) - (st->ordinals[a] < st->ordinals[b]);
 }
 
 static void top_heap_swap(size_t *a, size_t *b) {
@@ -89,7 +93,7 @@ static void top_heap_swap(size_t *a, size_t *b) {
 static void top_heap_sift_up(top_state *st, size_t pos) {
     while (pos > 0) {
         size_t parent = (pos - 1) / 2;
-        if (!top_heap_worse(st, st->heap[pos], st->heap[parent])) break;
+        if (top_compare_retained(st, st->heap[pos], st->heap[parent]) <= 0) break;
         top_heap_swap(&st->heap[pos], &st->heap[parent]);
         pos = parent;
     }
@@ -101,10 +105,10 @@ static void top_heap_sift_down(top_state *st, size_t pos) {
         size_t right = left + 1;
         size_t worst = pos;
 
-        if (left < st->heap_len && top_heap_worse(st, st->heap[left], st->heap[worst])) {
+        if (left < st->heap_len && top_compare_retained(st, st->heap[left], st->heap[worst]) > 0) {
             worst = left;
         }
-        if (right < st->heap_len && top_heap_worse(st, st->heap[right], st->heap[worst])) {
+        if (right < st->heap_len && top_compare_retained(st, st->heap[right], st->heap[worst]) > 0) {
             worst = right;
         }
         if (worst == pos) break;
@@ -119,46 +123,9 @@ static void top_heap_push(top_state *st, size_t row) {
     st->heap_len++;
 }
 
-static void top_heap_rebuild(top_state *st) {
-    st->heap_len = 0;
-    for (size_t r = 0; r < st->buf->n_rows; r++) {
-        top_heap_push(st, r);
-    }
-}
-
-static int top_compact_buffer(top_state *st) {
-    if (!st->buf) return TF_OK;
-
-    tf_batch *old = st->buf;
-    size_t cap = st->n > 0 ? st->n : 1;
-    tf_batch *nb = tf_batch_create(old->n_cols, cap);
-    if (!nb) return TF_ERROR;
-
-    if (tf_batch_clone_schema(nb, old) != TF_OK) {
-        tf_batch_free(nb);
-        return TF_ERROR;
-    }
-    for (size_t r = 0; r < old->n_rows; r++) {
-        if (tf_batch_copy_row(nb, r, old, r) != TF_OK) {
-            tf_batch_free(nb);
-            return TF_ERROR;
-        }
-        if (tf_batch_expose_row(nb, r) != TF_OK) {
-            tf_batch_free(nb);
-            return TF_ERROR;
-        }
-    }
-
-    st->buf = nb;
-    tf_batch_free(old);
-    top_heap_rebuild(st);
-    st->replacements_since_compact = 0;
-    return TF_OK;
-}
-
 static int top_init_schema(top_state *st, const tf_batch *in) {
     size_t cap = st->n > 0 ? st->n : 1;
-    tf_batch *buf = tf_batch_create(in->n_cols, cap);
+    tf_batch *buf = tf_batch_create_reusable(in->n_cols, cap);
     if (!buf) return TF_ERROR;
 
     size_t *heap = NULL;
@@ -186,6 +153,14 @@ static int top_init_schema(top_state *st, const tf_batch *in) {
         return TF_ERROR;
     }
 
+    if (st->n) {
+        st->ordinals = tf_mallocarray_checked(st->n, sizeof(uint64_t));
+        if (!st->ordinals) {
+            free(heap);
+            tf_batch_free(buf);
+            return TF_ERROR;
+        }
+    }
     st->buf = buf;
     st->heap = heap;
     st->col_idx = col_idx;
@@ -201,7 +176,7 @@ static int top_process(tf_step *self, tf_batch *in, tf_batch **out,
 
     if (!st->has_schema) {
         if (top_init_schema(st, in) != TF_OK) return TF_ERROR;
-    }
+    } else if (tf_batch_reconcile_schema(st->buf, in, 0) != TF_OK) return TF_ERROR;
 
     if (st->n == 0) return TF_OK;
 
@@ -211,36 +186,19 @@ static int top_process(tf_step *self, tf_batch *in, tf_batch **out,
             size_t dst = st->buf->n_rows;
             if (tf_batch_copy_row(st->buf, dst, in, r) != TF_OK) return TF_ERROR;
             if (tf_batch_expose_row(st->buf, dst) != TF_OK) return TF_ERROR;
+            st->ordinals[dst] = st->next_ordinal++;
             top_heap_push(st, dst);
         } else {
             size_t worst_idx = st->heap[0];
             if (top_compare_cells(in, r, st->buf, worst_idx, ci, st->desc) < 0) {
                 if (tf_batch_copy_row(st->buf, worst_idx, in, r) != TF_OK) return TF_ERROR;
+                st->ordinals[worst_idx] = st->next_ordinal++;
                 top_heap_sift_down(st, 0);
-                st->replacements_since_compact++;
-                size_t compact_every = st->n < 4096 ? st->n : 4096;
-                if (compact_every > 0 && st->replacements_since_compact >= compact_every) {
-                    if (top_compact_buffer(st) != TF_OK) return TF_ERROR;
-                }
             }
         }
     }
 
     return TF_OK;
-}
-
-typedef struct {
-    const tf_batch *batch;
-    int col_idx;
-    int desc;
-} top_sort_ctx;
-
-static int top_sort_cmp(const top_sort_ctx *ctx, size_t a, size_t b) {
-    return top_compare_cells(ctx->batch, a, ctx->batch, b, ctx->col_idx, ctx->desc);
-}
-
-static int top_sort_cmp_index(const void *ctx, size_t a, size_t b) {
-    return top_sort_cmp((const top_sort_ctx *)ctx, a, b);
 }
 
 static int top_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
@@ -250,36 +208,27 @@ static int top_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
 
     if (!st->buf || st->buf->n_rows == 0) return TF_OK;
 
-    /* Sort the buffer */
+    /* The heap already contains each retained index once. Reuse it for flush. */
     size_t n = st->buf->n_rows;
-    size_t *indices = malloc(n * sizeof(size_t));
-    if (!indices) return TF_ERROR;
-    for (size_t i = 0; i < n; i++) indices[i] = i;
-
-    top_sort_ctx ctx = { .batch = st->buf, .col_idx = st->col_idx, .desc = st->desc };
-    tf_sort_indices(indices, n, top_sort_cmp_index, &ctx);
+    tf_sort_indices(st->heap, n, top_compare_retained, st);
 
     tf_batch *ob = tf_batch_create(st->buf->n_cols, n);
-    if (!ob) { free(indices); return TF_ERROR; }
+    if (!ob) return TF_ERROR;
     if (tf_batch_clone_schema(ob, st->buf) != TF_OK) {
-        free(indices);
         tf_batch_free(ob);
         return TF_ERROR;
     }
     for (size_t i = 0; i < n; i++) {
-        if (tf_batch_copy_row(ob, i, st->buf, indices[i]) != TF_OK) {
-            free(indices);
+        if (tf_batch_copy_row(ob, i, st->buf, st->heap[i]) != TF_OK) {
             tf_batch_free(ob);
             return TF_ERROR;
         }
         if (tf_batch_expose_row(ob, i) != TF_OK) {
-            free(indices);
             tf_batch_free(ob);
             return TF_ERROR;
         }
     }
 
-    free(indices);
     *out = ob;
     return TF_OK;
 }
@@ -289,6 +238,7 @@ static void top_destroy(tf_step *self) {
     if (st) {
         free(st->column);
         free(st->heap);
+        free(st->ordinals);
         if (st->buf) tf_batch_free(st->buf);
         free(st);
     }

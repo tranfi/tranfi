@@ -282,6 +282,14 @@ WASM uses `cancelToken`. These spellings are not interchangeable.
 
 Tranfi pipelines can run on DuckDB instead of the native C core. The DSL is transpiled to SQL in C, so it works across all targets.
 
+The DuckDB execution adapters accept CSV input and output. They support
+`header` and `delimiter` on both ends and `infer=false`, `skip`, and `n_max`
+on input. Headerless input uses `col1`, `col2`, and so on. DuckDB controls
+batching and type inference and disambiguates duplicate column names.
+Other codecs and unsupported CSV options fail
+before the adapter opens the input. Standalone SQL expects an existing
+`input_data` relation and leaves file handling to the caller.
+
 ```bash
 pip install 'tranfi[duckdb]'
 ```
@@ -327,6 +335,8 @@ The CLI exposes the same lowerer as an explicit compile target. Native streaming
 Python `compile_to_sql(..., dialect="duckdb")`, Node `compileToSql(dsl, { dialect: "duckdb" })`, and standalone WASM `compileToSql(dsl, { dialect: "duckdb" })` expose the same boundary; `sqlite` and `postgres` are recognized but rejected, and unknown dialects fail before SQL generation. SQL `frequency` lowering preserves the native `value,count` output shape for explicit columns, including multi-column serialized keys and `\N` null keys; native's no-argument all-column frequency mode is not lowered because the SQL compiler does not know the source schema.
 
 Native `hash` preserves its DJB2-XOR values. It concatenates field bytes and skips nulls, so tuples such as `(ab,c)` and `(a,bc)` can collide. DuckDB uses its own `hash` function on the listed columns or the entire row when no names are given. The all-column form requires DuckDB support for `*COLUMNS(*)` argument expansion. Hash values are engine-specific.
+
+Python and Node run DuckDB calendar operations in UTC. When executing generated SQL yourself, set the connection time zone to UTC. The browser adapter converts zoned CSV timestamps to UTC before running calendar expressions. SQL for `date_trunc()` and `date-trunc` uses DuckDB's `cast_to_type` to preserve the input type.
 
 SQL `join`/`semi-join`/`anti-join` lowering preserves full mapped key names for `on=left_col=right_col` instead of truncating generated identifiers. SQL `cast` lowering validates targets and uses the selected `on_error=coerce|null|fail` policy, numeric `window`/`rolling-*` lowering uses native non-null logical windows instead of plain row frames, and DuckDB result formatting preserves Tranfi-style booleans, nulls, dates, and fractional timestamp strings. Literal `grep` lowering uses typed string `contains()` rather than SQL `LIKE`, so `%`, `_`, and `\` stay literal and non-string columns keep native no-match semantics.
 
@@ -483,11 +493,27 @@ Each IR step exposes four target-independent contract fields:
 
 `slice-head` and `slice-tail` are dplyr-style aliases over Tranfi's existing first/last-row operators; `slice-head` emits per batch like `head`, while `slice-tail` retains only the requested trailing rows and emits at flush. `slice-min`/`slice-max` accept explicit `with_ties=false` for dplyr compatibility and reject `with_ties=true` until tie-expanding output has a bounded contract.
 
-Use heap-backed `top N column`, `top-k N column`, `bottom-k N column`, `slice-min column n=N`, or `slice-max column n=N` instead of a full `sort ... | head N` when a single ranking column is enough. The DSL compiler rewrites adjacent single-column `sort -col | head N` to bounded `top` and `sort col | head N` to bounded `bottom-k`; multi-column sorts stay blocking so tie-break semantics are preserved.
+The DSL compiler rewrites a single-column `sort -col | head N` to bounded
+`top` and `sort col | head N` to bounded `bottom-k`. Equal values keep their
+input order, including at the cutoff. The heap retains up to N rows, one
+index and one 64-bit input ordinal per slot. Multi-column sorts stay blocking.
+
+When a JSONL column starts with nulls or widens from integers to floats,
+ranking, sorting, sampling, tail, lead, lag, fill-down and pivot update
+retained values. In `unique`, `rowid`, `rleid`, `group-agg` and pivot
+group keys, nulls stay equal across batches and an integer matches the same
+value stored as a float. Numeric keys treat both signs of zero as equal,
+including in joins and set operations. A change that would lose retained
+integer precision or alter an existing spill file's layout stops the
+operation with a column error.
 
 **Aggregation and nulls**
 
 `group-agg` now uses hash lookup for exact unsorted groups and preserves group key types in the runtime output instead of converting every key to string. `group-agg sorted=true` is an exact consecutive-group mode for input already grouped by the selected keys: it retains only the current group key and accumulators, emits completed groups when the key changes, and emits the final group at `finish()`.
+
+Native `group-agg` preserves int64 minima and maxima. Sums and averages use
+compensated floating-point addition in hash, sorted and spill modes. Their
+results are still limited to float64 precision.
 
 Aggregate null semantics match the SQL lowering: `count:column:name` counts non-null column values, `count:*:name` counts input rows, `sum`/`avg`/`min`/`max` ignore null inputs, and groups with no non-null values for those numeric aggregates emit null rather than zero. Native CLI execution is strict by default: blocking steps fail unless `--allow-blocking` is set for known-small inputs or a supported external path is selected.
 
@@ -560,6 +586,11 @@ For CSV inputs where null-only early batches leave an aggregate column string-ty
 Every run reports what it did as newline-delimited JSON. The CLI prints it to
 stderr; hide it with `-q` or write it to a file with `--stats-json FILE`. In
 Python and Node.js it is `result.stats_text` / `result.statsText`.
+
+The CLI checks `-o` and `--stats-json` against each other, the primary input,
+the recipe and files used by pipeline steps before writing. This includes
+hard links and symlinks. Shell redirection opens files before Tranfi starts.
+Use a separate destination when redirecting output.
 
 For `csv | unique city | csv` on a three-row file (shortened):
 
@@ -814,7 +845,10 @@ Markdown tables use human-readable formatting.
 
 CSV freezes the schema after its initial output batch. Later non-null cells that
 cannot parse as the selected `bool`, `int64`, `float64`, `date` or `timestamp` type
-become null; later batches do not change the schema.
+become null. A column with only empty cells in the first batch defaults to text.
+For example, if the first 120 rows of a price column are empty, use
+`csv infer=false | cast price=float on_error=fail | rolling-mean price 5 mean5 | csv`
+to keep the result independent of the inference batch size.
 
 </details>
 
@@ -1129,9 +1163,11 @@ Supported paths are JSON Pointer (`/a/b/0`, with RFC-style `~0` and `~1` escapes
 <details markdown="1">
 <summary>Numeric transforms: missing columns and invalid types</summary>
 
-`ewma`, `anomaly`, `bin`, `diff`, `step` numeric functions, and `interpolate` now use strict numeric source semantics: the required source column must exist and must decode as `int` or `float` by default. Use `missing=null` to append the result column filled with nulls when a result-appending op's source column is absent; for in-place `interpolate`, `missing=null` appends the requested missing column filled with nulls.
+`ewma`, `anomaly`, `bin`, `diff`, numeric `step` functions, `normalize`, `acf` and `interpolate` require a numeric source column by default. A JSONL batch containing only nulls is valid. Each subsequent batch still undergoes type checks. Use `missing=null` to append the result column filled with nulls when a result-appending op's source column is absent; for in-place `interpolate`, `missing=null` appends the requested missing column filled with nulls.
 
 Use `missing=ignore` to leave the input batch unchanged, or `on_type_error=null` to emit null result values when the source column exists but is not numeric; for in-place `interpolate`, this nulls the source cells. `step running-count` is the count-style exception and can count non-null values from nonnumeric columns.
+
+Forward and backward interpolation copy integer values exactly while the column stays integral. Linear interpolation promotes fractional results to floats. For example, `1, null, 2` becomes `1, 1.5, 2`. A required conversion of a retained integer outside the safe range for floats raises an error.
 
 `ewma` also validates `alpha` in `[0,1]`, `anomaly` requires a non-negative finite threshold, `bin` boundaries must be finite and strictly increasing, `diff` validates positive bounded order values, `step` rejects unknown functions instead of treating typos as `running-sum`, and `interpolate` rejects unknown methods instead of treating typos as `linear`.
 
@@ -1240,6 +1276,8 @@ aggregation names.
 
 `pivot name_column value_column [agg] categories=a,b sorted=true` is the bounded native pivot mode. Declared `categories` fix the output schema for native, WASM, and SQL planning; `sorted=true` additionally means rows for each pass-through key are consecutive, so Tranfi retains only the current wide row and emits completed groups when the key changes, then emits the final group at `finish()`. SQL lowering preserves declared category order by emitting an ordered DuckDB `IN (...)` list.
 
+Native pivot requires both input columns. With no other columns, all rows form one group. For each category, `count` counts non-null values and returns zero for an absent category. `first` keeps a leading null. `sum`, `avg`, `min` and `max` skip nulls and return null when no values remain. Numeric aggregates accept finite numeric strings and reject invalid text.
+
 For direct input pivots without declared categories, SQL lowering derives that list from first-seen input category order. After earlier SQL transforms, dynamic SQL pivot rejects unless `categories=...` is declared, because DuckDB cannot safely bind a prior CTE inside the dynamic category subquery and silently sorted categories would drift from native output order.
 
 For unsorted large pivots, use `--spill-dir DIR` / `spill_dir` with either declared `categories=...` or `max_categories=N`: Tranfi spills rows to sorted runs, discovers or validates the bounded category set, aggregates cells externally, and emits wide rows at flush in first-seen group order. `max_categories=N` bounds width and memory policy but keeps column names data-dependent until input is read; declared `categories=...` is the stable output-schema contract.
@@ -1251,7 +1289,11 @@ Uncapped default `pivot` remains rejected under native memory policy because cat
 <details markdown="1">
 <summary>Rolling windows and lag</summary>
 
-`window` numeric functions plus `rolling-sum`, `rolling-mean`, `rolling-min`, and `rolling-max` are named trailing fixed-row numeric windows. `rolling-any` and `rolling-all` are the boolean counterparts. All include the current row plus the previous `size - 1` rows, compute partial windows for early rows, emit every batch, and retain only `O(size)` state across chunk boundaries. Numeric windows fail by default when the source column is missing or non-numeric; use `missing=null|ignore|error` and `on_type_error=null|fail` to choose explicit opt-out behavior.
+`window`, `rolling-sum`, `rolling-mean`, `rolling-min` and `rolling-max` use the last `size` non-null values including the current one. A null yields null without advancing the numeric window. `rolling-any` and `rolling-all` use the last `size` rows including nulls. Both kinds compute partial windows, emit every batch and retain `O(size)` state across batches.
+
+Native running, rolling, grouped and pivot sums and averages use compensated floating-point summation to reduce cancellation. The result still has float64 precision and range.
+
+Numeric windows fail by default when the source column is missing or non-numeric; use `missing=null|ignore|error` and `on_type_error=null|fail` to choose explicit opt-out behavior.
 
 Boolean rolling accepts `nulls=ignore|false|true|propagate`; `ignore` skips nulls but returns null for an all-null window, `false`/`true` coerce nulls to that value, and `propagate` returns null when any row in the window is null. Centered windows, adaptive/time windows, and `complete=true` behavior remain future explicit modes.
 
@@ -1321,7 +1363,13 @@ Used in `filter`, `derive`, `validate`, and `assert`:
 | | `pow(x, y)` `sqrt()` `log()` `exp()` `mod(a, b)` | `POWER` `SQRT` `LN` `EXP` `MOD` |
 | | `greatest(a, b, ...)` `least(a, b, ...)` | `GREATEST` `LEAST` |
 
-Aliases: `substr`=`slice`, `length`=`len`, `lpad`=`pad_left`, `rpad`=`pad_right`, `min`=`least`, `max`=`greatest`. Bare `true` and `false` are boolean literals; quote them as `'true'` or `"true"` when you need string values. Date/time functions are row-local and accept date/timestamp values plus parseable `YYYY-MM-DD` and `YYYY-MM-DDTHH:MM:SS[.frac]Z` strings; `weekday()` returns `0=Sunday` through `6=Saturday`.
+Native `derive` takes each output type from its first non-null value. Later fractions widen an integer column to float64. Incompatible values and unsafe integer conversions during widening fail the pipeline. Signed integer arithmetic overflow and division by zero return null. Compilation rejects unknown functions, wrong argument counts and out-of-range integer literals.
+
+String positions and lengths count Unicode code points. `slice(s, start[, len])` starts at zero. A negative start counts from the end and clamps at the beginning. An omitted or negative length takes the rest of the string. Padding uses the first character of its optional third argument and never shortens a value. Native case conversion changes ASCII letters only. Expression strings follow the 64 MiB cell limit.
+
+Aliases: `substr`=`slice`, `length`=`len`, `lpad`=`pad_left`, `rpad`=`pad_right`, `min`=`least`, `max`=`greatest`. Bare `true` and `false` are boolean literals; quote them as `'true'` or `"true"` when you need string values. `weekday()` returns `0=Sunday` through `6=Saturday`.
+
+Native CSV inference, casts and date functions validate calendar dates in `YYYY-MM-DD` form. Timestamps add a space or `T`, then `HH:MM:SS`, optional fractional seconds and an optional `Z`, `±HH` or `±HH:MM` offset. Values use UTC and retain up to six fractional digits. Invalid dates stay text during inference, yield null in date expressions and follow the selected `cast on_error` policy.
 
 ### Examples
 

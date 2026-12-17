@@ -5,6 +5,7 @@ const createTranfi = require('../js/wasm')
 test('DuckDB runs isolate files and release them after success or failure', async () => {
   const tf = await createTranfi()
   const files = new Map()
+  const released = new Set()
   let closed = 0
   const dsl = 'csv | select input_data | csv'
   const db = {
@@ -12,21 +13,26 @@ test('DuckDB runs isolate files and release them after success or failure', asyn
       assert(!files.has(name))
       files.set(name, structuredClone(bytes, { transfer: [bytes.buffer] }))
     },
-    async dropFile(name) { assert(files.delete(name)) },
+    async dropFile(name) {
+      assert(released.has(name), 'release the connection before dropping its file')
+      assert(files.delete(name))
+    },
     async connect() {
       let file
       return {
         async query(sql) {
+          if (sql.startsWith('DESCRIBE SELECT * FROM read_csv')) return { toArray: () => [] }
           if (!file) {
             file = sql.match(/read_csv\('([^']+)'/)[1]
             assert(files.has(file))
             return
           }
+          if (sql === 'DESCRIBE ' + tf.compileToSql(dsl)) return { toArray: () => [] }
           assert.equal(sql, tf.compileToSql(dsl))
           if (files.get(file)[0] === 0) throw new Error('query failed')
           return { schema: { fields: [{ name: 'a,b' }] }, toArray: () => [] }
         },
-        async close() { ++closed }
+        async close() { released.add(file); ++closed }
       }
     }
   }
@@ -38,6 +44,22 @@ test('DuckDB runs isolate files and release them after success or failure', asyn
   await assert.rejects(tf.runDuckDB(db, dsl, new Uint8Array([0])), /query failed/)
   assert.equal(files.size, 0)
   assert.equal(closed, 3)
+})
+
+test('DuckDB-WASM reports query and cleanup failures together', async () => {
+  const tf = await createTranfi()
+  const db = {
+    async registerFileBuffer() {},
+    async dropFile() { throw new Error('file is in use') },
+    async connect() {
+      return {
+        async query() { throw new Error('cannot bind input') },
+        async close() {}
+      }
+    }
+  }
+  await assert.rejects(tf.runDuckDB(db, 'csv | csv', 'x\n1\n'), e =>
+    e.errors?.[0].message === 'cannot bind input' && e.errors[1].message === 'file is in use')
 })
 
 test('DuckDB-WASM keeps text fields until explicit casts', async () => {
@@ -104,4 +126,32 @@ test('stream cancellation, input failure and early consumer exit release the pip
   async function* bad() { throw new Error('input failed') }
   await assert.rejects(async () => { for await (const chunk of tf.stream('csv | csv', bad())) void chunk }, /input failed/)
   assert.equal(freed, 3)
+})
+
+test('DuckDB-WASM binds zoned CSV columns to UTC before calendar operations', async () => {
+  const tf = await createTranfi()
+  const statements = []
+  const db = {
+    async registerFileBuffer() {},
+    async dropFile() {},
+    async connect() {
+      return {
+        async query(sql) {
+          statements.push(sql)
+          const fields = sql.startsWith('DESCRIBE SELECT * FROM read_csv')
+            ? [{ column_name: 'a"b', column_type: 'TIMESTAMP WITH TIME ZONE' },
+               { column_name: 'd', column_type: 'DATE' }]
+            : []
+          return { schema: { fields: [] }, toArray: () => fields.map(f => ({ toJSON: () => f })) }
+        },
+        async close() {}
+      }
+    }
+  }
+  await tf.runDuckDB(db, 'csv header=false | derive h=hour(col(col1)) | csv',
+    '2024-02-29T23:59:59Z,2024-02-29\n')
+  const view = statements.find(sql => sql.startsWith('CREATE TEMP VIEW'))
+  assert.match(view, /input_data\(col1, col2\)/)
+  assert.match(view, /REPLACE \(make_timestamp\(epoch_us\("a""b"\)\) AS "a""b"\)/)
+  assert.equal(statements.filter(s => s.startsWith('DESCRIBE SELECT * FROM read_csv')).length, 1)
 })

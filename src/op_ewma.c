@@ -32,10 +32,6 @@ typedef struct {
     ewma_type_policy on_type_error;
 } ewma_state;
 
-static int ewma_is_numeric_type(tf_type type) {
-    return type == TF_TYPE_INT64 || type == TF_TYPE_FLOAT64;
-}
-
 static double ewma_get_numeric(const tf_batch *b, size_t r, int ci) {
     if (b->col_types[ci] == TF_TYPE_INT64) return (double)tf_batch_get_int64(b, r, ci);
     return tf_batch_get_float64(b, r, ci);
@@ -118,7 +114,7 @@ static int ewma_process(tf_step *self, tf_batch *in, tf_batch **out,
         }
         if (st->missing == EWMA_MISSING_IGNORE) return ewma_passthrough(in, out);
         force_null = 1;
-    } else if (!ewma_is_numeric_type(in->col_types[ci])) {
+    } else if (!tf_type_numeric_or_null(in->col_types[ci])) {
         if (st->on_type_error == EWMA_TYPE_FAIL) {
             ewma_set_col_error(st->column, "must be numeric");
             return TF_ERROR;

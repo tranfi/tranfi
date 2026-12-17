@@ -294,6 +294,14 @@ static int append_fmt(char **buf, size_t *len, size_t *cap, const char *fmt, lon
     return append_bytes(buf, len, cap, tmp, (size_t)n);
 }
 
+static int append_float_key(char **buf, size_t *len, size_t *cap, double x) {
+    if (tf_float64_is_int64(x)) return append_fmt(buf, len, cap, "I:%lld", (long long)x);
+    char tmp[80];
+    int n = snprintf(tmp, sizeof(tmp), "F:%.17g", x);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return TF_ERROR;
+    return append_bytes(buf, len, cap, tmp, (size_t)n);
+}
+
 static char *build_row_key(const tf_batch *b, size_t row, int *col_indices, size_t n_keys) {
     char *buf = NULL;
     size_t len = 0, cap = 0;
@@ -302,9 +310,7 @@ static char *build_row_key(const tf_batch *b, size_t row, int *col_indices, size
         if (c < 0) continue;
         if (k > 0 && append_str(&buf, &len, &cap, "|") != TF_OK) goto fail;
         if (tf_batch_is_null(b, row, c)) {
-            char tmp[32];
-            snprintf(tmp, sizeof(tmp), "N:%d", (int)b->col_types[c]);
-            if (append_str(&buf, &len, &cap, tmp) != TF_OK) goto fail;
+            if (append_str(&buf, &len, &cap, "N") != TF_OK) goto fail;
             continue;
         }
         switch (b->col_types[c]) {
@@ -314,12 +320,9 @@ static char *build_row_key(const tf_batch *b, size_t row, int *col_indices, size
             case TF_TYPE_INT64:
                 if (append_fmt(&buf, &len, &cap, "I:%lld", (long long)tf_batch_get_int64(b, row, c)) != TF_OK) goto fail;
                 break;
-            case TF_TYPE_FLOAT64: {
-                char tmp[80];
-                int n = snprintf(tmp, sizeof(tmp), "F:%.17g", tf_batch_get_float64(b, row, c));
-                if (n < 0 || append_bytes(&buf, &len, &cap, tmp, (size_t)n) != TF_OK) goto fail;
+            case TF_TYPE_FLOAT64:
+                if (append_float_key(&buf, &len, &cap, tf_batch_get_float64(b, row, c)) != TF_OK) goto fail;
                 break;
-            }
             case TF_TYPE_STRING: {
                 const char *s = tf_batch_get_string(b, row, c);
                 char tmp[64];
@@ -387,7 +390,13 @@ static int ensure_ordinals(uint64_t **ord, size_t *cap, size_t need) {
 }
 
 static int init_spill_schema(unique_state *st, const tf_batch *in) {
-    if (st->has_schema) return TF_OK;
+    if (st->has_schema) {
+        /* Both buffers use the same layout as the runs on disk. */
+        if (tf_batch_reconcile_schema(st->buf, in, st->n_runs != 0) != TF_OK ||
+            tf_batch_reconcile_schema(st->out_buf, in, st->n_runs != 0) != TF_OK) return TF_ERROR;
+        memcpy(st->schema_types, in->col_types, in->n_cols * sizeof(tf_type));
+        return TF_OK;
+    }
     st->n_schema_cols = in->n_cols;
     st->schema_names = tf_callocarray_checked(in->n_cols ? in->n_cols : 1, sizeof(char *));
     st->schema_types = tf_callocarray_checked(in->n_cols ? in->n_cols : 1, sizeof(tf_type));
@@ -732,9 +741,7 @@ static char *build_spill_row_key(const unique_state *st, const unique_spill_row 
         size_t c = (size_t)ci;
         if (k > 0 && append_str(&buf, &len, &cap, "|") != TF_OK) goto fail;
         if (row->nulls[c]) {
-            char tmp[32];
-            snprintf(tmp, sizeof(tmp), "N:%d", (int)st->schema_types[c]);
-            if (append_str(&buf, &len, &cap, tmp) != TF_OK) goto fail;
+            if (append_str(&buf, &len, &cap, "N") != TF_OK) goto fail;
             continue;
         }
         switch (st->schema_types[c]) {
@@ -744,12 +751,9 @@ static char *build_spill_row_key(const unique_state *st, const unique_spill_row 
             case TF_TYPE_INT64:
                 if (append_fmt(&buf, &len, &cap, "I:%lld", (long long)row->cells[c].i64) != TF_OK) goto fail;
                 break;
-            case TF_TYPE_FLOAT64: {
-                char tmp[80];
-                int n = snprintf(tmp, sizeof(tmp), "F:%.17g", row->cells[c].f64);
-                if (n < 0 || append_bytes(&buf, &len, &cap, tmp, (size_t)n) != TF_OK) goto fail;
+            case TF_TYPE_FLOAT64:
+                if (append_float_key(&buf, &len, &cap, row->cells[c].f64) != TF_OK) goto fail;
                 break;
-            }
             case TF_TYPE_STRING: {
                 const char *s = row->cells[c].str;
                 char tmp[64];

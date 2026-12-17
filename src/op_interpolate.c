@@ -38,10 +38,15 @@ typedef struct pending_row {
 } pending_row;
 
 typedef struct {
+    tf_type type;
+    tf_cell_value value;
+} interp_value;
+
+typedef struct {
     char          *column;
     interp_method  method;
-    double         last_val;
-    int            has_last;
+    interp_value   last;
+    int            promoted;
     interp_missing_policy missing;
     interp_type_policy on_type_error;
     /* Pending null rows (for backward/linear) */
@@ -58,21 +63,27 @@ static int parse_method(const char *s, interp_method *out) {
     return TF_ERROR;
 }
 
-static int interpolate_is_numeric_type(tf_type type) {
-    return type == TF_TYPE_INT64 || type == TF_TYPE_FLOAT64;
+static interp_value read_number(const tf_batch *b, size_t r, size_t c) {
+    interp_value v = {.type = b->col_types[c]};
+    if (v.type == TF_TYPE_INT64) v.value.i64 = tf_batch_get_int64(b, r, c);
+    else v.value.f64 = tf_batch_get_float64(b, r, c);
+    return v;
 }
 
-static double interpolate_get_numeric(const tf_batch *b, size_t r, int ci) {
-    if (b->col_types[ci] == TF_TYPE_INT64) return (double)tf_batch_get_int64(b, r, ci);
-    return tf_batch_get_float64(b, r, ci);
+static int as_double(interp_value v, const char *name, double *out) {
+    if (v.type == TF_TYPE_INT64 && !tf_int64_is_safe(v.value.i64))
+        return tf_retained_type_error(name, v.type, TF_TYPE_FLOAT64, 0);
+    *out = v.type == TF_TYPE_INT64 ? (double)v.value.i64 : v.value.f64;
+    return TF_OK;
 }
 
-static int interpolate_set_numeric(tf_batch *b, size_t r, size_t ci, double val) {
-    if (b->col_types[ci] == TF_TYPE_INT64)
-        return tf_batch_set_int64(b, r, ci, (int64_t)val);
-    if (b->col_types[ci] == TF_TYPE_FLOAT64)
-        return tf_batch_set_float64(b, r, ci, val);
-    return TF_ERROR;
+static int write_number(tf_batch *b, size_t r, size_t c, interp_value v) {
+    if (v.type == TF_TYPE_NULL) return tf_batch_set_null(b, r, c);
+    if (v.type == b->col_types[c])
+        return tf_batch_set_cell_value(b, r, c, v.type, 0, &v.value);
+    double x = 0;
+    if (as_double(v, b->col_names[c], &x) != TF_OK) return TF_ERROR;
+    return tf_batch_set_float64(b, r, c, x);
 }
 
 static void interpolate_set_col_error(const char *column, const char *suffix) {
@@ -137,42 +148,6 @@ static int interpolate_passthrough(tf_batch *in, tf_batch **out) {
     return TF_OK;
 }
 
-static int interpolate_null_output(interpolate_state *st, tf_batch *in, int ci, tf_batch **out) {
-    size_t result_col = ci < 0 ? in->n_cols : (size_t)ci;
-    tf_batch *ob = NULL;
-    if (ci < 0) {
-        const char *extra_names[1] = {st->column};
-        tf_type extra_types[1] = {TF_TYPE_FLOAT64};
-        ob = tf_batch_create(in->n_cols + 1, in->n_rows);
-        if (!ob) return TF_ERROR;
-        if (tf_batch_clone_with_extra_cols(ob, in, extra_names, extra_types, 1) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-    } else {
-        ob = tf_batch_create(in->n_cols, in->n_rows);
-        if (!ob) return TF_ERROR;
-        if (tf_batch_clone_schema(ob, in) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-    }
-
-    for (size_t r = 0; r < in->n_rows; r++) {
-        if (tf_batch_copy_row(ob, r, in, r) != TF_OK ||
-            tf_batch_set_null(ob, r, result_col) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-        if (tf_batch_expose_row(ob, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-    }
-    *out = ob;
-    return TF_OK;
-}
-
 static int add_pending(interpolate_state *st, tf_batch *row_batch, size_t target_col) {
     size_t next_pending = 0;
     if (tf_size_add(st->n_pending, 1, &next_pending) != TF_OK) return TF_ERROR;
@@ -207,40 +182,68 @@ static tf_batch *copy_single_row(const tf_batch *in, size_t row) {
     return row_copy;
 }
 
-/* Emit all pending rows into output batch, interpolating values */
-static int flush_pending(interpolate_state *st, tf_batch *ob, size_t *out_row,
-                         double end_val, size_t target_col) {
-    if (st->n_pending == 0) return TF_OK;
+/* Copy payload using the latest types. The target is written separately
+ * because a fractional result can promote an integer column mid-batch. */
+static int emit_row(tf_batch *out, const tf_batch *in, size_t r, size_t col,
+                    interp_value v) {
+    size_t dst = out->n_rows;
+    for (size_t c = 0; c < in->n_cols; c++) {
+        if (c != col && tf_batch_copy_retained_cell(out, dst, in, r, c) != TF_OK)
+            return TF_ERROR;
+    }
+    if (write_number(out, dst, col, v) != TF_OK) return TF_ERROR;
+    return tf_batch_expose_row(out, dst);
+}
+
+static int flush_pending(interpolate_state *st, tf_batch *out, size_t col,
+                         interp_value end, int interpolate) {
+    double a = 0, b = 0;
+    if (interpolate && (as_double(st->last, st->column, &a) != TF_OK ||
+                        as_double(end, st->column, &b) != TF_OK)) return TF_ERROR;
 
     for (size_t i = 0; i < st->n_pending; i++) {
-        tf_batch *pb = st->pending[i].batch;
-        size_t r = *out_row;
-        if (tf_batch_copy_row(ob, r, pb, 0) != TF_OK) return TF_ERROR;
-
-        double interp_val;
-        if (st->method == INTERP_BACKWARD) {
-            interp_val = end_val;
-        } else {
-            /* Linear: interpolate between last_val and end_val */
-            if (st->has_last) {
-                double t = (double)(i + 1) / (double)(st->n_pending + 1);
-                interp_val = st->last_val + t * (end_val - st->last_val);
+        pending_row *row = &st->pending[i];
+        if (row->target_col != col || row->batch->n_cols != out->n_cols) {
+            tf_set_last_error("interpolate: columns changed while retaining rows");
+            return TF_ERROR;
+        }
+        interp_value v = end;
+        if (interpolate) {
+            double t = (double)(i + 1) / (double)(st->n_pending + 1);
+            /* Opposite signs can overflow b - a even with finite endpoints. */
+            double x = (a < 0) != (b < 0) ? (1 - t) * a + t * b : a + t * (b - a);
+            if (out->col_types[col] == TF_TYPE_INT64 && tf_float64_is_int64(x)) {
+                v.type = TF_TYPE_INT64;
+                v.value.i64 = (int64_t)x;
             } else {
-                interp_val = end_val;
+                if (tf_batch_reconcile_column(out, col, TF_TYPE_FLOAT64, 0) != TF_OK)
+                    return TF_ERROR;
+                st->promoted = 1;
+                v.type = TF_TYPE_FLOAT64;
+                v.value.f64 = x;
             }
         }
-
-        if (interpolate_set_numeric(ob, r, target_col, interp_val) != TF_OK) return TF_ERROR;
-        if (tf_batch_expose_row(ob, r) != TF_OK) return TF_ERROR;
-        (*out_row)++;
+        if (emit_row(out, row->batch, 0, col, v) != TF_OK) return TF_ERROR;
     }
-
-    for (size_t i = 0; i < st->n_pending; i++) {
-        tf_batch_free(st->pending[i].batch);
-        st->pending[i].batch = NULL;
-    }
+    for (size_t i = 0; i < st->n_pending; i++) tf_batch_free(st->pending[i].batch);
     st->n_pending = 0;
     return TF_OK;
+}
+
+static tf_batch *interpolate_output(const interpolate_state *st, const tf_batch *in,
+                                    int ci, size_t capacity) {
+    tf_batch *ob = tf_batch_create(in->n_cols + (ci < 0), capacity);
+    if (!ob) return NULL;
+    if (tf_batch_clone_schema(ob, in) != TF_OK) goto fail;
+    if (ci < 0) {
+        if (tf_batch_set_schema(ob, in->n_cols, st->column, TF_TYPE_FLOAT64) != TF_OK)
+            goto fail;
+    } else if (st->promoted && in->col_types[ci] == TF_TYPE_INT64 &&
+               tf_batch_reconcile_column(ob, ci, TF_TYPE_FLOAT64, 0) != TF_OK) goto fail;
+    return ob;
+fail:
+    tf_batch_free(ob);
+    return NULL;
 }
 
 static int interpolate_process(tf_step *self, tf_batch *in, tf_batch **out,
@@ -248,151 +251,72 @@ static int interpolate_process(tf_step *self, tf_batch *in, tf_batch **out,
     (void)side;
     interpolate_state *st = self->state;
     *out = NULL;
-
     int ci = tf_batch_col_index(in, st->column);
-    int force_null = 0;
     if (ci < 0) {
         if (st->missing == INTERP_MISSING_ERROR) {
             interpolate_set_col_error(st->column, "not found");
             return TF_ERROR;
         }
         if (st->missing == INTERP_MISSING_IGNORE) return interpolate_passthrough(in, out);
-        force_null = 1;
-    } else if (!interpolate_is_numeric_type(in->col_types[ci])) {
-        if (st->on_type_error == INTERP_TYPE_FAIL) {
-            interpolate_set_col_error(st->column, "must be numeric");
-            return TF_ERROR;
-        }
-        force_null = 1;
-    }
-    if (force_null) return interpolate_null_output(st, in, ci, out);
-
-    size_t max_rows = 0;
-    if (tf_size_add(st->n_pending, in->n_rows, &max_rows) != TF_OK) return TF_ERROR;
-    tf_batch *ob = tf_batch_create(in->n_cols, max_rows);
-    if (!ob) return TF_ERROR;
-    if (tf_batch_clone_schema(ob, in) != TF_OK) {
-        tf_batch_free(ob);
+    } else if (!tf_type_numeric_or_null(in->col_types[ci]) &&
+               st->on_type_error == INTERP_TYPE_FAIL) {
+        interpolate_set_col_error(st->column, "must be numeric");
         return TF_ERROR;
     }
+    int force_null = ci < 0 || !tf_type_numeric_or_null(in->col_types[ci]);
+    size_t col = ci < 0 ? in->n_cols : (size_t)ci;
+    size_t max_rows = 0;
+    if (tf_size_add(st->n_pending, in->n_rows, &max_rows) != TF_OK) return TF_ERROR;
+    tf_batch *ob = interpolate_output(st, in, ci, max_rows);
+    if (!ob) return TF_ERROR;
 
-    size_t out_row = 0;
-
+    /* An invalid batch breaks a numeric run. Drain older gaps first. */
+    if (force_null) {
+        st->last.type = TF_TYPE_NULL;
+        if (flush_pending(st, ob, col, st->last, 0) != TF_OK) goto fail;
+    }
     for (size_t r = 0; r < in->n_rows; r++) {
-        int is_null = tf_batch_is_null(in, r, ci);
-
-        if (is_null) {
-            if (st->method == INTERP_FORWARD && st->has_last) {
-                /* Forward fill: use last known value */
-                if (tf_batch_copy_row(ob, out_row, in, r) != TF_OK ||
-                    interpolate_set_numeric(ob, out_row, (size_t)ci, st->last_val) != TF_OK) {
-                    tf_batch_free(ob);
-                    return TF_ERROR;
-                }
-                if (tf_batch_expose_row(ob, out_row) != TF_OK) {
-                    tf_batch_free(ob);
-                    return TF_ERROR;
-                }
-                out_row++;
-            } else if (st->method == INTERP_FORWARD) {
-                /* No previous value yet — pass null through */
-                if (tf_batch_copy_row(ob, out_row, in, r) != TF_OK) {
-                    tf_batch_free(ob);
-                    return TF_ERROR;
-                }
-                if (tf_batch_expose_row(ob, out_row) != TF_OK) {
-                    tf_batch_free(ob);
-                    return TF_ERROR;
-                }
-                out_row++;
+        if (force_null || tf_batch_is_null(in, r, col)) {
+            if (force_null || st->method == INTERP_FORWARD) {
+                if (emit_row(ob, in, r, col, st->last) != TF_OK) goto fail;
             } else {
-                /* Backward/linear: buffer this row */
-                tf_batch *row_copy = copy_single_row(in, r);
-                if (!row_copy || add_pending(st, row_copy, (size_t)ci) != TF_OK) {
-                    tf_batch_free(row_copy);
-                    tf_batch_free(ob);
-                    return TF_ERROR;
+                tf_batch *copy = copy_single_row(in, r);
+                if (!copy || add_pending(st, copy, col) != TF_OK) {
+                    tf_batch_free(copy);
+                    goto fail;
                 }
             }
-        } else {
-            double val = interpolate_get_numeric(in, r, ci);
-
-            /* Flush any pending rows */
-            if (st->n_pending > 0) {
-                size_t needed = 0;
-                if (tf_size_add(out_row, st->n_pending, &needed) != TF_OK ||
-                    tf_size_add(needed, 1, &needed) != TF_OK ||
-                    tf_batch_ensure_capacity(ob, needed) != TF_OK ||
-                    flush_pending(st, ob, &out_row, val, (size_t)ci) != TF_OK) {
-                    tf_batch_free(ob);
-                    return TF_ERROR;
-                }
-            }
-
-            /* Output current row */
-            if (tf_batch_copy_row(ob, out_row, in, r) != TF_OK) {
-                tf_batch_free(ob);
-                return TF_ERROR;
-            }
-            if (tf_batch_expose_row(ob, out_row) != TF_OK) {
-                tf_batch_free(ob);
-                return TF_ERROR;
-            }
-            out_row++;
-
-            st->last_val = val;
-            st->has_last = 1;
+            continue;
         }
-    }
 
-    if (ob->n_rows == 0) {
-        tf_batch_free(ob);
-        *out = NULL;
-    } else {
-        *out = ob;
+        interp_value v = read_number(in, r, col);
+        int linear = st->method == INTERP_LINEAR && st->last.type != TF_TYPE_NULL;
+        if (st->n_pending && flush_pending(st, ob, col, v, linear) != TF_OK) goto fail;
+        if (emit_row(ob, in, r, col, v) != TF_OK) goto fail;
+        st->last = v;
     }
+    if (ob->n_rows) *out = ob;
+    else tf_batch_free(ob);
     return TF_OK;
+fail:
+    tf_batch_free(ob);
+    return TF_ERROR;
 }
 
 static int interpolate_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
     (void)side;
     interpolate_state *st = self->state;
     *out = NULL;
-
-    /* Emit any remaining pending rows as nulls (or forward-fill with last known) */
-    if (st->n_pending > 0) {
-        tf_batch *first = st->pending[0].batch;
-        tf_batch *ob = tf_batch_create(first->n_cols, st->n_pending);
-        if (!ob) return TF_ERROR;
-        if (tf_batch_clone_schema(ob, first) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-
-        for (size_t i = 0; i < st->n_pending; i++) {
-            tf_batch *pb = st->pending[i].batch;
-            if (tf_batch_copy_row(ob, i, pb, 0) != TF_OK) {
-                tf_batch_free(ob);
-                return TF_ERROR;
-            }
-            /* For linear/backward at end of stream: use last known if available */
-            if (st->has_last && interpolate_set_numeric(ob, i, st->pending[i].target_col, st->last_val) != TF_OK) {
-                tf_batch_free(ob);
-                return TF_ERROR;
-            }
-            if (tf_batch_expose_row(ob, i) != TF_OK) {
-                tf_batch_free(ob);
-                return TF_ERROR;
-            }
-        }
-        for (size_t i = 0; i < st->n_pending; i++) {
-            tf_batch_free(st->pending[i].batch);
-            st->pending[i].batch = NULL;
-        }
-        st->n_pending = 0;
-        *out = ob;
+    if (!st->n_pending) return TF_OK;
+    /* The final buffered row carries the most recent payload schema. */
+    pending_row *last = &st->pending[st->n_pending - 1];
+    tf_batch *ob = interpolate_output(st, last->batch, (int)last->target_col, st->n_pending);
+    if (!ob) return TF_ERROR;
+    if (flush_pending(st, ob, last->target_col, st->last, 0) != TF_OK) {
+        tf_batch_free(ob);
+        return TF_ERROR;
     }
-
+    *out = ob;
     return TF_OK;
 }
 

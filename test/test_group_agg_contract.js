@@ -16,6 +16,7 @@ for (const engine of ['native', 'wasm']) {
   test(engine + ': Group By means, counts and inferred names agree with execution', async () => {
     const tf = await get()
     for (const sorted of [false, true]) for (const [func, column, values] of [
+      ['min', 'amount', [10, 7]], ['max', 'amount', [30, 7]],
       ['sum', 'amount', [40, 7]], ['avg', 'amount', [20, 7]], ['mean', 'amount', [20, 7]], ['count', '*', [2, 1]]
     ]) {
       const p = plan({ group_by: ['city'], aggs: [{ column, func }], sorted })
@@ -23,6 +24,7 @@ for (const engine of ['native', 'wasm']) {
       assert.deepEqual(rows.slice(1).map(row => Number(row[1])), values)
       const inferred = await tf.inferSchema(p, columns)
       assert.deepEqual(inferred.steps[1].output.columns.map(c => c.column), rows[0])
+      if (func === 'min' || func === 'max') assert.equal(inferred.steps[1].output.columns[1].type, 'int')
     }
   })
   test(engine + ': Group By rejects misspelled functions and columns', async () => {

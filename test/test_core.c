@@ -438,6 +438,26 @@ static void test_batch_set_get(void) {
     tf_batch_free(b);
 }
 
+static void test_reusable_batch_strings(void) {
+    tf_batch *b = tf_batch_create_reusable(1, 2);
+    assert(b && tf_batch_set_schema(b, 0, "k", TF_TYPE_STRING) == TF_OK);
+    assert(tf_batch_set_string(b, 0, 0, "alpha") == TF_OK);
+    assert(tf_batch_expose_row(b, 0) == TF_OK);
+    assert(tf_batch_set_string(b, 0, 0, tf_batch_get_string(b, 0, 0) + 1) == TF_OK);
+    assert(strcmp(tf_batch_get_string(b, 0, 0), "lpha") == 0);
+    assert(tf_batch_set_null(b, 0, 0) == TF_OK);
+    assert(tf_batch_is_null(b, 0, 0));
+    assert(tf_batch_set_string(b, 0, 0, "next") == TF_OK);
+    /* A partial row can be live before it is exposed to readers. */
+    assert(tf_batch_set_string(b, 1, 0, "pending") == TF_OK);
+    assert(tf_batch_ensure_capacity(b, 4) == TF_OK);
+    assert(tf_batch_expose_row(b, 1) == TF_OK);
+    assert(strcmp(tf_batch_get_string(b, 0, 0), "next") == 0);
+    assert(strcmp(tf_batch_get_string(b, 1, 0), "pending") == 0);
+    assert(tf_batch_set_string(b, 2, 0, "unfinished") == TF_OK);
+    tf_batch_free(b);
+}
+
 static void test_batch_setters_report_failures(void) {
     tf_batch *b = tf_batch_create(2, 1);
     assert(b != NULL);
@@ -3459,7 +3479,8 @@ static void test_pipeline_step_stats_state_bytes(void) {
     stats[n] = '\0';
     assert(strstr((char *)stats, "\"op\":\"rowid\"") != NULL);
     assert(strstr((char *)stats, "\"tracked_keys\":2") != NULL);
-    assert(strstr((char *)stats, "\"tracked_key_bytes\":26") != NULL);
+    /* "S2:NY|" and "S2:LA|" each include one terminating NUL. */
+    assert(strstr((char *)stats, "\"tracked_key_bytes\":14") != NULL);
     assert(strstr((char *)stats, "\"retained_state_bytes\":") != NULL);
     tf_pipeline_free(p);
 
@@ -5706,13 +5727,13 @@ static void test_compile_to_sql_supported_matrix(void) {
         {"bin", "csv | bin score 80,90 | csv", "CASE WHEN"},
         {"sort", "csv | sort -score | csv", "ORDER BY \"score\" DESC"},
         {"head", "csv | head 10 | csv", "LIMIT 10"},
-        {"tail", "csv | tail 10 | csv", "_total - 10"},
+        {"tail", "csv | tail 10 | csv", "QUALIFY ROW_NUMBER() OVER () > COUNT(*) OVER () - 10"},
         {"skip", "csv | skip 5 | csv", "OFFSET 5"},
-        {"top", "csv | top 10 score | csv", "ORDER BY \"score\" DESC LIMIT 10"},
-        {"top-k", "csv | top-k 10 score | csv", "ORDER BY \"score\" DESC LIMIT 10"},
-        {"bottom-k", "csv | bottom-k 10 score | csv", "ORDER BY \"score\" ASC LIMIT 10"},
-        {"slice-min", "csv | slice-min score n=10 | csv", "ORDER BY \"score\" ASC LIMIT 10"},
-        {"slice-max", "csv | slice-max score n=10 | csv", "ORDER BY \"score\" DESC LIMIT 10"},
+        {"top", "csv | top 10 score | csv", "ORDER BY \"score\" DESC, ROW_NUMBER() OVER () LIMIT 10"},
+        {"top-k", "csv | top-k 10 score | csv", "ORDER BY \"score\" DESC, ROW_NUMBER() OVER () LIMIT 10"},
+        {"bottom-k", "csv | bottom-k 10 score | csv", "ORDER BY \"score\" ASC, ROW_NUMBER() OVER () LIMIT 10"},
+        {"slice-min", "csv | slice-min score n=10 | csv", "ORDER BY \"score\" ASC, ROW_NUMBER() OVER () LIMIT 10"},
+        {"slice-max", "csv | slice-max score n=10 | csv", "ORDER BY \"score\" DESC, ROW_NUMBER() OVER () LIMIT 10"},
         {"unique", "csv | unique city | csv", "SELECT DISTINCT ON"},
         {"dedup", "csv | dedup | csv", "SELECT DISTINCT *"},
         {"group-agg", "csv | group-agg city sum:price:total | csv", "SUM(\"price\")"},
@@ -13468,6 +13489,22 @@ static size_t run_dsl_chunked(const char *dsl, const char *input,
     return n;
 }
 
+static void test_retained_typed_rows(void) {
+    char out[512];
+    const char *rank = "{\"x\":null}\n{\"x\":10}\n{\"x\":1.5}\n";
+    run_dsl_chunked("jsonl batch_size=1 | bottom-k 1 x | jsonl", rank, 1, out, sizeof(out));
+    assert(strcmp(out, "{\"x\":1.5}\n") == 0);
+    run_dsl_chunked("csv batch_size=1 | sort -x | head 2 | csv",
+                    "x,id\n1,a\n1,b\n2,c\n", 2, out, sizeof(out));
+    assert(strcmp(out, "x,id\n2,c\n1,a\n") == 0);
+    run_dsl("csv | group-agg k x:min x:max x:sum | csv",
+            "k,x\na,9223372036854775807\na,-9223372036854775808\n", out, sizeof(out));
+    assert(strcmp(out, "k,x_min,x_max,x_sum\na,-9223372036854775808,9223372036854775807,-1\n") == 0);
+    const char *mixed = "{\"x\":9007199254740993,\"k\":1}\n{\"x\":1.5,\"k\":1}\n";
+    expect_dsl_runtime_error("jsonl batch_size=1 | group-agg k x:max | jsonl", mixed, "column 'x'");
+    expect_dsl_runtime_error("jsonl batch_size=1 | group-agg k x:max sorted=true | jsonl", mixed, "column 'x'");
+}
+
 static void test_pipeline_sample_deterministic_seed(void) {
     const char *input = "name\nAlice\nBob\nCharlie\nDiana\nEve\nFrank\nGrace\n";
     char out_default_a[512], out_default_b[512], out_seed_zero[512];
@@ -14316,6 +14353,7 @@ int main(int argc, char **argv) {
     TEST(test_batch_create);
     TEST(test_batch_set_get);
     TEST(test_batch_setters_report_failures);
+    TEST(test_reusable_batch_strings);
     TEST(test_batch_schema_copy_helpers);
     TEST(test_batch_copy_selected_columns);
     TEST(test_report_format_stats_csv);
@@ -14656,6 +14694,7 @@ int main(int argc, char **argv) {
     printf("\nData Prep & Time Series:\n");
     TEST(test_csv_text_integrity);
     TEST(test_csv_collecting_inference);
+    TEST(test_retained_typed_rows);
     TEST(test_pipeline_sample_deterministic_seed);
     TEST(test_pipeline_rowid_global);
     TEST(test_pipeline_rowid_unsorted_grouped);

@@ -6,6 +6,7 @@
  */
 
 #include "internal.h"
+#include "aggregate.h"
 #include "group_key.h"
 #include "spill.h"
 #include "cJSON.h"
@@ -17,6 +18,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <math.h>
 
 #define GROUP_AGG_DEFAULT_RUN_ROWS 8192
 #define GROUP_AGG_DEFAULT_OUTPUT_ROWS 1024
@@ -30,14 +32,18 @@ typedef struct {
     char    *column;
     char    *name;
     agg_func func;
+    tf_type input_type;
 } agg_spec;
 
 typedef struct {
-    double  *sums;
-    double  *mins;
-    double  *maxs;
-    size_t  *counts;
-    size_t   n_aggs;
+    double value;
+    double correction;
+    int64_t integer;
+    size_t count;
+} group_metric;
+
+typedef struct {
+    group_metric *metrics;
 } group_accum;
 
 typedef struct {
@@ -214,32 +220,32 @@ int tf_group_agg_validate_args(const cJSON *args) {
 }
 
 static int group_accum_init(group_accum *a, size_t n_aggs) {
-    memset(a, 0, sizeof(*a));
-    double *sums = tf_callocarray_checked(n_aggs, sizeof(double));
-    double *mins = tf_mallocarray_checked(n_aggs, sizeof(double));
-    double *maxs = tf_mallocarray_checked(n_aggs, sizeof(double));
-    size_t *counts = tf_callocarray_checked(n_aggs, sizeof(size_t));
-    if (!sums || !mins || !maxs || !counts) {
-        free(sums);
-        free(mins);
-        free(maxs);
-        free(counts);
-        return -1;
-    }
-    a->n_aggs = n_aggs;
-    a->sums = sums;
-    a->mins = mins;
-    a->maxs = maxs;
-    a->counts = counts;
-    for (size_t i = 0; i < n_aggs; i++) { a->mins[i] = 1e308; a->maxs[i] = -1e308; }
-    return 0;
+    a->metrics = tf_callocarray_checked(n_aggs, sizeof(group_metric));
+    return a->metrics ? 0 : -1;
 }
 
 static void group_accum_free(group_accum *a) {
-    free(a->sums);
-    free(a->mins);
-    free(a->maxs);
-    free(a->counts);
+    free(a->metrics);
+}
+
+static tf_type group_result_type(const agg_spec *agg) {
+    return (agg->func == AGG_MIN || agg->func == AGG_MAX) && agg->input_type == TF_TYPE_INT64
+        ? TF_TYPE_INT64 : TF_TYPE_FLOAT64;
+}
+
+static void group_add_number(group_metric *m, const agg_spec *agg, double v, int64_t integer) {
+    if (agg->func == AGG_SUM || agg->func == AGG_AVG) {
+        if (agg->input_type == TF_TYPE_INT64)
+            tf_sum_add_integer(&m->value, &m->correction, integer);
+        else
+            tf_sum_add(&m->value, &m->correction, v);
+    } else {
+        /* Track the floating counterpart too if a later batch widens the column. */
+        int min = agg->func == AGG_MIN;
+        if (!m->count || (min ? v < m->value : v > m->value)) m->value = v;
+        if (!m->count || (min ? integer < m->integer : integer > m->integer)) m->integer = integer;
+    }
+    m->count++;
 }
 
 static int group_map_init(group_map *map) {
@@ -353,7 +359,7 @@ static int copy_group_key_values(tf_batch *keys, size_t dst_row,
 
 static int ensure_sorted_key_batch(group_agg_state *st, const tf_batch *in, int *group_indices) {
     if (st->sorted_key_batch) return 0;
-    st->sorted_key_batch = tf_batch_create(st->n_group_cols, 1);
+    st->sorted_key_batch = tf_batch_create_reusable(st->n_group_cols, 1);
     if (!st->sorted_key_batch) return -1;
     for (size_t k = 0; k < st->n_group_cols; k++) {
         int ci = group_indices[k];
@@ -367,20 +373,6 @@ static int ensure_sorted_key_batch(group_agg_state *st, const tf_batch *in, int 
 static int agg_counts_rows(const agg_spec *agg) {
     return agg->func == AGG_COUNT &&
            (!agg->column || agg->column[0] == '\0' || strcmp(agg->column, "*") == 0);
-}
-
-static int group_agg_parse_numeric_string(const char *s, double *out) {
-    if (!s) return 0;
-    while (*s && isspace((unsigned char)*s)) s++;
-    if (!*s) return 0;
-    errno = 0;
-    char *end = NULL;
-    double v = strtod(s, &end);
-    if (end == s || errno == ERANGE) return 0;
-    while (*end && isspace((unsigned char)*end)) end++;
-    if (*end != '\0') return 0;
-    *out = v;
-    return 1;
 }
 
 static void group_agg_numeric_type_error(const group_agg_state *st, size_t agg_idx) {
@@ -401,7 +393,7 @@ static int group_agg_batch_numeric_value(const group_agg_state *st, size_t agg_i
             *out = tf_batch_get_float64(in, row, col);
             return 1;
         case TF_TYPE_STRING:
-            if (group_agg_parse_numeric_string(tf_batch_get_string(in, row, col), out)) return 1;
+            if (tf_parse_aggregate_number(tf_batch_get_string(in, row, col), out)) return 1;
             group_agg_numeric_type_error(st, agg_idx);
             return -1;
         default:
@@ -421,7 +413,7 @@ static int group_agg_spill_numeric_value(const group_agg_state *st, size_t agg_i
             *out = row->cells[col].f64;
             return 1;
         case TF_TYPE_STRING:
-            if (group_agg_parse_numeric_string(row->cells[col].str, out)) return 1;
+            if (tf_parse_aggregate_number(row->cells[col].str, out)) return 1;
             group_agg_numeric_type_error(st, agg_idx);
             return -1;
         default:
@@ -436,7 +428,7 @@ static int group_accum_add_row(group_accum *a, const group_agg_state *st,
         int ci = agg_indices[k];
         if (st->aggs[k].func == AGG_COUNT) {
             if (agg_counts_rows(&st->aggs[k]) || (ci >= 0 && !tf_batch_is_null(in, row, ci))) {
-                a->counts[k]++;
+                a->metrics[k].count++;
             }
             continue;
         }
@@ -444,10 +436,8 @@ static int group_accum_add_row(group_accum *a, const group_agg_state *st,
         double v = 0.0;
         int numeric_rc = group_agg_batch_numeric_value(st, k, in, row, (size_t)ci, &v);
         if (numeric_rc < 0) return TF_ERROR;
-        a->sums[k] += v;
-        if (v < a->mins[k]) a->mins[k] = v;
-        if (v > a->maxs[k]) a->maxs[k] = v;
-        a->counts[k]++;
+        int64_t integer = st->aggs[k].input_type == TF_TYPE_INT64 ? tf_batch_get_int64(in, row, (size_t)ci) : 0;
+        group_add_number(&a->metrics[k], &st->aggs[k], v, integer);
     }
     return TF_OK;
 }
@@ -456,33 +446,14 @@ static int group_agg_set_aggregate_cell(group_agg_state *st, tf_batch *ob,
                                         size_t row, size_t agg_idx,
                                         const group_accum *a) {
     size_t col = st->n_group_cols + agg_idx;
-    double v = 0;
-    int is_null = 0;
-    switch (st->aggs[agg_idx].func) {
-        case AGG_INVALID:
-            return TF_ERROR;
-        case AGG_SUM:
-            if (a->counts[agg_idx] == 0) is_null = 1;
-            else v = a->sums[agg_idx];
-            break;
-        case AGG_AVG:
-            if (a->counts[agg_idx] == 0) is_null = 1;
-            else v = a->sums[agg_idx] / a->counts[agg_idx];
-            break;
-        case AGG_COUNT:
-            v = (double)a->counts[agg_idx];
-            break;
-        case AGG_MIN:
-            if (a->counts[agg_idx] == 0) is_null = 1;
-            else v = a->mins[agg_idx];
-            break;
-        case AGG_MAX:
-            if (a->counts[agg_idx] == 0) is_null = 1;
-            else v = a->maxs[agg_idx];
-            break;
-    }
-    return is_null ? tf_batch_set_null(ob, row, col)
-                   : tf_batch_set_float64(ob, row, col, v);
+    const group_metric *m = &a->metrics[agg_idx];
+    agg_func func = st->aggs[agg_idx].func;
+    if (func == AGG_COUNT) return tf_batch_set_float64(ob, row, col, (double)m->count);
+    if (!m->count) return tf_batch_set_null(ob, row, col);
+    if (ob->col_types[col] == TF_TYPE_INT64) return tf_batch_set_int64(ob, row, col, m->integer);
+    double v = m->value + m->correction;
+    if (func == AGG_AVG) v /= m->count;
+    return tf_batch_set_float64(ob, row, col, v);
 }
 
 static int group_agg_set_output_schema(group_agg_state *st, tf_batch *ob,
@@ -492,7 +463,7 @@ static int group_agg_set_output_schema(group_agg_state *st, tf_batch *ob,
         if (tf_batch_set_schema(ob, k, st->group_cols[k], type) != TF_OK) return -1;
     }
     for (size_t k = 0; k < st->n_aggs; k++) {
-        if (tf_batch_set_schema(ob, st->n_group_cols + k, st->aggs[k].name, TF_TYPE_FLOAT64) != TF_OK) return -1;
+        if (tf_batch_set_schema(ob, st->n_group_cols + k, st->aggs[k].name, group_result_type(&st->aggs[k])) != TF_OK) return -1;
     }
     return 0;
 }
@@ -587,7 +558,19 @@ static size_t group_agg_estimated_spill_row_bytes(const group_agg_state *st) {
 }
 
 static int group_agg_init_spill_schema(group_agg_state *st, const tf_batch *in) {
-    if (st->has_schema) return TF_OK;
+    if (st->has_schema) {
+        if (tf_batch_reconcile_schema(st->buf, in, st->n_runs != 0) != TF_OK) return TF_ERROR;
+        if (memcmp(st->schema_types, in->col_types, in->n_cols * sizeof(tf_type)) == 0) return TF_OK;
+        memcpy(st->schema_types, in->col_types, in->n_cols * sizeof(tf_type));
+        for (size_t k = 0; k < st->n_group_cols; k++)
+            st->out_schema_types[k] = in->col_types[st->group_indices[k]];
+        for (size_t k = 0; k < st->n_aggs; k++)
+            st->out_schema_types[st->n_group_cols + k] = group_result_type(&st->aggs[k]);
+        /* The output buffer remains empty until the merge starts. */
+        tf_batch_free(st->out_buf);
+        st->out_buf = group_agg_create_output_buffer(st, st->run_rows);
+        return st->out_buf ? TF_OK : TF_ERROR;
+    }
 
     st->n_schema_cols = in->n_cols;
     st->schema_names = tf_callocarray_checked(in->n_cols ? in->n_cols : 1, sizeof(char *));
@@ -619,7 +602,7 @@ static int group_agg_init_spill_schema(group_agg_state *st, const tf_batch *in) 
         size_t c = st->n_group_cols + k;
         st->out_schema_names[c] = tf_strdup_checked(st->aggs[k].name ? st->aggs[k].name : "agg");
         if (!st->out_schema_names[c]) return TF_ERROR;
-        st->out_schema_types[c] = TF_TYPE_FLOAT64;
+        st->out_schema_types[c] = group_result_type(&st->aggs[k]);
     }
 
     if (st->configured_run_rows > 0) {
@@ -938,83 +921,6 @@ static int compare_spill_group_key_rows(const group_agg_state *st, const group_s
     return (a->ordinal > b->ordinal) - (a->ordinal < b->ordinal);
 }
 
-static char *build_spill_row_key(const group_agg_state *st, const group_spill_row *row) {
-    size_t buf_cap = 256;
-    char *buf = malloc(buf_cap);
-    if (!buf) return NULL;
-    size_t buf_len = 0;
-    buf[0] = '\0';
-
-    for (size_t k = 0; k < st->n_group_cols; k++) {
-        int ci = st->group_indices[k];
-        char val_buf[64];
-        const char *val = "";
-        size_t val_len = 0;
-
-        if (ci < 0 || row->nulls[(size_t)ci]) {
-            if (key_append_cstr(&buf, &buf_cap, &buf_len, "N|") != 0) { free(buf); return NULL; }
-            continue;
-        }
-
-        size_t c = (size_t)ci;
-        switch (st->schema_types[c]) {
-            case TF_TYPE_STRING:
-                val = row->cells[c].str ? row->cells[c].str : "";
-                val_len = strlen(val);
-                if (key_append_cstr(&buf, &buf_cap, &buf_len, "S") != 0 ||
-                    key_append_size(&buf, &buf_cap, &buf_len, val_len) != 0 ||
-                    key_append_cstr(&buf, &buf_cap, &buf_len, ":") != 0 ||
-                    key_append(&buf, &buf_cap, &buf_len, val, val_len) != 0 ||
-                    key_append_cstr(&buf, &buf_cap, &buf_len, "|") != 0) {
-                    free(buf);
-                    return NULL;
-                }
-                continue;
-            case TF_TYPE_INT64: {
-                int n = snprintf(val_buf, sizeof(val_buf), "%lld", (long long)row->cells[c].i64);
-                if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
-                val = val_buf; val_len = (size_t)n;
-                if (key_append_cstr(&buf, &buf_cap, &buf_len, "I") != 0) { free(buf); return NULL; }
-                break;
-            }
-            case TF_TYPE_FLOAT64: {
-                int n = snprintf(val_buf, sizeof(val_buf), "%.17g", row->cells[c].f64);
-                if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
-                val = val_buf; val_len = (size_t)n;
-                if (key_append_cstr(&buf, &buf_cap, &buf_len, "F") != 0) { free(buf); return NULL; }
-                break;
-            }
-            case TF_TYPE_BOOL:
-                val = row->cells[c].b ? "1" : "0"; val_len = 1;
-                if (key_append_cstr(&buf, &buf_cap, &buf_len, "B") != 0) { free(buf); return NULL; }
-                break;
-            case TF_TYPE_DATE: {
-                int n = snprintf(val_buf, sizeof(val_buf), "%d", (int)row->cells[c].date);
-                if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
-                val = val_buf; val_len = (size_t)n;
-                if (key_append_cstr(&buf, &buf_cap, &buf_len, "D") != 0) { free(buf); return NULL; }
-                break;
-            }
-            case TF_TYPE_TIMESTAMP: {
-                int n = snprintf(val_buf, sizeof(val_buf), "%lld", (long long)row->cells[c].i64);
-                if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
-                val = val_buf; val_len = (size_t)n;
-                if (key_append_cstr(&buf, &buf_cap, &buf_len, "T") != 0) { free(buf); return NULL; }
-                break;
-            }
-            default:
-                if (key_append_cstr(&buf, &buf_cap, &buf_len, "N|") != 0) { free(buf); return NULL; }
-                continue;
-        }
-        if (key_append(&buf, &buf_cap, &buf_len, val, val_len) != 0 ||
-            key_append_cstr(&buf, &buf_cap, &buf_len, "|") != 0) {
-            free(buf);
-            return NULL;
-        }
-    }
-    return buf;
-}
-
 static int set_spill_row_cell(tf_batch *out, size_t dst_row, size_t dst_col,
                               const group_spill_row *row, size_t src_col, tf_type type) {
     return tf_batch_set_owned_cell_value(out, dst_row, dst_col, type,
@@ -1129,7 +1035,7 @@ static int group_accum_add_spill_row(group_accum *a, const group_agg_state *st, 
         int ci = st->agg_indices[k];
         if (st->aggs[k].func == AGG_COUNT) {
             if (agg_counts_rows(&st->aggs[k]) || (ci >= 0 && !row->nulls[(size_t)ci])) {
-                a->counts[k]++;
+                a->metrics[k].count++;
             }
             continue;
         }
@@ -1138,10 +1044,8 @@ static int group_accum_add_spill_row(group_accum *a, const group_agg_state *st, 
         double v = 0.0;
         int numeric_rc = group_agg_spill_numeric_value(st, k, row, c, &v);
         if (numeric_rc < 0) return TF_ERROR;
-        a->sums[k] += v;
-        if (v < a->mins[k]) a->mins[k] = v;
-        if (v > a->maxs[k]) a->maxs[k] = v;
-        a->counts[k]++;
+        int64_t integer = st->aggs[k].input_type == TF_TYPE_INT64 ? row->cells[c].i64 : 0;
+        group_add_number(&a->metrics[k], &st->aggs[k], v, integer);
     }
     return TF_OK;
 }
@@ -1235,7 +1139,8 @@ static int group_agg_produce_output_runs(group_agg_state *st) {
         int best = group_agg_best_key_reader(st);
         if (best < 0) break;
         group_run_reader *reader = &st->readers[best];
-        char *key = build_spill_row_key(st, &reader->row);
+        char *key = build_spill_group_key(st->schema_types, reader->row.cells,
+                                          reader->row.nulls, st->group_indices, st->n_group_cols);
         if (!key) goto fail;
 
         if (!have_group) {
@@ -1534,6 +1439,23 @@ static int find_or_add_group(group_agg_state *st, const char *key,
     return (int)idx;
 }
 
+static int group_reconcile_aggregate(group_agg_state *st, size_t k, tf_type incoming) {
+    agg_spec *agg = &st->aggs[k];
+    if (agg->input_type == incoming) return TF_OK;
+    /* A wider output type also affects groups that receive no more rows.
+     * Spill mode reconciles its input buffer before aggregating any rows. */
+    if (group_result_type(agg) == TF_TYPE_INT64 && !st->use_spill) {
+        size_t n = st->sorted ? (size_t)st->sorted_have_current : st->map.count;
+        for (size_t i = 0; i < n; i++) {
+            const group_accum *a = st->sorted ? &st->sorted_accum : &st->map.accums[i];
+            if (!tf_int64_is_safe(a->metrics[k].integer))
+                return tf_retained_type_error(agg->column, agg->input_type, incoming, 0);
+        }
+    }
+    agg->input_type = incoming;
+    return TF_OK;
+}
+
 static int group_agg_process(tf_step *self, tf_batch *in, tf_batch **out,
                              tf_side_channels *side) {
     group_agg_state *st = self->state;
@@ -1542,13 +1464,21 @@ static int group_agg_process(tf_step *self, tf_batch *in, tf_batch **out,
     for (size_t k = 0; k < st->n_group_cols + st->n_aggs; k++) {
         const char *column = k < st->n_group_cols ? st->group_cols[k] : st->aggs[k - st->n_group_cols].column;
         if (k >= st->n_group_cols && agg_counts_rows(&st->aggs[k - st->n_group_cols])) continue;
-        if (tf_batch_col_index(in, column) < 0) {
+        int ci = tf_batch_col_index(in, column);
+        if (ci < 0) {
             char msg[256];
             snprintf(msg, sizeof(msg), "group-agg: unknown column '%s'", column);
             tf_set_last_error(msg);
             *out = NULL;
             int err_rc = group_agg_write_error(side, msg);
             return err_rc != TF_OK ? err_rc : TF_ERROR;
+        }
+        if (k < st->n_group_cols) {
+            tf_batch *keys = st->sorted ? st->sorted_key_batch : st->map.key_batch;
+            if (keys && tf_batch_reconcile_column(keys, k, in->col_types[ci], 0) != TF_OK)
+                return TF_ERROR;
+        } else if (group_reconcile_aggregate(st, k - st->n_group_cols, in->col_types[ci]) != TF_OK) {
+            return TF_ERROR;
         }
     }
     if (st->sorted) return group_agg_process_sorted(self, in, out, side);
@@ -1620,7 +1550,7 @@ static int group_agg_flush_next(tf_step *self, tf_batch **out, tf_side_channels 
 }
 
 static size_t group_agg_accum_bytes(size_t n_groups, size_t n_aggs) {
-    return n_groups * n_aggs * (3 * sizeof(double) + sizeof(size_t));
+    return n_groups * n_aggs * sizeof(group_metric);
 }
 
 static void group_agg_add_bytes(size_t *acc, size_t value) {
@@ -1675,7 +1605,7 @@ static size_t group_agg_sorted_key_bytes(const group_agg_state *st) {
 static size_t group_agg_retained_state_bytes(const group_agg_state *st) {
     if (!st) return 0;
     if (st->use_spill) {
-        size_t bytes = 0;
+        size_t bytes = sizeof(*st);
         bytes += group_agg_batch_retained_bytes(st->buf);
         bytes += group_agg_batch_retained_bytes(st->out_buf);
         group_agg_add_mul_bytes(&bytes, st->buf_ordinal_cap, sizeof(uint64_t));
@@ -1686,11 +1616,11 @@ static size_t group_agg_retained_state_bytes(const group_agg_state *st) {
     if (st->sorted) {
         size_t current_key = group_agg_sorted_key_bytes(st);
         if (!st->sorted_have_current) return 0;
-        return current_key + sizeof(group_accum) +
+        return sizeof(*st) + current_key +
                group_agg_accum_bytes(1, st->n_aggs) +
                group_agg_batch_retained_bytes(st->sorted_key_batch);
     }
-    return st->map.key_bytes +
+    return sizeof(*st) + st->map.key_bytes +
            st->map.cap * (sizeof(char *) + sizeof(group_accum)) +
            st->map.slot_cap * sizeof(size_t) +
            group_agg_accum_bytes(st->map.count, st->n_aggs) +

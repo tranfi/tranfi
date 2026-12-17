@@ -46,19 +46,6 @@ static const char *cast_error_policy_name(cast_error_policy p) {
     }
 }
 
-static const char *cast_type_name(tf_type t) {
-    switch (t) {
-        case TF_TYPE_BOOL: return "bool";
-        case TF_TYPE_INT64: return "int";
-        case TF_TYPE_FLOAT64: return "float";
-        case TF_TYPE_STRING: return "string";
-        case TF_TYPE_DATE: return "date";
-        case TF_TYPE_TIMESTAMP: return "timestamp";
-        case TF_TYPE_NULL: return "null";
-        default: return "unknown";
-    }
-}
-
 static int compare_names(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
@@ -148,38 +135,13 @@ static int strict_float_parse_ok(const char *s, const char **reason) {
     return 1;
 }
 
-static int strict_date_parse_ok(const char *s, const char **reason) {
-    int y, m, d, nread = 0;
-    if (s && sscanf(s, "%d-%d-%d%n", &y, &m, &d, &nread) == 3) {
-        if (only_ascii_ws(s + nread)) return 1;
-        if (reason) *reason = "trailing_characters";
-        return 0;
-    }
-    if (reason) *reason = "invalid_date";
-    return 0;
-}
-
-static int strict_timestamp_parse_ok(const char *s, const char **reason) {
-    int y, mo, d, h, mi, se, nread = 0;
-    if (s && sscanf(s, "%d-%d-%dT%d:%d:%d%n", &y, &mo, &d, &h, &mi, &se, &nread) == 6) {
-        if (only_ascii_ws(s + nread)) return 1;
-        if (reason) *reason = "trailing_characters";
-        return 0;
-    }
-    nread = 0;
-    if (s && sscanf(s, "%d-%d-%d %d:%d:%d%n", &y, &mo, &d, &h, &mi, &se, &nread) == 6) {
-        if (only_ascii_ws(s + nread)) return 1;
-        if (reason) *reason = "trailing_characters";
-        return 0;
-    }
-    nread = 0;
-    if (s && sscanf(s, "%d-%d-%d%n", &y, &mo, &d, &nread) == 3) {
-        if (only_ascii_ws(s + nread)) return 1;
-        if (reason) *reason = "trailing_characters";
-        return 0;
-    }
-    if (reason) *reason = "invalid_timestamp";
-    return 0;
+static size_t trim_date_input(const char **s) {
+    const char *ws = " \t\n\r\f\v";
+    if (!*s) return 0;
+    *s += strspn(*s, ws);
+    size_t len = strlen(*s);
+    while (len && strchr(ws, (*s)[len - 1])) len--;
+    return len;
 }
 
 static int emit_cast_audit(cast_state *st, const tf_batch *before_b, const tf_batch *after_b,
@@ -198,9 +160,9 @@ static int emit_cast_audit(cast_state *st, const tf_batch *before_b, const tf_ba
     }
     const char *column_name = before_b->col_names[col] ? before_b->col_names[col] : "";
     if (tf_json_add_string(obj, "column", column_name) != TF_OK ||
-        tf_json_add_string(obj, "from_type", cast_type_name(src_t)) != TF_OK ||
-        tf_json_add_string(obj, "to_type", cast_type_name(dst_t)) != TF_OK ||
-        tf_json_add_string(obj, "expected", cast_type_name(dst_t)) != TF_OK ||
+        tf_json_add_string(obj, "from_type", tf_type_name(src_t)) != TF_OK ||
+        tf_json_add_string(obj, "to_type", tf_type_name(dst_t)) != TF_OK ||
+        tf_json_add_string(obj, "expected", tf_type_name(dst_t)) != TF_OK ||
         tf_json_add_string(obj, "on_error", cast_error_policy_name(st->on_error)) != TF_OK) {
         goto done;
     }
@@ -316,8 +278,11 @@ static int cast_process(tf_step *self, tf_batch *in, tf_batch **out,
                 }
             } else if (dst_t == TF_TYPE_INT64) {
                 int64_t v = 0;
-                if (src_t == TF_TYPE_FLOAT64) v = (int64_t)tf_batch_get_float64(in, r, c);
-                else if (src_t == TF_TYPE_STRING) {
+                if (src_t == TF_TYPE_FLOAT64) {
+                    double x = tf_batch_get_float64(in, r, c);
+                    if (x >= -0x1p63 && x < 0x1p63) v = (int64_t)x;
+                    else failure_reason = "integer_out_of_range";
+                } else if (src_t == TF_TYPE_STRING) {
                     const char *s = tf_batch_get_string(in, r, c);
                     v = strtoll(s ? s : "", NULL, 10);
                     strict_int_parse_ok(s, &failure_reason);
@@ -349,36 +314,27 @@ static int cast_process(tf_step *self, tf_batch *in, tf_batch **out,
                 int32_t v = 0;
                 if (src_t == TF_TYPE_STRING) {
                     const char *s = tf_batch_get_string(in, r, c);
-                    int y, m, d;
-                    if (s && sscanf(s, "%d-%d-%d", &y, &m, &d) == 3)
-                        v = tf_date_from_ymd(y, m, d);
-                    strict_date_parse_ok(s, &failure_reason);
+                    size_t len = trim_date_input(&s);
+                    int64_t us;
+                    if (tf_parse_iso_timestamp(s, len, &us)) v = tf_timestamp_day(us);
+                    else if (!tf_parse_iso_date(s, len, &v)) failure_reason = "invalid_date";
                 } else if (src_t == TF_TYPE_TIMESTAMP) {
-                    v = (int32_t)(tf_batch_get_timestamp(in, r, c) / (86400LL * 1000000LL));
+                    v = tf_timestamp_day(tf_batch_get_timestamp(in, r, c));
                 } else failure_reason = "unsupported_conversion";
                 write_rc = tf_batch_set_date(ob, r, c, v);
             } else if (dst_t == TF_TYPE_TIMESTAMP) {
                 int64_t v = 0;
                 if (src_t == TF_TYPE_STRING) {
                     const char *s = tf_batch_get_string(in, r, c);
-                    size_t slen = s ? strlen(s) : 0;
-                    int32_t dv;
-                    if (slen >= 19) {
-                        int y, mo, d, h, mi, se;
-                        if (sscanf(s, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &se) == 6)
-                            v = tf_timestamp_from_parts(y, mo, d, h, mi, se, 0);
-                        else if (sscanf(s, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) == 6)
-                            v = tf_timestamp_from_parts(y, mo, d, h, mi, se, 0);
-                    } else if (slen == 10) {
-                        int y, m, d;
-                        if (sscanf(s, "%d-%d-%d", &y, &m, &d) == 3) {
-                            dv = tf_date_from_ymd(y, m, d);
-                            v = (int64_t)dv * 86400LL * 1000000LL;
-                        }
-                    }
-                    strict_timestamp_parse_ok(s, &failure_reason);
+                    size_t len = trim_date_input(&s);
+                    int32_t days;
+                    if (tf_parse_iso_date(s, len, &days)) v = days * TF_DAY_US;
+                    else if (!tf_parse_iso_timestamp(s, len, &v)) failure_reason = "invalid_timestamp";
                 } else if (src_t == TF_TYPE_DATE) {
-                    v = (int64_t)tf_batch_get_date(in, r, c) * 86400LL * 1000000LL;
+                    int32_t days = tf_batch_get_date(in, r, c);
+                    if (days < INT64_MIN / TF_DAY_US || days > INT64_MAX / TF_DAY_US)
+                        failure_reason = "timestamp_out_of_range";
+                    else v = days * TF_DAY_US;
                 } else if (src_t == TF_TYPE_INT64) {
                     v = tf_batch_get_int64(in, r, c);
                 } else failure_reason = "unsupported_conversion";

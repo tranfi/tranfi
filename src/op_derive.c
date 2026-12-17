@@ -7,94 +7,42 @@
 
 #include "internal.h"
 #include "cJSON.h"
-#include "date_utils.h"
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-#include <limits.h>
-#include <math.h>
 
 typedef struct {
     char    *name;
     tf_expr *expr;
+    tf_type  type;
 } derive_col;
 
 typedef struct {
     derive_col *cols;
     size_t      n_cols;
-    int         types_resolved;  /* have we determined output types? */
-    tf_type    *col_types;       /* resolved type per derived column */
 } derive_state;
 
-/* Evaluate first row to determine derived column types. */
-static int resolve_types(derive_state *st, const tf_batch *in) {
-    st->col_types = calloc(st->n_cols ? st->n_cols : 1, sizeof(tf_type));
-    if (!st->col_types) return TF_ERROR;
-
-    for (size_t d = 0; d < st->n_cols; d++) {
-        if (in->n_rows == 0) {
-            st->col_types[d] = TF_TYPE_FLOAT64;
-            continue;
-        }
-        tf_eval_result val;
-        if (tf_expr_eval_val(st->cols[d].expr, in, 0, &val) != TF_OK) {
-            st->col_types[d] = TF_TYPE_FLOAT64;
-            continue;
-        }
-        switch (val.type) {
-            case TF_TYPE_INT64:   st->col_types[d] = TF_TYPE_INT64; break;
-            case TF_TYPE_FLOAT64: st->col_types[d] = TF_TYPE_FLOAT64; break;
-            case TF_TYPE_STRING:  st->col_types[d] = TF_TYPE_STRING; break;
-            case TF_TYPE_BOOL:    st->col_types[d] = TF_TYPE_BOOL; break;
-            case TF_TYPE_DATE:    st->col_types[d] = TF_TYPE_DATE; break;
-            case TF_TYPE_TIMESTAMP: st->col_types[d] = TF_TYPE_TIMESTAMP; break;
-            default:              st->col_types[d] = TF_TYPE_FLOAT64; break;
-        }
+/* A null gives no type information. Conditional expressions and a widening
+ * input can still introduce a fractional value after an integer prefix. */
+static int set_derived_value(derive_col *col, tf_batch *ob, size_t r, size_t c,
+                             const tf_eval_result *val) {
+    if (val->type == TF_TYPE_NULL) return tf_batch_set_null(ob, r, c);
+    if (col->type == TF_TYPE_FLOAT64 && val->type == TF_TYPE_INT64) {
+        if (!tf_int64_is_safe(val->i))
+            return tf_retained_type_error(col->name, val->type, col->type, 0);
+        return tf_batch_set_float64(ob, r, c, (double)val->i);
     }
-    st->types_resolved = 1;
-    return TF_OK;
-}
-
-static int derive_double_to_i64(double v, int64_t *out) {
-    if (!isfinite(v) || v < (double)INT64_MIN || v > (double)INT64_MAX) return TF_ERROR;
-    *out = (int64_t)v;
-    return TF_OK;
-}
-
-static int set_derived_value(tf_batch *ob, size_t row, size_t col,
-                             tf_type col_type, const tf_eval_result *val) {
-    if (!val || val->type == TF_TYPE_NULL) return tf_batch_set_null(ob, row, col);
-
-    switch (col_type) {
-        case TF_TYPE_INT64:
-            if (val->type == TF_TYPE_INT64) return tf_batch_set_int64(ob, row, col, val->i);
-            if (val->type == TF_TYPE_FLOAT64) {
-                int64_t iv = 0;
-                if (derive_double_to_i64(val->f, &iv) != TF_OK) return tf_batch_set_null(ob, row, col);
-                return tf_batch_set_int64(ob, row, col, iv);
-            }
-            return tf_batch_set_null(ob, row, col);
-        case TF_TYPE_FLOAT64:
-            if (val->type == TF_TYPE_FLOAT64) return tf_batch_set_float64(ob, row, col, val->f);
-            if (val->type == TF_TYPE_INT64) return tf_batch_set_float64(ob, row, col, (double)val->i);
-            return tf_batch_set_null(ob, row, col);
-        case TF_TYPE_STRING:
-            if (val->type == TF_TYPE_STRING) {
-                if (!val->s) return tf_batch_set_null(ob, row, col);
-                return tf_batch_set_string(ob, row, col, val->s);
-            }
-            return tf_batch_set_null(ob, row, col);
-        case TF_TYPE_BOOL:
-            if (val->type == TF_TYPE_BOOL) return tf_batch_set_bool(ob, row, col, val->b);
-            return tf_batch_set_null(ob, row, col);
-        case TF_TYPE_DATE:
-            if (val->type == TF_TYPE_DATE) return tf_batch_set_date(ob, row, col, val->date);
-            return tf_batch_set_null(ob, row, col);
-        case TF_TYPE_TIMESTAMP:
-            if (val->type == TF_TYPE_TIMESTAMP) return tf_batch_set_timestamp(ob, row, col, val->i);
-            return tf_batch_set_null(ob, row, col);
-        default:
-            return tf_batch_set_null(ob, row, col);
+    if (col->type != val->type) {
+        if (tf_batch_reconcile_column(ob, c, val->type, 0) != TF_OK) return TF_ERROR;
+        col->type = val->type;
+    }
+    switch (val->type) {
+        case TF_TYPE_INT64: return tf_batch_set_int64(ob, r, c, val->i);
+        case TF_TYPE_FLOAT64: return tf_batch_set_float64(ob, r, c, val->f);
+        case TF_TYPE_STRING: return tf_batch_set_string(ob, r, c, val->s);
+        case TF_TYPE_BOOL: return tf_batch_set_bool(ob, r, c, val->b);
+        case TF_TYPE_DATE: return tf_batch_set_date(ob, r, c, val->date);
+        case TF_TYPE_TIMESTAMP: return tf_batch_set_timestamp(ob, r, c, val->i);
+        default: return TF_ERROR;
     }
 }
 
@@ -104,38 +52,27 @@ static int derive_process(tf_step *self, tf_batch *in, tf_batch **out,
     derive_state *st = self->state;
     *out = NULL;
 
-    if (!st->types_resolved && resolve_types(st, in) != TF_OK) return TF_ERROR;
-
     size_t out_n_cols = 0;
     if (tf_size_add(in->n_cols, st->n_cols, &out_n_cols) != TF_OK) return TF_ERROR;
 
     tf_batch *ob = tf_batch_create(out_n_cols, in->n_rows > 0 ? in->n_rows : 1);
     if (!ob) return TF_ERROR;
 
-    const char **extra_names = calloc(st->n_cols ? st->n_cols : 1, sizeof(char *));
-    if (!extra_names) {
-        tf_batch_free(ob);
-        return TF_ERROR;
+    if (tf_batch_clone_schema(ob, in) != TF_OK) goto fail;
+    for (size_t d = 0; d < st->n_cols; d++) {
+        if (tf_batch_set_schema(ob, in->n_cols + d, st->cols[d].name, st->cols[d].type) != TF_OK)
+            goto fail;
     }
-    for (size_t d = 0; d < st->n_cols; d++) extra_names[d] = st->cols[d].name;
-    if (tf_batch_clone_with_extra_cols(ob, in, extra_names, st->col_types, st->n_cols) != TF_OK) {
-        free(extra_names);
-        tf_batch_free(ob);
-        return TF_ERROR;
-    }
-    free(extra_names);
 
     for (size_t r = 0; r < in->n_rows; r++) {
         if (tf_batch_copy_row(ob, r, in, r) != TF_OK) goto fail;
 
         for (size_t d = 0; d < st->n_cols; d++) {
             size_t col_idx = in->n_cols + d;
+            derive_col *col = &st->cols[d];
             tf_eval_result val;
-            if (tf_expr_eval_val(st->cols[d].expr, in, r, &val) != TF_OK) {
-                if (tf_batch_set_null(ob, r, col_idx) != TF_OK) goto fail;
-                continue;
-            }
-            if (set_derived_value(ob, r, col_idx, st->col_types[d], &val) != TF_OK) goto fail;
+            if (tf_expr_eval_val(col->expr, in, r, &val) != TF_OK) goto fail;
+            if (set_derived_value(col, ob, r, col_idx, &val) != TF_OK) goto fail;
         }
         if (tf_batch_expose_row(ob, r) != TF_OK) goto fail;
     }
@@ -166,7 +103,6 @@ static void derive_destroy(tf_step *self) {
             tf_expr_free(st->cols[i].expr);
         }
         free(st->cols);
-        free(st->col_types);
         free(st);
     }
     free(self);

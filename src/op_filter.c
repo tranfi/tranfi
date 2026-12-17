@@ -70,10 +70,10 @@ static int filter_process(tf_step *self, tf_batch *in, tf_batch **out,
     for (size_t r = 0; r < in->n_rows; r++) {
         st->row_index++;
         bool keep = false;
-        int eval_ok = tf_expr_eval(st->expr, in, r, &keep) == TF_OK;
-        if (!eval_ok || !keep) {
+        if (tf_expr_eval(st->expr, in, r, &keep) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
+        if (!keep) {
             if (filter_emit_drop_audit(st, in, r, side,
-                                       eval_ok ? "predicate_false" : "predicate_error") != TF_OK) {
+                                       "predicate_false") != TF_OK) {
                 tf_batch_free(ob);
                 return TF_ERROR;
             }

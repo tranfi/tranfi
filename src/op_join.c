@@ -388,7 +388,7 @@ static char *format_join_key(const tf_batch *b, size_t row, int col) {
             snprintf(buf, sizeof(buf), "I:%lld", (long long)tf_batch_get_int64(b, row, col));
             return strdup(buf);
         case TF_TYPE_FLOAT64:
-            snprintf(buf, sizeof(buf), "F:%.17g", tf_batch_get_float64(b, row, col));
+            snprintf(buf, sizeof(buf), "F:%.17g", tf_float_key(tf_batch_get_float64(b, row, col)));
             return strdup(buf);
         case TF_TYPE_BOOL:
             return strdup(tf_batch_get_bool(b, row, col) ? "B:1" : "B:0");
@@ -1718,7 +1718,7 @@ static char *join_spill_build_key(const join_state *st, const join_spill_row *ro
                 if (join_spill_append_key_str(&buf, &len, &cap, tmp) != TF_OK) goto fail;
                 break;
             case TF_TYPE_FLOAT64: {
-                int n = snprintf(tmp, sizeof(tmp), "F:%.17g", row->cells[c].f64);
+                int n = snprintf(tmp, sizeof(tmp), "F:%.17g", tf_float_key(row->cells[c].f64));
                 if (n < 0 || join_spill_append_key_bytes(&buf, &len, &cap, tmp, (size_t)n) != TF_OK) goto fail;
                 break;
             }

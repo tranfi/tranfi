@@ -127,6 +127,73 @@ class CliFormats(unittest.TestCase):
                             if p.poll() is None:
                                 p.kill()
 
+    def test_secondary_inputs(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / 'other.csv'
+            src.write_bytes(CSV)
+            alias, link = Path(d) / 'alias', Path(d) / 'link'
+            os.link(src, alias)
+            link.symlink_to(src)
+            for op in ('union-all', 'stack'):
+                for host, cmd, extra in self.hosts():
+                    for args in ([], ['-o', src], ['-o', alias], ['--stats-json', link]):
+                        with self.subTest(op=op, host=host, args=args):
+                            src.write_bytes(CSV)
+                            type(self).invocations += 1
+                            p = subprocess.run(cmd + ['-q', '--allow-blocking', *args, f'csv | {op} {src} | csv'],
+                                               input=CSV, capture_output=True, env={**os.environ, **extra}, timeout=10)
+                            self.assertEqual(src.read_bytes(), CSV)
+                            if args or host == 'wasm':
+                                self.assertNotEqual(p.returncode, 0)
+                                self.assertEqual(p.stdout, b'')
+                                self.assertRegex(p.stderr, b'same file|host file')
+                            else:
+                                self.assertEqual(p.returncode, 0, p.stderr)
+                                self.assertEqual(p.stdout, CSV + CSV.split(b'\n', 1)[1])
+
+    def test_rules_file_identity(self):
+        with tempfile.TemporaryDirectory() as d:
+            rules = Path(d) / 'rules.json'
+            contents = b'{"rules":[{"name":"adult","expr":"age >= 18"}]}'
+            for host, cmd, extra in self.hosts():
+                with self.subTest(host=host):
+                    rules.write_bytes(contents)
+                    type(self).invocations += 1
+                    p = subprocess.run(cmd + ['-q', '-o', rules, f'csv | validate rules_file={rules} | csv'],
+                                       input=CSV, capture_output=True, env={**os.environ, **extra}, timeout=10)
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertRegex(p.stderr, b'same file|host file')
+                    self.assertEqual(rules.read_bytes(), contents)
+
+    def test_retained_order(self):
+        self.cases(['csv | sort -x | head 2 | csv'], b'x,id\n1,a\n1,b\n2,c\n', b'x,id\n2,c\n1,a\n')
+        for n in (1023, 1024, 1025):
+            self.cases(['jsonl | bottom-k 1 x | jsonl'], b'{"x":10}\n' * n + b'{"x":1.5}\n', b'{"x":1.5}\n')
+
+    def test_unique_jsonl_batch_boundary(self):
+        for first, other in [(b'{"x":10}\n', b'{"x":1.5}\n'), (b'{"x":null}\n', b'{"x":10}\n')]:
+            data = first * 1024 + other + first
+            self.cases(['--allow-blocking', 'jsonl | unique x | jsonl'], data, first + other)
+
+    def test_derived_values(self):
+        self.cases(['jsonl batch_size=1 | derive y=col(x) | jsonl'],
+                   b'{"x":null}\n{"x":true}\n', b'{"x":null,"y":null}\n{"x":true,"y":true}\n')
+        self.cases(['csv | derive y=if(col(x)==0,0,col(x)/2) | csv'],
+                   b'x\n0\n3\n', b'x,y\n0,0\n3,1.5\n')
+        self.cases(['csv | derive y=left(col(x),1) | csv'],
+                   'x\n🙂東京\n'.encode(), 'x,y\n🙂東京,🙂\n'.encode())
+        self.cases(['csv infer=false | cast x=timestamp on_error=fail | csv'],
+                   b'x\n2024-03-01T00:30:01.123456+01:00\n', b'x\n2024-02-29T23:30:01.123456Z\n')
+
+    def test_jsonl_state_across_batches(self):
+        data = b'{"x":10}\n' * 1024 + b'{"x":10}\n{"x":11.5}\n'
+        self.cases(['jsonl | rowid x result=n | rleid x result=r | tail 2 | jsonl'], data,
+                   b'{"x":10,"n":1025,"r":1}\n{"x":11.5,"n":1,"r":2}\n')
+        data = b'{"x":10}\n' * 1024 + b'{"x":null}\n{"x":3.5}\n'
+        self.cases(['jsonl | fill-down x | tail 2 | jsonl'], data, b'{"x":10}\n{"x":3.5}\n')
+        self.cases(['--allow-blocking', 'jsonl | interpolate x linear | jsonl'],
+                   b'{"x":1}\n{"x":null}\n{"x":2}\n', b'{"x":1}\n{"x":1.5}\n{"x":2}\n')
+
     def test_file_identity(self):
         data = b'id,x\n' + b'1,2\n' * 100000
         with tempfile.TemporaryDirectory() as d:

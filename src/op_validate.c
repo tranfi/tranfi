@@ -236,7 +236,7 @@ static int validate_process(tf_step *self, tf_batch *in, tf_batch **out,
         for (size_t i = 0; i < st->n_rules; i++) {
             validate_rule *rule = &st->rules[i];
             bool valid = false;
-            if (tf_expr_eval(rule->expr, in, r, &valid) != TF_OK) valid = false;
+            if (tf_expr_eval(rule->expr, in, r, &valid) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
             rule->checked_rows++;
             if (valid) {
                 rule->passed_rows++;

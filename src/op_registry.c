@@ -985,7 +985,7 @@ static int infer_schema_json_flatten(const tf_ir_node *node,
 }
 
 
-/* group-agg: typed group columns + aggregate columns (float64) */
+/* group-agg preserves integer extrema as well as typed group columns. */
 static int infer_schema_group_agg(const tf_ir_node *node,
                                   const tf_schema *in, tf_schema *out) {
     if (tf_group_agg_validate_args(node->args) != TF_OK) return TF_ERROR;
@@ -1022,7 +1022,8 @@ static int infer_schema_group_agg(const tf_ir_node *node,
         const char *column = cJSON_IsString(col) ? col->valuestring : "";
         const char *f = cJSON_IsString(func) ? func->valuestring : "count";
         int row_count = strcmp(f, "count") == 0 && (!column[0] || strcmp(column, "*") == 0);
-        if (in->known && !row_count && schema_col_index(in, column) < 0) {
+        int input_idx = row_count ? -1 : schema_col_index(in, column);
+        if (in->known && !row_count && input_idx < 0) {
             char msg[256];
             snprintf(msg, sizeof(msg), "group-agg: unknown column '%s'", column);
             tf_set_last_error(msg);
@@ -1031,7 +1032,9 @@ static int infer_schema_group_agg(const tf_ir_node *node,
         }
         char *fallback = cJSON_IsString(name_j) ? NULL : tf_group_agg_default_name(column, f);
         const char *name = cJSON_IsString(name_j) ? name_j->valuestring : fallback;
-        int rc = name ? registry_schema_set_col(out, (size_t)ng + (size_t)i, name, TF_TYPE_FLOAT64) : TF_ERROR;
+        tf_type type = input_idx >= 0 && in->col_types[input_idx] == TF_TYPE_INT64 &&
+                       (!strcmp(f, "min") || !strcmp(f, "max")) ? TF_TYPE_INT64 : TF_TYPE_FLOAT64;
+        int rc = name ? registry_schema_set_col(out, (size_t)ng + (size_t)i, name, type) : TF_ERROR;
         free(fallback);
         if (rc != TF_OK) {
             tf_schema_free(out);

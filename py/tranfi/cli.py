@@ -60,19 +60,25 @@ def split_command(parser, argv):
     return argv, []
 
 
-def open_destinations(stack, args, fin):
+def open_destinations(stack, args, fin, plan_json):
     def untruncated(path, flags):
         return os.open(path, flags & ~os.O_TRUNC, 0o666)
 
     def destination(path, default):
         return stack.enter_context(open(path, 'wb', opener=untruncated)) if path else default
 
-    out = destination(args.output, sys.stdout.buffer)
-    stats = destination(args.stats_json, sys.stderr.buffer) if args.stats_json != '-' else sys.stderr.buffer
-    # Compare open files before either truncate, including aliases to new paths.
     sources = [os.fstat(fin.fileno())]
     if args.file:
         sources.append(os.stat(args.file))
+    for step in json.loads(plan_json)['steps']:
+        for key in ('file', 'rules_file', 'rulesFile'):
+            path = (step.get('args') or {}).get(key)
+            if isinstance(path, str) and path:
+                sources.append(os.stat(path))
+
+    out = destination(args.output, sys.stdout.buffer)
+    stats = destination(args.stats_json, sys.stderr.buffer) if args.stats_json != '-' else sys.stderr.buffer
+    # Compare open files before either truncate, including aliases to new paths.
     regular = []
     for stream in (out, stats if args.stats_json else None):
         if stream is None:
@@ -198,7 +204,7 @@ def run_plan(stack, args, plan_json, fin, sample):
     try:
         if args.input:
             _ffi.pipeline_set_source_name(handle, args.input)
-        fout, stats_out = open_destinations(stack, args, fin)
+        fout, stats_out = open_destinations(stack, args, fin, plan_json)
 
         # Stream input
         total_bytes = 0

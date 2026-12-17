@@ -5,8 +5,18 @@ async function* chunks(input, maxBytes = Infinity) {
   if (typeof input === 'string') input = new Blob([input])
   if (input instanceof Blob) {
     for (let offset = 0; offset < Math.min(input.size, maxBytes); offset += 65536) yield new Uint8Array(await input.slice(offset, Math.min(offset + 65536, maxBytes)).arrayBuffer())
-  } else if (Number.isSafeInteger(input?.size) && typeof input.read === 'function') {
-    for (let offset = 0; offset < Math.min(input.size, maxBytes); offset += 65536) yield await input.read(offset, Math.min(65536, input.size - offset, maxBytes - offset))
+  } else if (typeof input?.read === 'function' && 'size' in input) {
+    if (!Number.isSafeInteger(input.size) || input.size < 0) throw new RangeError('Invalid read source size')
+    const end = Math.min(input.size, maxBytes)
+    for (let offset = 0; offset < end;) {
+      const requested = Math.min(65536, end - offset)
+      const bytes = await input.read(offset, requested)
+      if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > requested) {
+        throw new Error('read() must return a Uint8Array with 1 to ' + requested + ' bytes at offset ' + offset)
+      }
+      offset += bytes.length
+      yield bytes
+    }
   } else if (input instanceof Uint8Array || input instanceof ArrayBuffer) {
     const bytes = input instanceof Uint8Array ? input : new Uint8Array(input)
     for (let offset = 0; offset < Math.min(bytes.length, maxBytes); offset += 65536) yield bytes.subarray(offset, Math.min(offset + 65536, maxBytes))
@@ -43,6 +53,9 @@ async function* csvChunks(input, maxBytes = Infinity, onRead = () => {}) {
 }
 async function sampleCSV(tf, input, { maxBytes = 1024 * 1024, maxRows = 1000, delimiter = ',', header = true } = {}) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || !Number.isSafeInteger(maxRows) || maxRows < 1) throw new Error('Sampling budgets must be positive integers')
+  input = input?.content || input
+  if (typeof input === 'string') input = new Blob([input])
+  const size = input instanceof Uint8Array || input instanceof ArrayBuffer ? input.byteLength : input?.size
   const handle = tf.createPipeline(JSON.stringify({ steps: [
     { op: 'codec.csv.decode', args: { delimiter, header, infer: false, strict: true, trim_ws: false, nulls: [], quoted_nulls: false,
       batch_size: 1, n_max: maxRows, max_columns: 256, max_record_bytes: maxBytes } },
@@ -64,7 +77,7 @@ async function sampleCSV(tf, input, { maxBytes = 1024 * 1024, maxRows = 1000, de
       if (!records.length) prefix.push(part.slice())
       tf.push(handle, part); bytes += part.length; drain()
       if (records.length) prefix.length = 0
-      if (records.length >= maxRows || sourceBytes >= maxBytes) { sampled = true; break }
+      if (records.length >= maxRows || (sourceBytes >= maxBytes && sourceBytes !== size)) { sampled = true; break }
     }
     if (!sampled) { tf.finish(handle); drain() }
   } finally { tf.free(handle) }

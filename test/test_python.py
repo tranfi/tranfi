@@ -31,6 +31,18 @@ def test_version():
     assert tf.__version__ == v
 
 
+def test_source_build_rejects_old_setuptools(monkeypatch):
+    import runpy
+    from types import SimpleNamespace
+
+    # A distro pip can import system setuptools ahead of its isolated build deps.
+    backend = SimpleNamespace(__version__="59.6.0", setup=lambda **kw: None,
+                              Extension=lambda *args, **kw: None)
+    monkeypatch.setitem(sys.modules, "setuptools", backend)
+    with pytest.raises(SystemExit, match=r"setuptools>=77.*59\.6\.0.*virtual environment"):
+        runpy.run_path(os.path.join(os.path.dirname(__file__), "..", "py", "setup.py"))
+
+
 def test_csv_passthrough():
     p = tf.pipeline([
         tf.codec.csv(),
@@ -914,7 +926,7 @@ def test_stats_channel():
     ]).run(input=rowid_data)
     assert '"op":"rowid"' in rowids.stats_text
     assert '"tracked_keys":2' in rowids.stats_text
-    assert '"tracked_key_bytes":26' in rowids.stats_text
+    assert '"tracked_key_bytes":14' in rowids.stats_text
     assert '"retained_state_bytes":' in rowids.stats_text
 
     onehot = tf.pipeline([
@@ -4335,3 +4347,370 @@ def test_shortest_float_text_and_notation_boundaries():
     data = ('x\n' + '\n'.join(values) + '\n').encode()
     result = tf.pipeline('csv | csv').run(input=data)
     assert result.output == data
+
+
+@pytest.mark.parametrize('op', ['sort x', 'tail 4', 'top-k 3 x', 'bottom-k 2 x', 'group-agg x *:count',
+                                'unique x', 'lead x 1', 'lag x 1', 'lead x 3', 'lag x 3'])
+def test_retained_numeric_widening(op):
+    data = b'{"x":null}\n{"x":10}\n{"x":1.5}\n{"x":10}\n'
+
+    def run(size):
+        dsl = f'jsonl batch_size={size} | {op} | jsonl'
+        return tf.pipeline(dsl).run(input=data, allow_blocking=True).output
+
+    assert run(1) == run(4)
+
+
+@pytest.mark.parametrize('options', ['max_keys=3', 'mode=approx', 'sorted=true', 'spill'])
+def test_unique_widened_keys(options, tmp_path):
+    # Null and zero each repeat while the next batch widens the key column.
+    data = (b'{"x":null,"id":1}\n{"x":null,"id":2}\n'
+            b'{"x":null,"id":3}\n{"x":0,"id":4}\n'
+            b'{"x":-0.0,"id":5}\n{"x":1.5,"id":6}\n')
+    kwargs = {}
+    if options == 'spill':
+        kwargs['spill_dir'] = str(tmp_path)
+        options = ''
+    dsl = f'jsonl batch_size=2 | unique x {options} | jsonl'
+    rows = tf.pipeline(dsl).run(input=data, **kwargs).output.splitlines()
+    assert [json.loads(row)['id'] for row in rows] == [1, 4, 6]
+
+
+def test_retained_order_precision():
+    data = b'{"x":9007199254740993}\n{"x":9007199254740992}\n'
+    assert tf.pipeline('jsonl batch_size=1 | top-k 1 x | jsonl').run(input=data).output == data.splitlines(True)[0]
+    with pytest.raises(RuntimeError, match="column 'x'.*int.*float"):
+        tf.pipeline('jsonl batch_size=1 | top-k 1 x | jsonl').run(input=data + b'{"x":0.5}\n')
+    for direction in ('', '-'):
+        # Input order still breaks ties after repeated slot replacements.
+        rows = b'x,id\n' + b''.join(f'{i//2},{i}\n'.encode() for i in range(24))
+        prefix = f'csv batch_size=1 | sort {direction}x | '
+        bounded = tf.pipeline(prefix + 'head 3 | csv').run(input=rows).output
+        assert bounded == tf.pipeline(prefix + 'slice-head 3 | csv').run(input=rows, allow_blocking=True).output
+
+
+@pytest.mark.parametrize('mode', ['hash', 'sorted', 'spill'])
+def test_group_numeric_precision(mode, tmp_path):
+    opts = {'spill_dir': str(tmp_path)} if mode == 'spill' else {}
+    sorted_arg = ' sorted=true' if mode == 'sorted' else ''
+    dsl = f'csv batch_size=1 | group-agg k x:min x:max x:sum x:avg{sorted_arg} | jsonl'
+
+    def run(values):
+        raw = 'k,x\n' + ''.join('a,' + v + '\n' for v in values)
+        return json.loads(tf.pipeline(dsl).run(input=raw.encode(), **opts).output)
+
+    extremes = run(['9007199254740993', '-9007199254740993'])
+    assert (extremes['x_min'], extremes['x_max']) == (-9007199254740993, 9007199254740993)
+    totals = run(['1e16', '1', '-1e16'])
+    assert totals['x_sum'] == 1
+    assert totals['x_avg'] == pytest.approx(1 / 3)
+
+
+@pytest.mark.parametrize('op', ['sort x', 'group-agg x *:count', 'unique x'])
+def test_spill_widening(op, tmp_path):
+    dsl = f'jsonl batch_size=1 | {op} | jsonl'
+    data = b'{"x":10}\n{"x":1.5}\n{"x":10}\n'
+    expected = tf.pipeline(dsl).run(input=data, allow_blocking=True).output
+    assert tf.pipeline(dsl).run(input=data, spill_dir=str(tmp_path)).output == expected
+    # Spill runs use the schema from the first batch.
+    with pytest.raises(RuntimeError, match="column 'x'.*after spilling"):
+        tf.pipeline(dsl).run(input=b'{"x":10}\n' * 8200 + data, spill_dir=str(tmp_path))
+    assert not list(tmp_path.iterdir())
+
+
+def _jsonl_rows(op, rows, batch=2, **options):
+    data = b''.join(json.dumps(row).encode() + b'\n' for row in rows)
+    dsl = f'jsonl batch_size={batch} | {op} | jsonl'
+    result = tf.pipeline(dsl).run(input=data, allow_blocking=True, **options)
+    return [json.loads(line) for line in result.output.splitlines()]
+
+
+@pytest.mark.parametrize('key,other', [(10, 11.5), (None, 10)])
+@pytest.mark.parametrize('op,expected', [
+    ('rowid x result=n max_keys=2', [1, 2, 3, 1]),
+    ('rowid x result=n sorted=true', [1, 2, 3, 1]),
+    ('rleid x result=n', [1, 1, 1, 2]),
+])
+def test_counter_key_widening(key, other, op, expected):
+    rows = _jsonl_rows(op, [{'x': v} for v in [key, key, key, other]])
+    assert [r['n'] for r in rows] == expected
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+def test_pivot_keys_and_widening(mode, tmp_path):
+    opts = {'spill_dir': str(tmp_path)} if mode == 'spill' else {}
+    op = 'pivot metric v sum categories=m' + (' sorted=true' if mode == 'sorted' else '')
+
+    def pivot(keys):
+        rows = [dict(a=a, b=b, metric='m', v=1) for a, b in keys]
+        return _jsonl_rows(op, rows, **opts)
+
+    keys = [(None, 'c'), ('\\N', 'c'), ('a\x01b', 'c'), ('a', 'b\x01c')]
+    assert pivot(keys) == [dict(a=a, b=b, m=1) for a, b in keys]
+    for key, other in [(10, 11.5), (None, 10)]:
+        assert pivot([(key, 'y')] * 3 + [(other, 'y')]) == [
+            dict(a=key, b='y', m=3), dict(a=other, b='y', m=1)]
+    if mode == 'spill':
+        op += ' spill_run_rows=2'
+        with pytest.raises(RuntimeError, match="column 'a'.*after spilling"):
+            pivot([(10, 'y')] * 2 + [(1.5, 'y')])
+        assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('op', ['group-agg k *:count:n', 'pivot metric v sum categories=n'])
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+def test_signed_zero_groups(op, mode, tmp_path):
+    opts = {'spill_dir': str(tmp_path)} if mode == 'spill' else {}
+    if mode == 'sorted':
+        op += ' sorted=true'
+    if op.startswith('pivot'):
+        data = b'k,metric,v\n-0.0,n,1\n0.0,n,1\n-0.0,n,1\n0.5,n,1\n'
+    else:
+        data = b'k\n-0.0\n0.0\n-0.0\n0.5\n'
+    result = tf.pipeline(f'csv | {op} | jsonl').run(input=data, allow_blocking=True, **opts)
+    assert [json.loads(line) for line in result.output.splitlines()] == [
+        dict(k=0, n=3), dict(k=0.5, n=1)]
+
+
+@pytest.mark.parametrize('op', [
+    'rolling-mean x 2', 'diff x', 'ewma x 0.5', 'bin x 2,3', 'step x running-sum',
+    'anomaly x 3', 'acf x 2', 'normalize x', 'interpolate x linear',
+])
+def test_numeric_null_prefix(op):
+    rows = [dict(x=x) for x in [None, None, 1, 3, 7, 9]]
+    assert _jsonl_rows(op, rows) == _jsonl_rows(op, rows, batch=len(rows))
+
+
+@pytest.mark.parametrize('op', ['normalize x', 'acf x 2'])
+def test_late_nonnumeric_column(op):
+    rows = [dict(x=x) for x in [1, 2, 'oops', 5]]
+    with pytest.raises(RuntimeError, match="column 'x' must be numeric"):
+        _jsonl_rows(op, rows)
+    nullable = op + ' on_type_error=null'
+    assert _jsonl_rows(nullable, rows) == _jsonl_rows(nullable, rows, batch=4)
+
+
+@pytest.mark.parametrize('other,expected', [(3.5, 10), ('text', '10')])
+def test_fill_down_widening(other, expected):
+    rows = [dict(x=x) for x in [2, 10, None, other]]
+    assert _jsonl_rows('fill-down x', rows)[2]['x'] == expected
+
+
+@pytest.mark.parametrize('op', ['normalize x', 'interpolate x linear', 'interpolate x backward'])
+def test_widened_payload(op):
+    rows = [dict(x=x, z=z) for x, z in [(1, 10), (None, 10), (None, 1.5), (4, 2)]]
+    assert _jsonl_rows(op, rows) == _jsonl_rows(op, rows, batch=4)
+
+
+def test_interpolate_numeric_precision():
+    def values(method, xs):
+        rows = _jsonl_rows('interpolate x ' + method, [dict(x=x) for x in xs])
+        return [r['x'] for r in rows]
+
+    assert values('linear', [1, None, 2]) == [1, 1.5, 2]
+    assert values('linear', [10, None, 4.5]) == [10, 7.25, 4.5]
+    assert values('linear', [-1e308, None, 1e308]) == [-1e308, 0, 1e308]
+    large = 2**53 + 1
+    assert values('forward', [large, None, 0]) == [large, large, 0]
+    assert values('backward', [0, None, large]) == [0, large, large]
+
+
+def test_interpolate_pending_order_on_invalid_type():
+    rows = [dict(id=i, x=x) for i, x in enumerate([1, None, 'bad', 3])]
+    out = _jsonl_rows('interpolate x linear on_type_error=null', rows)
+    assert out == [dict(id=i, x=x) for i, x in enumerate([1, None, None, None])]
+
+
+@pytest.mark.parametrize('op', [
+    'join', 'semi-join', 'anti-join', 'intersect', 'intersect-all', 'setdiff', 'setdiff-all', 'union',
+])
+def test_signed_zero_membership(op, tmp_path):
+    lookup = tmp_path / 'lookup.csv'
+    lookup.write_bytes(b'x\n0.0\n0.5\n')
+    args = ' on=x' if 'join' in op else ''
+    if op == 'join':
+        args += ' max_matches_per_row=3'
+    source = b'x\n-0.0\n0.5\n'
+    expected = [] if op in ('anti-join', 'setdiff', 'setdiff-all') else [0, 0.5]
+    for mode in ('memory', 'sorted', 'spill'):
+        flags = ' sorted=true' if mode == 'sorted' else ''
+        opts = {'spill_dir': str(tmp_path)} if mode == 'spill' else {}
+        dsl = f'csv | {op} {lookup}{args}{flags} | jsonl'
+        result = tf.pipeline(dsl).run(input=source, allow_fs=True, allow_blocking=True, **opts)
+        assert [json.loads(row)['x'] for row in result.output.splitlines()] == expected, mode
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+@pytest.mark.parametrize('func,x,y,z', [
+    ('sum', 10, None, None), ('avg', 10, None, None), ('count', 1, 0, 0),
+    ('min', 10, None, None), ('max', 10, None, None), ('first', None, None, None),
+])
+def test_pivot_null_aggregates(mode, func, x, y, z, tmp_path):
+    rows = [dict(k=1, m='x', v=None), dict(k=1, m='x', v=10), dict(k=1, m='z', v=None)]
+    opts = {'spill_dir': str(tmp_path)} if mode == 'spill' else {}
+    flags = ' sorted=true' if mode == 'sorted' else ''
+    op = f'pivot m v {func} categories=x,y,z{flags}'
+    assert _jsonl_rows(op, rows, batch=1, **opts) == [dict(k=1, x=x, y=y, z=z)]
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+def test_pivot_source_validation(mode, tmp_path):
+    opts = {'spill_dir': str(tmp_path)} if mode == 'spill' else {}
+    flags = ' sorted=true' if mode == 'sorted' else ''
+    op = 'pivot m v sum categories=x' + flags
+    with pytest.raises(RuntimeError, match='pivot.*not found'):
+        _jsonl_rows(op, [dict(m='x')], **opts)
+    with pytest.raises(RuntimeError, match='pivot.*numeric'):
+        _jsonl_rows(op, [dict(m='x', v='bad')], **opts)
+    assert _jsonl_rows(op, [dict(m='x', v='2.5')], **opts) == [dict(x=2.5)]
+
+
+@pytest.mark.parametrize('op,expected', [
+    ('rolling-sum x 3 total', 1), ('rolling-mean x 3 total', 1 / 3),
+    ('step x running-sum total', 1), ('step x running-avg total', 1 / 3),
+    ('pivot m x sum categories=total', 1), ('pivot m x avg categories=total', 1 / 3),
+])
+def test_cancelling_sums(op, expected):
+    rows = [dict(m='total', x=x) for x in [1e16, 1, -1e16]]
+    assert _jsonl_rows(op, rows)[-1]['total'] == pytest.approx(expected)
+
+
+def test_signed_zero_distinct():
+    out = tf.pipeline('csv | stats distinct | jsonl').run(input=b'x\n-0.0\n0.0\n0.5\n')
+    assert json.loads(out.output)['distinct'] == 2
+
+
+@pytest.mark.parametrize('func,expected', [('sum', [1, -3, 5]), ('mean', [0.5, -1.5, 2.5])])
+def test_rolling_integer_roundoff_expires(func, expected):
+    n = 2**53
+    rows = [dict(x=x) for x in [n + 1, -n, n - 3, -n + 8]]
+    out = _jsonl_rows(f'rolling-{func} x 2 total', rows, batch=1)
+    assert [r['total'] for r in out[1:]] == expected
+
+
+def _derive_values(expr, values, batch=2):
+    rows = _jsonl_rows(f'derive "out={expr}"', [dict(x=x) for x in values], batch=batch)
+    return [r['out'] for r in rows]
+
+
+@pytest.mark.parametrize('batch', [1, 2, 1024])
+@pytest.mark.parametrize('xs', [[None, None, 'abc'], [None, False, True], [1, 2, 3.75],
+                                [None, 2**53 + 1, 0]])
+def test_expr_derive_types(xs, batch):
+    assert _derive_values('col(x)', xs, batch) == xs
+    assert _derive_values('if(col(x)==1,0,col(x)/2)', [1, 3, 5], batch) == [0, 1.5, 2.5]
+
+
+def test_expr_exact_comparison():
+    n = 2**53
+    xs = [n, n + 1, n + 2]
+    for literal in [str(n), str(n) + '.0']:
+        out = _jsonl_rows(f'filter "col(x)>{literal}"', [dict(x=x) for x in xs])
+        assert [r['x'] for r in out] == xs[1:]
+        assert _derive_values(f'{literal}<col(x)', xs) == [False, True, True]
+        assert _derive_values(f'nullif(col(x),{literal})', xs) == [None] + xs[1:]
+    assert _derive_values('nullif(col(x),true)', [True, False]) == [None, False]
+    assert _derive_values('col(x)<9223372036854775808.0', [2**63 - 1]) == [True]
+    assert _derive_values('col(x)>-1.5', [-1, -2]) == [True, False]
+
+
+def test_expr_predicate_truth():
+    xs = [dict(x=x) for x in [None, 0, 1, -2]]
+    for op in ('filter "col(x)"', 'filter "col(x) and true"', 'filter "not not col(x)"'):
+        assert _jsonl_rows(op, xs) == xs[2:]
+
+
+def test_expr_integer_boundaries():
+    lo, hi = -2**63, 2**63 - 1
+    assert _derive_values(str(lo), [0]) == [lo]
+    for expr, x in [('col(x)+1', hi), ('col(x)-1', lo), ('col(x)*2', hi),
+                    ('-col(x)', lo), ('abs(col(x))', lo), ('round(col(x))', 1e30),
+                    ('floor(col(x))', -1e30), ('ceil(col(x))', 1e30)]:
+        assert _derive_values(expr, [x]) == [None], expr
+    assert _derive_values('mod(col(x),-1)', [lo, hi]) == [0, 0]
+
+
+@pytest.mark.parametrize('expr', [
+    '9223372036854775808', '-9223372036854775809', '1e', '1e+', '1e999',
+    'lowre(col(x))', 'left(col(x))', 'abs(col(x),2)', "date_trunc(col(x),'mnth')",
+])
+def test_expr_bad_call_rejected_at_compile_time(expr):
+    dsl = f'csv | derive "out={expr}" | csv'
+    for compile in [tf.compile_dsl, tf.compile_to_sql]:
+        with pytest.raises(RuntimeError, match='expression'):
+            compile(dsl)
+
+
+def test_expr_dynamic_date_unit():
+    rows = [dict(x='2024-02-29', unit='months'), dict(x='2024-02-29', unit='year')]
+    out = _jsonl_rows('derive y=date_trunc(col(x),col(unit))', rows)
+    assert [r['y'] for r in out] == ['2024-02-01', '2024-01-01']
+
+
+@pytest.mark.parametrize('expr,expected', [
+    ('len(col(x))', 4), ('left(col(x),1)', '🙂'), ('right(col(x),2)', '京é'),
+    ('slice(col(x),1,2)', '東京'), ('substr(col(x),-1)', 'é'),
+    ("pad_left(col(x),6,'ü')", 'üü🙂東京é'), ("rpad(col(x),5,'★')", '🙂東京é★'),
+])
+def test_expr_utf8(expr, expected):
+    assert _derive_values(expr, ['🙂東京é']) == [expected]
+
+
+def test_expr_long_strings_and_variadic_calls():
+    value = 'Hello-' * 2000
+    assert _derive_values('lower(col(x))', [value]) == [value.lower()]
+    assert _derive_values("replace(col(x),'-','++')", [value]) == [value.replace('-', '++')]
+    assert _derive_values("concat(col(x),col(x))", [value]) == [value * 2]
+    assert _derive_values('len(trim(col(x)))', ['  ' + value]) == [len(value)]
+    args = ','.join(f"upper('{ch}')" for ch in 'abcdefghijklmnopqrst')
+    assert _derive_values(f'concat({args})', ['a']) == ['ABCDEFGHIJKLMNOPQRST']
+    assert _derive_values("coalesce(" + 'col(x),' * 20 + "'ok')", [None]) == ['ok']
+
+
+@pytest.mark.parametrize('bad', [
+    '2023-02-29', '1900-02-29', '2024-04-31', '2024-01-01junk',
+    '2024-01-01T25:00:00Z', '2024-01-01T00:00:00.Z', '2024-01-01T00:00:00+00:60',
+])
+def test_expr_calendar_validation(bad):
+    assert _derive_values('year(col(x))', [bad, '2000-02-29']) == [None, 2000]
+    raw = f'x\n{bad}\n'.encode()
+    assert json.loads(tf.pipeline('csv | jsonl').run(input=raw).output)['x'] == bad
+    cast = tf.pipeline('csv infer=false | cast x=timestamp on_error=null | jsonl')
+    assert json.loads(cast.run(input=raw).output)['x'] is None
+
+
+def test_expr_timestamp_precision_and_zone():
+    raw = b'x\n1969-12-31T23:59:59.999999Z\n2024-03-01T00:30:01.123456+01:00\n'
+    cast = tf.pipeline('csv infer=false | cast x=timestamp on_error=fail | jsonl')
+    assert [json.loads(v)['x'] for v in cast.run(input=raw).output.splitlines()] == [
+        '1969-12-31T23:59:59.999999Z', '2024-02-29T23:30:01.123456Z']
+    assert _derive_values('day(col(x))', ['2024-03-01T00:30:01+01:00']) == [29]
+    dsl = 'csv | derive "eq=col(x)==\'1969-12-31T23:59:59.999999Z\'" | cast x=date | jsonl'
+    first = json.loads(tf.pipeline(dsl).run(input=raw).output.splitlines()[0])
+    assert first == dict(x='1969-12-31', eq=True)
+
+
+def test_expr_utc_matches_temporal_steps():
+    rows = [dict(x='2024-03-01T00:30:01.123456+01:00'), dict(x='2023-02-29')]
+    out = _jsonl_rows('datetime x extract=day,hour | date-trunc x hour result=t', rows)
+    assert [(r['x_day'], r['x_hour'], r['t']) for r in out] == [
+        (29, 23, '2024-02-29T23:00:00Z'), (None, None, '2023-02-29')]
+    assert _jsonl_rows('datetime x extract=epoch', [dict(x='-0.1')])[0]['x_epoch'] == -1
+
+
+@pytest.mark.parametrize('op', ["derive t=date_trunc(col(x),'day')", 'date-trunc x day result=t'])
+def test_expr_timestamp_lower_limit(op):
+    out = _jsonl_rows('cast x=timestamp | ' + op, [dict(x=-(2**63)), dict(x=-1)])
+    assert [r['t'] for r in out] == [None, '1969-12-31T00:00:00Z']
+
+
+def test_expr_out_of_range_float_cast():
+    rows = [dict(x=x) for x in [1e30, -1e30, 2.5, -2.5]]
+    out = _jsonl_rows('cast x=int on_error=null', rows)
+    assert [r['x'] for r in out] == [None, None, 2, -2]
+
+
+@pytest.mark.parametrize('op', ['derive y=pad_left(col(x),67108865)', 'filter "len(pad_left(col(x),67108865))>1"'])
+def test_expr_oversized_cell_rejected(op):
+    with pytest.raises(RuntimeError, match='maximum cell'):
+        _jsonl_rows(op, [dict(x='a')])

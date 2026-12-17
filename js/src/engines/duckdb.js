@@ -11,7 +11,7 @@ const { join } = require('path')
 const { randomBytes } = require('crypto')
 const { PipelineResult, compileToSql, parseDsl } = require('../pipeline.js')
 const { memoryForEngine } = require('../memory_policy.js')
-const { rowsToCsv, csvOptions } = require('./duckdb_csv.js')
+const { rowsToCsv, csvOptions, csvView, temporalSql } = require('./duckdb_csv.js')
 
 class DuckDBEngine {
   async run(dsl, { input, inputFile, memory, spillDir } = {}) {
@@ -33,6 +33,8 @@ class DuckDBEngine {
 
     let tmpPath = null
     try {
+      // Calendar extraction and truncation use UTC in the native engine.
+      await runSql(conn, "SET TimeZone = 'UTC'")
       const memoryLimit = memoryForEngine(memory)
       if (memoryLimit) await runSql(conn, `SET memory_limit = '${sqlString(memoryLimit)}'`)
       if (spillDir) await runSql(conn, `SET temp_directory = '${sqlString(spillDir)}'`)
@@ -53,8 +55,10 @@ class DuckDBEngine {
         await writeFile(tmpPath, input)
       }
       // Bind the relation without rewriting identifiers or literals in the query.
-      await runSql(conn, `CREATE TEMP VIEW input_data AS SELECT * FROM read_csv('${sqlString(inputFile || tmpPath)}', auto_detect=true, ${options})`)
-      const output = await queryCsv(conn, sql)
+      const view = await csvView(inputFile || tmpPath, options, query => queryAll(conn, query))
+      await runSql(conn, view)
+      const fields = await queryAll(conn, 'DESCRIBE ' + sql)
+      const output = await queryCsv(conn, temporalSql(sql, fields), options.output)
 
       return new PipelineResult(
         Buffer.from(output, 'utf-8'),
@@ -94,14 +98,14 @@ function queryAll(conn, sql) {
   })
 }
 
-function queryCsv(conn, sql) {
+function queryCsv(conn, sql, options) {
   return new Promise((resolve, reject) => {
     const stmt = conn.prepare(sql, err => {
       if (err) return reject(err)
       stmt.all((err, rows) => {
         try {
           if (err) return reject(err)
-          resolve(rowsToCsv(rows, stmt.columns().map(c => c.name)))
+          resolve(rowsToCsv(rows, stmt.columns().map(c => c.name), options))
         } catch (error) {
           reject(error)
         } finally {

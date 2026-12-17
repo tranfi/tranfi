@@ -1,4 +1,4 @@
-/* Typed equality shared by grouping and frequency. The rendered report value
+/* Typed equality for in-memory batches and spill runs. The rendered report value
  * is not a key: nulls, strings and field boundaries must remain distinct. */
 #ifndef TRANFI_GROUP_KEY_H
 #define TRANFI_GROUP_KEY_H
@@ -43,8 +43,11 @@ static int key_append_size(char **buf, size_t *buf_cap, size_t *buf_len,
     return key_append(buf, buf_cap, buf_len, tmp, (size_t)n);
 }
 
-static char *build_group_key(const tf_batch *b, size_t row,
-                             const int *col_indices, size_t n_keys) {
+/* A spill reader holds a single row of owned cells. Use the same key
+ * encoding as a batch, including field lengths, nulls and signed zero. */
+static char *encode_group_key(const tf_batch *b, size_t row, const tf_type *types,
+                              const tf_owned_cell_value *cells, const uint8_t *nulls,
+                              const int *col_indices, size_t n_keys) {
     size_t buf_cap = 256;
     char *buf = malloc(buf_cap);
     if (!buf) return NULL;
@@ -57,7 +60,7 @@ static char *build_group_key(const tf_batch *b, size_t row,
         const char *val = "";
         size_t val_len = 0;
 
-        if (c < 0 || tf_batch_is_null(b, row, c)) {
+        if (c < 0 || (b ? tf_batch_is_null(b, row, c) : nulls[c])) {
             if (key_append_cstr(&buf, &buf_cap, &buf_len, "N|") != 0) {
                 free(buf);
                 return NULL;
@@ -65,9 +68,9 @@ static char *build_group_key(const tf_batch *b, size_t row,
             continue;
         }
 
-        switch (b->col_types[c]) {
+        switch (types[c]) {
             case TF_TYPE_STRING:
-                val = tf_batch_get_string(b, row, c);
+                val = (b ? tf_batch_get_string(b, row, c) : cells[c].str);
                 if (!val) val = "";
                 val_len = strlen(val);
                 if (key_append_cstr(&buf, &buf_cap, &buf_len, "S") != 0 ||
@@ -81,7 +84,7 @@ static char *build_group_key(const tf_batch *b, size_t row,
                 continue;
             case TF_TYPE_INT64: {
                 int n = snprintf(val_buf, sizeof(val_buf), "%lld",
-                                 (long long)tf_batch_get_int64(b, row, c));
+                                 (long long)(b ? tf_batch_get_int64(b, row, c) : cells[c].i64));
                 if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
                 val = val_buf;
                 val_len = (size_t)n;
@@ -89,22 +92,26 @@ static char *build_group_key(const tf_batch *b, size_t row,
                 break;
             }
             case TF_TYPE_FLOAT64: {
-                int n = snprintf(val_buf, sizeof(val_buf), "%.17g",
-                                 tf_batch_get_float64(b, row, c));
+                /* A decoder can widen int64 keys between batches. Canonicalize
+                 * exact integral doubles, including negative zero, to the same key. */
+                double x = (b ? tf_batch_get_float64(b, row, c) : cells[c].f64);
+                int integral = tf_float64_is_int64(x);
+                int n = integral ? snprintf(val_buf, sizeof(val_buf), "%lld", (long long)x)
+                                 : snprintf(val_buf, sizeof(val_buf), "%.17g", x);
                 if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
                 val = val_buf;
                 val_len = (size_t)n;
-                if (key_append_cstr(&buf, &buf_cap, &buf_len, "F") != 0) { free(buf); return NULL; }
+                if (key_append_cstr(&buf, &buf_cap, &buf_len, integral ? "I" : "F") != 0) { free(buf); return NULL; }
                 break;
             }
             case TF_TYPE_BOOL:
-                val = tf_batch_get_bool(b, row, c) ? "1" : "0";
+                val = (b ? tf_batch_get_bool(b, row, c) : cells[c].b) ? "1" : "0";
                 val_len = 1;
                 if (key_append_cstr(&buf, &buf_cap, &buf_len, "B") != 0) { free(buf); return NULL; }
                 break;
             case TF_TYPE_DATE: {
                 int n = snprintf(val_buf, sizeof(val_buf), "%d",
-                                 (int)tf_batch_get_date(b, row, c));
+                                 (int)(b ? tf_batch_get_date(b, row, c) : cells[c].date));
                 if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
                 val = val_buf;
                 val_len = (size_t)n;
@@ -113,7 +120,7 @@ static char *build_group_key(const tf_batch *b, size_t row,
             }
             case TF_TYPE_TIMESTAMP: {
                 int n = snprintf(val_buf, sizeof(val_buf), "%lld",
-                                 (long long)tf_batch_get_timestamp(b, row, c));
+                                 (long long)(b ? tf_batch_get_timestamp(b, row, c) : cells[c].i64));
                 if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
                 val = val_buf;
                 val_len = (size_t)n;
@@ -138,7 +145,19 @@ static char *build_group_key(const tf_batch *b, size_t row,
     return buf;
 }
 
-static size_t group_hash(const char *key) {
+static inline char *build_group_key(const tf_batch *b, size_t row,
+                                    const int *cols, size_t count) {
+    return encode_group_key(b, row, b->col_types, NULL, NULL, cols, count);
+}
+
+static inline char *build_spill_group_key(const tf_type *types,
+                                          const tf_owned_cell_value *cells,
+                                          const uint8_t *nulls,
+                                          const int *cols, size_t count) {
+    return encode_group_key(NULL, 0, types, cells, nulls, cols, count);
+}
+
+static inline size_t group_hash(const char *key) {
     uint64_t h = 1469598103934665603ULL;
     for (const unsigned char *p = (const unsigned char *)key; *p; p++) {
         h ^= (uint64_t)*p;

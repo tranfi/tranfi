@@ -9,19 +9,13 @@
  */
 
 #include "internal.h"
+#include "group_key.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <limits.h>
-
-typedef struct {
-    char  *data;
-    size_t len;
-    size_t cap;
-} rleid_buf;
 
 typedef struct {
     char   **cols;
@@ -32,124 +26,8 @@ typedef struct {
     int64_t  current_id;
 } rleid_state;
 
-static int rleid_buf_init(rleid_buf *b) {
-    b->cap = 128;
-    b->len = 0;
-    b->data = tf_mallocarray_checked(b->cap, sizeof(char));
-    if (!b->data) return -1;
-    b->data[0] = '\0';
-    return 0;
-}
-
-static int rleid_buf_ensure(rleid_buf *b, size_t extra) {
-    size_t need = 0;
-    if (tf_size_add(b->len, extra, &need) != TF_OK ||
-        tf_size_add(need, 1, &need) != TF_OK) {
-        return -1;
-    }
-    if (need <= b->cap) return 0;
-    size_t new_cap = 0;
-    if (tf_size_grow_pow2(b->cap, need, 128, &new_cap) != TF_OK) return -1;
-    char *tmp = tf_reallocarray_checked(b->data, new_cap, sizeof(char));
-    if (!tmp) return -1;
-    b->data = tmp;
-    b->cap = new_cap;
-    return 0;
-}
-
-static int rleid_buf_appendn(rleid_buf *b, const char *s, size_t n) {
-    if (rleid_buf_ensure(b, n) != 0) return -1;
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-    return 0;
-}
-
-static int rleid_buf_append(rleid_buf *b, const char *s) {
-    return rleid_buf_appendn(b, s, strlen(s));
-}
-
-static int rleid_buf_appendf(rleid_buf *b, const char *fmt, ...) {
-    char tmp[128];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    if (n < 0) return -1;
-    if ((size_t)n < sizeof(tmp)) return rleid_buf_appendn(b, tmp, (size_t)n);
-
-    char *dyn = malloc((size_t)n + 1);
-    if (!dyn) return -1;
-    va_start(ap, fmt);
-    vsnprintf(dyn, (size_t)n + 1, fmt, ap);
-    va_end(ap);
-    int rc = rleid_buf_appendn(b, dyn, (size_t)n);
-    free(dyn);
-    return rc;
-}
-
 static int rleid_set_error(tf_side_channels *side, const char *msg) {
     return tf_side_write_error(side, msg);
-}
-
-static int append_cell_key(rleid_buf *b, const tf_batch *in, size_t row, int ci) {
-    if (tf_batch_is_null(in, row, ci)) {
-        return rleid_buf_appendf(b, "c%d:t%d:N;", ci, (int)in->col_types[ci]);
-    }
-
-    char num[96];
-    const char *val = NULL;
-    size_t len = 0;
-    switch (in->col_types[ci]) {
-        case TF_TYPE_STRING:
-            val = tf_batch_get_string(in, row, ci);
-            len = val ? strlen(val) : 0;
-            break;
-        case TF_TYPE_INT64:
-            snprintf(num, sizeof(num), "%lld", (long long)tf_batch_get_int64(in, row, ci));
-            val = num;
-            len = strlen(num);
-            break;
-        case TF_TYPE_FLOAT64:
-            snprintf(num, sizeof(num), "%.17g", tf_batch_get_float64(in, row, ci));
-            val = num;
-            len = strlen(num);
-            break;
-        case TF_TYPE_BOOL:
-            val = tf_batch_get_bool(in, row, ci) ? "true" : "false";
-            len = strlen(val);
-            break;
-        case TF_TYPE_DATE:
-            snprintf(num, sizeof(num), "%d", (int)tf_batch_get_date(in, row, ci));
-            val = num;
-            len = strlen(num);
-            break;
-        case TF_TYPE_TIMESTAMP:
-            snprintf(num, sizeof(num), "%lld", (long long)tf_batch_get_timestamp(in, row, ci));
-            val = num;
-            len = strlen(num);
-            break;
-        default:
-            val = "";
-            len = 0;
-            break;
-    }
-
-    if (rleid_buf_appendf(b, "c%d:t%d:V%zu:", ci, (int)in->col_types[ci], len) != 0) return -1;
-    if (rleid_buf_appendn(b, val ? val : "", len) != 0) return -1;
-    return rleid_buf_append(b, ";");
-}
-
-static char *format_rleid_key(const tf_batch *in, size_t row, const int *col_indices, size_t n_cols) {
-    rleid_buf b;
-    if (rleid_buf_init(&b) != 0) return NULL;
-    for (size_t i = 0; i < n_cols; i++) {
-        if (append_cell_key(&b, in, row, col_indices[i]) != 0) {
-            free(b.data);
-            return NULL;
-        }
-    }
-    return b.data;
 }
 
 static int resolve_columns(const rleid_state *st, const tf_batch *in, int **out_indices,
@@ -196,7 +74,7 @@ static int rleid_process(tf_step *self, tf_batch *in, tf_batch **out,
     }
 
     for (size_t r = 0; r < in->n_rows; r++) {
-        char *key = format_rleid_key(in, r, col_indices, n_keys);
+        char *key = build_group_key(in, r, col_indices, n_keys);
         if (!key) { tf_batch_free(ob); free(col_indices); return TF_ERROR; }
         if (!st->seen || strcmp(key, st->prev_key) != 0) {
             st->current_id++;

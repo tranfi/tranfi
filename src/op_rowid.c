@@ -14,19 +14,13 @@
  */
 
 #include "internal.h"
+#include "group_key.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <limits.h>
-
-typedef struct {
-    char  *data;
-    size_t len;
-    size_t cap;
-} key_buf;
 
 typedef struct {
     char    **keys;
@@ -66,126 +60,6 @@ static int rowid_check_state_bytes(rowid_state *st, tf_side_channels *side) {
              st->max_state_bytes, retained);
     if (rowid_set_error(side, msg) != TF_OK) return TF_ERROR;
     return TF_ERROR;
-}
-
-static int key_buf_init(key_buf *b) {
-    b->cap = 128;
-    b->len = 0;
-    b->data = tf_mallocarray_checked(b->cap, sizeof(char));
-    if (!b->data) return -1;
-    b->data[0] = '\0';
-    return 0;
-}
-
-static int key_buf_ensure(key_buf *b, size_t extra) {
-    size_t need = 0;
-    if (!b || !b->data ||
-        tf_size_add(b->len, extra, &need) != TF_OK ||
-        tf_size_add(need, 1, &need) != TF_OK) {
-        return -1;
-    }
-    if (need <= b->cap) return 0;
-    size_t new_cap = 0;
-    if (tf_size_grow_pow2(b->cap, need, 128, &new_cap) != TF_OK) return -1;
-    char *tmp = tf_reallocarray_checked(b->data, new_cap, sizeof(char));
-    if (!tmp) return -1;
-    b->data = tmp;
-    b->cap = new_cap;
-    return 0;
-}
-
-static int key_buf_appendn(key_buf *b, const char *s, size_t n) {
-    if (key_buf_ensure(b, n) != 0) return -1;
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-    return 0;
-}
-
-static int key_buf_append(key_buf *b, const char *s) {
-    return key_buf_appendn(b, s, strlen(s));
-}
-
-static int key_buf_appendf(key_buf *b, const char *fmt, ...) {
-    char tmp[128];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    if (n < 0) return -1;
-    if ((size_t)n < sizeof(tmp)) return key_buf_appendn(b, tmp, (size_t)n);
-
-    size_t dyn_len = 0;
-    if (tf_size_add((size_t)n, 1, &dyn_len) != TF_OK) return -1;
-    char *dyn = tf_mallocarray_checked(dyn_len, sizeof(char));
-    if (!dyn) return -1;
-    va_start(ap, fmt);
-    vsnprintf(dyn, dyn_len, fmt, ap);
-    va_end(ap);
-    int rc = key_buf_appendn(b, dyn, (size_t)n);
-    free(dyn);
-    return rc;
-}
-
-static int append_cell_key(key_buf *b, const tf_batch *in, size_t row, int ci) {
-    if (tf_batch_is_null(in, row, ci)) {
-        return key_buf_appendf(b, "c%d:t%d:N;", ci, (int)in->col_types[ci]);
-    }
-
-    char num[96];
-    const char *val = NULL;
-    size_t len = 0;
-    switch (in->col_types[ci]) {
-        case TF_TYPE_STRING:
-            val = tf_batch_get_string(in, row, ci);
-            len = val ? strlen(val) : 0;
-            break;
-        case TF_TYPE_INT64:
-            snprintf(num, sizeof(num), "%lld", (long long)tf_batch_get_int64(in, row, ci));
-            val = num;
-            len = strlen(num);
-            break;
-        case TF_TYPE_FLOAT64:
-            snprintf(num, sizeof(num), "%.17g", tf_batch_get_float64(in, row, ci));
-            val = num;
-            len = strlen(num);
-            break;
-        case TF_TYPE_BOOL:
-            val = tf_batch_get_bool(in, row, ci) ? "true" : "false";
-            len = strlen(val);
-            break;
-        case TF_TYPE_DATE:
-            snprintf(num, sizeof(num), "%d", (int)tf_batch_get_date(in, row, ci));
-            val = num;
-            len = strlen(num);
-            break;
-        case TF_TYPE_TIMESTAMP:
-            snprintf(num, sizeof(num), "%lld", (long long)tf_batch_get_timestamp(in, row, ci));
-            val = num;
-            len = strlen(num);
-            break;
-        default:
-            val = "";
-            len = 0;
-            break;
-    }
-
-    if (key_buf_appendf(b, "c%d:t%d:V%zu:", ci, (int)in->col_types[ci], len) != 0) return -1;
-    if (key_buf_appendn(b, val ? val : "", len) != 0) return -1;
-    return key_buf_append(b, ";");
-}
-
-static char *format_key(const tf_batch *in, size_t row,
-                        const int *col_indices, size_t n_cols) {
-    key_buf b;
-    if (key_buf_init(&b) != 0) return NULL;
-    for (size_t i = 0; i < n_cols; i++) {
-        if (append_cell_key(&b, in, row, col_indices[i]) != 0) {
-            free(b.data);
-            return NULL;
-        }
-    }
-    return b.data;
 }
 
 static uint32_t rowid_hash(const char *key) {
@@ -301,7 +175,10 @@ static int map_increment(rowid_state *st, char *key, int64_t *out_count,
         free(key);
         return TF_ERROR;
     }
-    st->map.keys[idx] = key;
+    /* Retain only the encoded bytes charged to max_state_bytes. */
+    char *stored = tf_reallocarray_checked(key, key_bytes_delta, sizeof(char));
+    if (!stored) { free(key); return TF_ERROR; }
+    st->map.keys[idx] = stored;
     st->map.key_bytes = new_key_bytes;
     st->map.counts[idx] = 1;
     st->map.count = new_count;
@@ -375,7 +252,7 @@ static int rowid_process(tf_step *self, tf_batch *in, tf_batch **out,
             st->global_count++;
             row_number = st->global_count;
         } else {
-            char *key = format_key(in, r, col_indices, n_keys);
+            char *key = build_group_key(in, r, col_indices, n_keys);
             if (!key) { tf_batch_free(ob); free(col_indices); return TF_ERROR; }
 
             if (st->sorted) {

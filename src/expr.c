@@ -19,11 +19,13 @@
 
 #include "internal.h"
 #include "date_utils.h"
+#include "utf8.h"
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <math.h>
+#include <errno.h>
 
 /* ---- AST node types (defined in expr.h) ---- */
 
@@ -36,6 +38,7 @@ typedef struct {
     size_t      pos;
     size_t      len;
     int         depth_error;
+    char        error[160];
 } parser_state;
 
 static void skip_ws(parser_state *p) {
@@ -189,6 +192,42 @@ fail:
     return NULL;
 }
 
+/* Read the magnitude separately so the negative int64 endpoint is legal. */
+static tf_expr *parse_number(parser_state *p, int negative) {
+    size_t start = p->pos;
+    while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
+    int floating = 0;
+    if (p->pos < p->len && p->src[p->pos] == '.') {
+        floating = 1;
+        p->pos++;
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
+    }
+    if (p->pos < p->len && (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
+        floating = 1;
+        p->pos++;
+        if (p->pos < p->len && (p->src[p->pos] == '+' || p->src[p->pos] == '-')) p->pos++;
+        if (p->pos == p->len || !isdigit((unsigned char)p->src[p->pos])) return NULL;
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
+    }
+    char *end;
+    errno = 0;
+    if (floating) {
+        double n = strtod(p->src + start, &end);
+        if (end != p->src + p->pos || !isfinite(n) || (errno == ERANGE && n == 0)) return NULL;
+        tf_expr *e = make_expr(EXPR_LIT_FLOAT);
+        if (e) e->lit_float = negative ? -n : n;
+        return e;
+    }
+    unsigned long long n = strtoull(p->src + start, &end, 10);
+    if (end != p->src + p->pos || errno == ERANGE || n > (uint64_t)INT64_MAX + negative)
+        return NULL;
+    tf_expr *e = make_expr(EXPR_LIT_INT);
+    if (e) e->lit_int = n > INT64_MAX ? INT64_MIN : negative ? -(int64_t)n : (int64_t)n;
+    return e;
+}
+
+static int check_call(parser_state *p, const char *name, tf_expr **args, int n);
+
 static tf_expr *parse_atom(parser_state *p, unsigned depth) {
     if (expr_depth_exceeded(p, depth)) return NULL;
     skip_ws(p);
@@ -208,43 +247,7 @@ static tf_expr *parse_atom(parser_state *p, unsigned depth) {
         return parse_string_literal(p);
     }
 
-    /* Number (but NOT negative — that's handled in parse_unary) */
-    if (isdigit((unsigned char)p->src[p->pos])) {
-        size_t start = p->pos;
-        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
-        int is_float = 0;
-        if (p->pos < p->len && p->src[p->pos] == '.') {
-            is_float = 1;
-            p->pos++;
-            while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
-        }
-        /* Also handle e/E notation */
-        if (p->pos < p->len && (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
-            is_float = 1;
-            p->pos++;
-            if (p->pos < p->len && (p->src[p->pos] == '+' || p->src[p->pos] == '-')) p->pos++;
-            while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) p->pos++;
-        }
-
-        size_t numlen = p->pos - start;
-        size_t alloc_len = 0;
-        if (tf_size_add(numlen, 1, &alloc_len) != TF_OK) return NULL;
-        char *numstr = tf_mallocarray_checked(alloc_len, sizeof(char));
-        if (!numstr) return NULL;
-        memcpy(numstr, p->src + start, numlen);
-        numstr[numlen] = '\0';
-
-        tf_expr *e;
-        if (is_float) {
-            e = make_expr(EXPR_LIT_FLOAT);
-            if (e) e->lit_float = strtod(numstr, NULL);
-        } else {
-            e = make_expr(EXPR_LIT_INT);
-            if (e) e->lit_int = strtoll(numstr, NULL, 10);
-        }
-        free(numstr);
-        return e;
-    }
+    if (isdigit((unsigned char)p->src[p->pos])) return parse_number(p, 0);
 
     /* Identifier: could be col(), function call, or keyword */
     if (isalpha((unsigned char)p->src[p->pos]) || p->src[p->pos] == '_') {
@@ -314,7 +317,7 @@ static tf_expr *parse_atom(parser_state *p, unsigned depth) {
             tf_expr **args = parse_arg_list(p, &n_args, depth + 1);
             if (!args) { free(name); return NULL; }
 
-            tf_expr *e = make_expr(EXPR_FUNC_CALL);
+            tf_expr *e = check_call(p, name, args, n_args) ? make_expr(EXPR_FUNC_CALL) : NULL;
             if (!e) {
                 for (int i = 0; i < n_args; i++) tf_expr_free(args[i]);
                 free(args);
@@ -350,12 +353,14 @@ static tf_expr *parse_unary(parser_state *p, unsigned depth) {
     if (expr_depth_exceeded(p, depth)) return NULL;
     skip_ws(p);
     if (p->pos < p->len && p->src[p->pos] == '-') {
-        /* Check it's not a comparison op like != */
         p->pos++;
+        skip_ws(p);
+        if (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) return parse_number(p, 1);
         tf_expr *child = parse_unary(p, depth + 1);
         if (!child) return NULL;
         /* Optimize: fold literal negation */
         if (child->kind == EXPR_LIT_INT) {
+            if (child->lit_int == INT64_MIN) { tf_expr_free(child); return NULL; }
             child->lit_int = -child->lit_int;
             return child;
         }
@@ -501,7 +506,7 @@ tf_expr *tf_expr_parse(const char *text) {
     parser_state p = { .src = text, .pos = 0, .len = strlen(text), .depth_error = 0 };
     tf_expr *e = parse_expr_d(&p, 0);
     if (!e) {
-        tf_set_last_error(p.depth_error ? "expression: nesting too deep" : "expression: invalid syntax");
+        tf_set_last_error(p.error[0] ? p.error : p.depth_error ? "expression: nesting too deep" : "expression: invalid syntax");
         return NULL;
     }
     /* Ensure we consumed all input */
@@ -518,6 +523,7 @@ tf_expr *tf_expr_parse(const char *text) {
 
 void tf_expr_free(tf_expr *e) {
     if (!e) return;
+    tf_arena_free(e->scratch);
     switch (e->kind) {
         case EXPR_LIT_STR: free(e->lit_str); break;
         case EXPR_COL_REF: free(e->col_name); break;
@@ -546,9 +552,7 @@ void tf_expr_free(tf_expr *e) {
 
 /* ---- Evaluator ---- */
 
-/* A runtime value for expression evaluation.
- * String values either point to batch/literal memory (owned=0)
- * or to the scratch buffer (owned=0, in scratch). */
+/* String values borrow from a batch, a literal or the current evaluation. */
 typedef struct {
     enum { VAL_NULL, VAL_INT, VAL_FLOAT, VAL_STR, VAL_BOOL, VAL_DATE, VAL_TIMESTAMP } tag;
     union {
@@ -561,20 +565,31 @@ typedef struct {
     };
 } eval_val;
 
-/* Scratch buffer for string function results.
- * Uses a ring buffer approach: each call gets a slot, wrapping around. */
-#define SCRATCH_SLOTS 8
-#define SCRATCH_SLOT_SIZE 4096
-static _Thread_local char scratch_buf[SCRATCH_SLOTS][SCRATCH_SLOT_SIZE];
-static _Thread_local size_t scratch_idx = 0;
+/* Keep all child results alive until the parent consumes them. The arena
+ * belongs to the compiled root so returned text survives this call. */
+typedef struct {
+    tf_expr *root;
+    int failed;
+} eval_context;
 
-static char *scratch_alloc(void) {
-    char *slot = scratch_buf[scratch_idx % SCRATCH_SLOTS];
-    scratch_idx++;
-    return slot;
+static void *eval_alloc(eval_context *ctx, size_t bytes) {
+    if (ctx->failed) return NULL;
+    if (!ctx->root->scratch) ctx->root->scratch = tf_arena_create(1024);
+    void *result = tf_arena_alloc(ctx->root->scratch, bytes);
+    if (!result) {
+        tf_set_last_error("expression: out of memory");
+        ctx->failed = 1;
+    }
+    return result;
 }
 
-static eval_val eval_node(const tf_expr *e, const tf_batch *batch, size_t row);
+static char *string_alloc(eval_context *ctx, size_t len) {
+    if (tf_check_byte_limit(len, TF_MAX_CELL_BYTES, "expression", "cell") != TF_OK) {
+        ctx->failed = 1;
+        return NULL;
+    }
+    return eval_alloc(ctx, len + 1);
+}
 
 static eval_val val_null(void) { return (eval_val){ .tag = VAL_NULL }; }
 static eval_val val_int(int64_t v) { return (eval_val){ .tag = VAL_INT, .i = v }; }
@@ -584,79 +599,74 @@ static eval_val val_bool(int v) { return (eval_val){ .tag = VAL_BOOL, .b = v }; 
 static eval_val val_date(int32_t v) { return (eval_val){ .tag = VAL_DATE, .date = v }; }
 static eval_val val_timestamp(int64_t v) { return (eval_val){ .tag = VAL_TIMESTAMP, .ts = v }; }
 
-typedef enum {
-    TF_EXPR_TRUNC_YEAR,
-    TF_EXPR_TRUNC_MONTH,
-    TF_EXPR_TRUNC_DAY,
-    TF_EXPR_TRUNC_HOUR,
-    TF_EXPR_TRUNC_MINUTE,
-    TF_EXPR_TRUNC_SECOND,
-} tf_expr_trunc_level;
-
-static int expr_parse_trunc_level(const char *s, tf_expr_trunc_level *level) {
+static int expr_parse_trunc_level(const char *s, tf_trunc_level *level) {
     if (!s || !level) return 0;
     if (strcmp(s, "year") == 0 || strcmp(s, "years") == 0) {
-        *level = TF_EXPR_TRUNC_YEAR; return 1;
+        *level = TF_TRUNC_YEAR; return 1;
     }
     if (strcmp(s, "month") == 0 || strcmp(s, "months") == 0) {
-        *level = TF_EXPR_TRUNC_MONTH; return 1;
+        *level = TF_TRUNC_MONTH; return 1;
     }
     if (strcmp(s, "day") == 0 || strcmp(s, "days") == 0) {
-        *level = TF_EXPR_TRUNC_DAY; return 1;
+        *level = TF_TRUNC_DAY; return 1;
     }
     if (strcmp(s, "hour") == 0 || strcmp(s, "hours") == 0) {
-        *level = TF_EXPR_TRUNC_HOUR; return 1;
+        *level = TF_TRUNC_HOUR; return 1;
     }
     if (strcmp(s, "minute") == 0 || strcmp(s, "minutes") == 0) {
-        *level = TF_EXPR_TRUNC_MINUTE; return 1;
+        *level = TF_TRUNC_MINUTE; return 1;
     }
     if (strcmp(s, "second") == 0 || strcmp(s, "seconds") == 0) {
-        *level = TF_EXPR_TRUNC_SECOND; return 1;
+        *level = TF_TRUNC_SECOND; return 1;
     }
     return 0;
 }
 
-static int parse_temporal_string(const char *s, int *y, int *mo, int *d,
-                                 int *h, int *mi, int *se, int *frac_us,
-                                 int *has_time) {
-    if (!s) return 0;
-    *y = *mo = *d = *h = *mi = *se = *frac_us = 0;
-    *has_time = 0;
+/* A maximum of zero denotes a variadic function. Both native and SQL
+ * compilation go through this parser, including nested function calls. */
+static int check_call(parser_state *p, const char *name, tf_expr **args, int n) {
+    static const struct { const char *name; int min, max; } functions[] = {
+        {"upper",1,1}, {"lower",1,1}, {"initcap",1,1}, {"len",1,1}, {"length",1,1},
+        {"trim",1,1}, {"left",2,2}, {"right",2,2}, {"slice",2,3}, {"substr",2,3},
+        {"pad_left",2,3}, {"pad_right",2,3}, {"lpad",2,3}, {"rpad",2,3},
+        {"concat",1,0}, {"replace",3,3}, {"starts_with",2,2}, {"ends_with",2,2},
+        {"contains",2,2}, {"between",3,3}, {"inrange",3,3},
+        {"year",1,1}, {"month",1,1}, {"day",1,1}, {"hour",1,1}, {"minute",1,1},
+        {"second",1,1}, {"weekday",1,1}, {"epoch",1,1}, {"date_trunc",2,2},
+        {"if",3,3}, {"case_when",2,0}, {"case_match",3,0}, {"coalesce",1,0},
+        {"if_any",0,0}, {"if_all",0,0}, {"nullif",2,2},
+        {"abs",1,1}, {"round",1,1}, {"floor",1,1}, {"ceil",1,1}, {"sign",1,1},
+        {"pow",2,2}, {"sqrt",1,1}, {"log",1,1}, {"exp",1,1}, {"mod",2,2},
+        {"greatest",2,0}, {"least",2,0}, {"min",2,0}, {"max",2,0},
+    };
+    for (size_t i = 0; i < sizeof(functions) / sizeof(functions[0]); i++) {
+        if (strcmp(name, functions[i].name)) continue;
+        if (n < functions[i].min || (functions[i].max && n > functions[i].max)) {
+            snprintf(p->error, sizeof(p->error), "expression: wrong argument count for '%s' (%d)", name, n);
+            return 0;
+        }
+        if (!strcmp(name, "date_trunc")) {
+            tf_trunc_level level;
+            expr_kind unit = args[1]->kind;
+            if ((unit == EXPR_LIT_STR && !expr_parse_trunc_level(args[1]->lit_str, &level)) ||
+                unit == EXPR_LIT_BOOL || unit == EXPR_LIT_INT || unit == EXPR_LIT_FLOAT) {
+                snprintf(p->error, sizeof(p->error), "expression: invalid date_trunc unit");
+                return 0;
+            }
+        }
+        return 1;
+    }
+    snprintf(p->error, sizeof(p->error), "expression: unknown function '%.100s'", name);
+    return 0;
+}
 
-    int n = sscanf(s, "%d-%d-%dT%d:%d:%d", y, mo, d, h, mi, se);
-    if (n >= 6) {
-        *has_time = 1;
-        const char *dot = strchr(s, '.');
-        if (dot) {
-            int frac = 0, digits = 0;
-            dot++;
-            while (digits < 6 && dot[digits] >= '0' && dot[digits] <= '9') {
-                frac = frac * 10 + (dot[digits] - '0');
-                digits++;
-            }
-            while (digits > 0 && digits < 6) { frac *= 10; digits++; }
-            *frac_us = frac;
-        }
-        return 1;
-    }
-    n = sscanf(s, "%d-%d-%d %d:%d:%d", y, mo, d, h, mi, se);
-    if (n >= 6) {
-        *has_time = 1;
-        const char *dot = strchr(s, '.');
-        if (dot) {
-            int frac = 0, digits = 0;
-            dot++;
-            while (digits < 6 && dot[digits] >= '0' && dot[digits] <= '9') {
-                frac = frac * 10 + (dot[digits] - '0');
-                digits++;
-            }
-            while (digits > 0 && digits < 6) { frac *= 10; digits++; }
-            *frac_us = frac;
-        }
-        return 1;
-    }
-    n = sscanf(s, "%d-%d-%d", y, mo, d);
-    return n >= 3;
+static eval_val parse_temporal(const char *s) {
+    int32_t days;
+    int64_t us;
+    size_t len = s ? strlen(s) : 0;
+    if (tf_parse_iso_date(s, len, &days)) return val_date(days);
+    if (tf_parse_iso_timestamp(s, len, &us)) return val_timestamp(us);
+    return val_null();
 }
 
 static int eval_temporal_parts(eval_val v, int *y, int *mo, int *d,
@@ -667,7 +677,8 @@ static int eval_temporal_parts(eval_val v, int *y, int *mo, int *d,
     *date_days = 0;
     *timestamp_us = 0;
     *is_timestamp = 0;
-    *is_string = 0;
+    *is_string = v.tag == VAL_STR;
+    if (*is_string) v = parse_temporal(v.s);
 
     if (v.tag == VAL_DATE) {
         tf_date_to_ymd(v.date, y, mo, d);
@@ -681,47 +692,11 @@ static int eval_temporal_parts(eval_val v, int *y, int *mo, int *d,
         *is_timestamp = 1;
         return 1;
     }
-    if (v.tag == VAL_STR) {
-        int has_time = 0;
-        if (!parse_temporal_string(v.s, y, mo, d, h, mi, se, frac_us, &has_time)) return 0;
-        *date_days = tf_date_from_ymd(*y, *mo, *d);
-        if (has_time) {
-            *timestamp_us = tf_timestamp_from_parts(*y, *mo, *d, *h, *mi, *se, *frac_us);
-            *is_timestamp = 1;
-        }
-        *is_string = 1;
-        return 1;
-    }
     return 0;
 }
 
-static int32_t expr_trunc_date(int32_t days, tf_expr_trunc_level level) {
-    int y, mo, d;
-    tf_date_to_ymd(days, &y, &mo, &d);
-    switch (level) {
-        case TF_EXPR_TRUNC_YEAR:  return tf_date_from_ymd(y, 1, 1);
-        case TF_EXPR_TRUNC_MONTH: return tf_date_from_ymd(y, mo, 1);
-        default:                  return days;
-    }
-}
-
-static int64_t expr_trunc_timestamp(int64_t us, tf_expr_trunc_level level) {
-    int y, mo, d, h, mi, se, frac;
-    tf_timestamp_to_parts(us, &y, &mo, &d, &h, &mi, &se, &frac);
-    switch (level) {
-        case TF_EXPR_TRUNC_YEAR:   return tf_timestamp_from_parts(y, 1, 1, 0, 0, 0, 0);
-        case TF_EXPR_TRUNC_MONTH:  return tf_timestamp_from_parts(y, mo, 1, 0, 0, 0, 0);
-        case TF_EXPR_TRUNC_DAY:    return tf_timestamp_from_parts(y, mo, d, 0, 0, 0, 0);
-        case TF_EXPR_TRUNC_HOUR:   return tf_timestamp_from_parts(y, mo, d, h, 0, 0, 0);
-        case TF_EXPR_TRUNC_MINUTE: return tf_timestamp_from_parts(y, mo, d, h, mi, 0, 0);
-        case TF_EXPR_TRUNC_SECOND: return tf_timestamp_from_parts(y, mo, d, h, mi, se, 0);
-    }
-    return us;
-}
-
 static int64_t timestamp_epoch_seconds(int64_t us) {
-    if (us >= 0) return us / 1000000LL;
-    return -(((-us) + 999999LL) / 1000000LL);
+    return us / 1000000LL - (us % 1000000LL < 0);
 }
 
 /* Convert to double for numeric comparison */
@@ -742,147 +717,108 @@ static int eval_truthy(eval_val v) {
     return v.tag != VAL_NULL;
 }
 
+static eval_val compare_order(int order, cmp_op op) {
+    switch (op) {
+        case CMP_GT: return val_bool(order > 0);
+        case CMP_GE: return val_bool(order >= 0);
+        case CMP_LT: return val_bool(order < 0);
+        case CMP_LE: return val_bool(order <= 0);
+        case CMP_EQ: return val_bool(order == 0);
+        case CMP_NE: return val_bool(order != 0);
+    }
+    return val_null();
+}
+
+/* Never round the integer to double for comparison. Truncation only
+ * needs a fractional tie-breaker when the integer parts match. */
+static int compare_int_float(int64_t i, double f) {
+    if (f >= 0x1p63) return -1;
+    if (f < -0x1p63) return 1;
+    int64_t whole = (int64_t)f;
+    if (i != whole) return i > whole ? 1 : -1;
+    return ((double)whole > f) - ((double)whole < f);
+}
+
 static eval_val eval_cmp(eval_val lv, eval_val rv, cmp_op op) {
-    /* Null comparisons: null != anything is true, null == null is true */
     if (lv.tag == VAL_NULL || rv.tag == VAL_NULL) {
-        int both_null = (lv.tag == VAL_NULL && rv.tag == VAL_NULL);
-        switch (op) {
-            case CMP_EQ: return val_bool(both_null);
-            case CMP_NE: return val_bool(!both_null);
-            default:     return val_bool(0);
-        }
+        if (op == CMP_EQ) return val_bool(lv.tag == rv.tag);
+        if (op == CMP_NE) return val_bool(lv.tag != rv.tag);
+        return val_bool(0);
     }
-
-    /* String comparison */
-    if (lv.tag == VAL_STR && rv.tag == VAL_STR) {
-        int cmp = strcmp(lv.s, rv.s);
-        switch (op) {
-            case CMP_GT: return val_bool(cmp > 0);
-            case CMP_GE: return val_bool(cmp >= 0);
-            case CMP_LT: return val_bool(cmp < 0);
-            case CMP_LE: return val_bool(cmp <= 0);
-            case CMP_EQ: return val_bool(cmp == 0);
-            case CMP_NE: return val_bool(cmp != 0);
-        }
-    }
-
-    /* Boolean comparison */
-    if (lv.tag == VAL_BOOL && rv.tag == VAL_BOOL) {
-        int l = lv.b ? 1 : 0;
-        int r = rv.b ? 1 : 0;
-        switch (op) {
-            case CMP_GT: return val_bool(l > r);
-            case CMP_GE: return val_bool(l >= r);
-            case CMP_LT: return val_bool(l < r);
-            case CMP_LE: return val_bool(l <= r);
-            case CMP_EQ: return val_bool(l == r);
-            case CMP_NE: return val_bool(l != r);
-        }
-    }
-
-    /* Numeric comparison */
+    if (lv.tag == VAL_STR && rv.tag == VAL_STR) return compare_order(strcmp(lv.s, rv.s), op);
+    if (lv.tag == VAL_BOOL && rv.tag == VAL_BOOL) return compare_order(lv.b - rv.b, op);
     if (is_numeric(lv) && is_numeric(rv)) {
-        double l = to_double(lv);
-        double r = to_double(rv);
-        switch (op) {
-            case CMP_GT: return val_bool(l > r);
-            case CMP_GE: return val_bool(l >= r);
-            case CMP_LT: return val_bool(l < r);
-            case CMP_LE: return val_bool(l <= r);
-            case CMP_EQ: return val_bool(l == r);
-            case CMP_NE: return val_bool(l != r);
-        }
+        if (lv.tag == VAL_INT && rv.tag == VAL_INT)
+            return compare_order((lv.i > rv.i) - (lv.i < rv.i), op);
+        if ((lv.tag == VAL_FLOAT && isnan(lv.f)) || (rv.tag == VAL_FLOAT && isnan(rv.f)))
+            return val_bool(op == CMP_NE);
+        if (lv.tag == VAL_INT) return compare_order(compare_int_float(lv.i, rv.f), op);
+        if (rv.tag == VAL_INT) return compare_order(-compare_int_float(rv.i, lv.f), op);
+        return compare_order((lv.f > rv.f) - (lv.f < rv.f), op);
     }
 
     /* Date/timestamp comparison — promote date to timestamp (midnight),
      * and try parsing string literals as dates/timestamps */
     if (lv.tag == VAL_DATE || lv.tag == VAL_TIMESTAMP ||
         rv.tag == VAL_DATE || rv.tag == VAL_TIMESTAMP) {
-        /* Promote VAL_STR to date/timestamp if parseable */
-        for (int side = 0; side < 2; side++) {
-            eval_val *v = (side == 0) ? &lv : &rv;
-            if (v->tag == VAL_STR && v->s) {
-                size_t slen = strlen(v->s);
-                int y, m, d;
-                if (slen == 10 && sscanf(v->s, "%d-%d-%d", &y, &m, &d) == 3) {
-                    *v = val_date(tf_date_from_ymd(y, m, d));
-                } else if (slen >= 19) {
-                    int h = 0, mi2 = 0, s = 0;
-                    if (sscanf(v->s, "%d-%d-%dT%d:%d:%d", &y, &m, &d, &h, &mi2, &s) >= 6 ||
-                        sscanf(v->s, "%d-%d-%d %d:%d:%d", &y, &m, &d, &h, &mi2, &s) >= 6)
-                        *v = val_timestamp(tf_timestamp_from_parts(y, m, d, h, mi2, s, 0));
-                }
-            }
-        }
-        int64_t l, r;
-        if (lv.tag == VAL_DATE) l = (int64_t)lv.date * 86400LL * 1000000LL;
-        else if (lv.tag == VAL_TIMESTAMP) l = lv.ts;
-        else { if (op == CMP_EQ) return val_bool(0); if (op == CMP_NE) return val_bool(1); return val_bool(0); }
-        if (rv.tag == VAL_DATE) r = (int64_t)rv.date * 86400LL * 1000000LL;
-        else if (rv.tag == VAL_TIMESTAMP) r = rv.ts;
-        else { if (op == CMP_EQ) return val_bool(0); if (op == CMP_NE) return val_bool(1); return val_bool(0); }
-        switch (op) {
-            case CMP_GT: return val_bool(l > r);
-            case CMP_GE: return val_bool(l >= r);
-            case CMP_LT: return val_bool(l < r);
-            case CMP_LE: return val_bool(l <= r);
-            case CMP_EQ: return val_bool(l == r);
-            case CMP_NE: return val_bool(l != r);
-        }
+        if (lv.tag == VAL_STR) lv = parse_temporal(lv.s);
+        if (rv.tag == VAL_STR) rv = parse_temporal(rv.s);
+        if ((lv.tag != VAL_DATE && lv.tag != VAL_TIMESTAMP) ||
+            (rv.tag != VAL_DATE && rv.tag != VAL_TIMESTAMP)) return val_bool(op == CMP_NE);
+        int32_t ld = lv.tag == VAL_DATE ? lv.date : tf_timestamp_day(lv.ts);
+        int32_t rd = rv.tag == VAL_DATE ? rv.date : tf_timestamp_day(rv.ts);
+        if (ld != rd) return compare_order(ld > rd ? 1 : -1, op);
+        int64_t l = lv.tag == VAL_DATE ? 0 : lv.ts % TF_DAY_US;
+        int64_t r = rv.tag == VAL_DATE ? 0 : rv.ts % TF_DAY_US;
+        if (l < 0) l += TF_DAY_US;
+        if (r < 0) r += TF_DAY_US;
+        return compare_order((l > r) - (l < r), op);
     }
+    return val_bool(op == CMP_NE);
+}
 
-    /* Mixed types: convert to string and compare */
-    /* For simplicity, treat as not equal for non-EQ/NE ops */
-    if (op == CMP_EQ) return val_bool(0);
-    if (op == CMP_NE) return val_bool(1);
-    return val_bool(0);
+/* Integer overflow follows the same null policy as division by zero. */
+static eval_val integer_arith(int64_t x, int64_t y, expr_kind kind) {
+    if (kind == EXPR_ADD) {
+        if ((y > 0 && x > INT64_MAX - y) || (y < 0 && x < INT64_MIN - y)) return val_null();
+        return val_int(x + y);
+    }
+    if (kind == EXPR_SUB) {
+        if ((y > 0 && x < INT64_MIN + y) || (y < 0 && x > INT64_MAX + y)) return val_null();
+        return val_int(x - y);
+    }
+    if (kind == EXPR_MUL) {
+        if (x > 0 && (y > INT64_MAX / x || y < INT64_MIN / x)) return val_null();
+        if (x < 0 && ((y > 0 && x < INT64_MIN / y) || (y < 0 && y < INT64_MAX / x)))
+            return val_null();
+        return val_int(x * y);
+    }
+    return val_null();
 }
 
 static eval_val eval_arith(eval_val lv, eval_val rv, expr_kind kind) {
-    /* If either is null, result is null */
     if (lv.tag == VAL_NULL || rv.tag == VAL_NULL) return val_null();
-
-    /* Date/timestamp arithmetic */
-    if (lv.tag == VAL_DATE || lv.tag == VAL_TIMESTAMP ||
-        rv.tag == VAL_DATE || rv.tag == VAL_TIMESTAMP) {
-        /* date - date → int (days) */
-        if (lv.tag == VAL_DATE && rv.tag == VAL_DATE && kind == EXPR_SUB)
-            return val_int((int64_t)lv.date - (int64_t)rv.date);
-        /* timestamp - timestamp → int (microseconds) */
-        if (lv.tag == VAL_TIMESTAMP && rv.tag == VAL_TIMESTAMP && kind == EXPR_SUB)
-            return val_int(lv.ts - rv.ts);
-        /* date ± int → date */
-        if (lv.tag == VAL_DATE && rv.tag == VAL_INT) {
-            if (kind == EXPR_ADD) return val_date(lv.date + (int32_t)rv.i);
-            if (kind == EXPR_SUB) return val_date(lv.date - (int32_t)rv.i);
+    if (kind == EXPR_SUB && lv.tag == VAL_DATE && rv.tag == VAL_DATE)
+        return val_int((int64_t)lv.date - rv.date);
+    if (kind == EXPR_SUB && lv.tag == VAL_TIMESTAMP && rv.tag == VAL_TIMESTAMP)
+        return integer_arith(lv.ts, rv.ts, kind);
+    if (kind == EXPR_ADD && lv.tag == VAL_INT && (rv.tag == VAL_DATE || rv.tag == VAL_TIMESTAMP))
+        return eval_arith(rv, lv, kind);
+    if ((kind == EXPR_ADD || kind == EXPR_SUB) && rv.tag == VAL_INT) {
+        if (lv.tag == VAL_DATE) {
+            eval_val days = integer_arith(lv.date, rv.i, kind);
+            if (days.tag == VAL_NULL || days.i < tf_date_from_ymd(0, 1, 1) ||
+                days.i > tf_date_from_ymd(9999, 12, 31)) return val_null();
+            return val_date((int32_t)days.i);
         }
-        /* timestamp ± int → timestamp */
-        if (lv.tag == VAL_TIMESTAMP && rv.tag == VAL_INT) {
-            if (kind == EXPR_ADD) return val_timestamp(lv.ts + rv.i);
-            if (kind == EXPR_SUB) return val_timestamp(lv.ts - rv.i);
+        if (lv.tag == VAL_TIMESTAMP) {
+            eval_val us = integer_arith(lv.ts, rv.i, kind);
+            return us.tag == VAL_NULL ? us : val_timestamp(us.i);
         }
-        /* int + date → date */
-        if (lv.tag == VAL_INT && rv.tag == VAL_DATE && kind == EXPR_ADD)
-            return val_date((int32_t)lv.i + rv.date);
-        /* int + timestamp → timestamp */
-        if (lv.tag == VAL_INT && rv.tag == VAL_TIMESTAMP && kind == EXPR_ADD)
-            return val_timestamp(lv.i + rv.ts);
-        return val_null();
     }
-
-    /* Both must be numeric */
     if (!is_numeric(lv) || !is_numeric(rv)) return val_null();
-
-    /* If both are int and not dividing, stay in int domain */
-    if (lv.tag == VAL_INT && rv.tag == VAL_INT && kind != EXPR_DIV) {
-        int64_t l = lv.i, r = rv.i;
-        switch (kind) {
-            case EXPR_ADD: return val_int(l + r);
-            case EXPR_SUB: return val_int(l - r);
-            case EXPR_MUL: return val_int(l * r);
-            default: break;
-        }
-    }
+    if (lv.tag == VAL_INT && rv.tag == VAL_INT && kind != EXPR_DIV)
+        return integer_arith(lv.i, rv.i, kind);
 
     /* Float domain */
     double l = to_double(lv);
@@ -913,40 +849,53 @@ static const char *val_to_str(eval_val v, char *buf, size_t buf_sz) {
     }
 }
 
-static eval_val eval_func(const char *name, eval_val *args, int n_args) {
-    /* ---- String functions ---- */
+static int index_value(eval_val arg, int64_t *value) {
+    if (arg.tag == VAL_INT) *value = arg.i;
+    else if (arg.tag == VAL_FLOAT && arg.f >= -0x1p63 && arg.f < 0x1p63)
+        *value = (int64_t)arg.f;
+    else return 0;
+    return 1;
+}
 
-    /* upper(s) */
-    if (strcmp(name, "upper") == 0 && n_args == 1) {
+/* Return a byte offset at a Unicode scalar boundary. SIZE_MAX counts the
+ * entire string. No normalization or grapheme segmentation is implied. */
+static size_t utf8_prefix(const char *s, size_t bytes, size_t limit, size_t *count) {
+    size_t off = 0, n = 0;
+    while (off < bytes && n < limit) {
+        size_t width = tf_utf8_scalar_bytes((const uint8_t *)s + off, bytes - off);
+        if (!width) return SIZE_MAX;
+        off += width;
+        n++;
+    }
+    if (count) *count = n;
+    return off;
+}
+
+static eval_val eval_func(eval_context *ctx, const char *name, eval_val *args, int n_args) {
+    if ((!strcmp(name, "upper") || !strcmp(name, "lower") || !strcmp(name, "initcap")) &&
+        n_args == 1) {
         if (args[0].tag == VAL_NULL) return val_null();
         char tmp[64];
         const char *s = val_to_str(args[0], tmp, sizeof(tmp));
-        char *out = scratch_alloc();
-        size_t i;
-        for (i = 0; s[i] && i < SCRATCH_SLOT_SIZE - 1; i++)
-            out[i] = (char)toupper((unsigned char)s[i]);
-        out[i] = '\0';
+        size_t len = strlen(s);
+        char *out = string_alloc(ctx, len);
+        if (!out) return val_null();
+        int upper = !strcmp(name, "upper"), title = !strcmp(name, "initcap");
+        int start = 1;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char ch = (unsigned char)s[i];
+            out[i] = ch >= 128 ? s[i] : (char)(upper || (title && start) ? toupper(ch) : tolower(ch));
+            start = isspace(ch) || ch == '_' || ch == '-';
+        }
+        out[len] = '\0';
         return val_str(out);
     }
-
-    /* lower(s) */
-    if (strcmp(name, "lower") == 0 && n_args == 1) {
-        if (args[0].tag == VAL_NULL) return val_null();
-        char tmp[64];
-        const char *s = val_to_str(args[0], tmp, sizeof(tmp));
-        char *out = scratch_alloc();
-        size_t i;
-        for (i = 0; s[i] && i < SCRATCH_SLOT_SIZE - 1; i++)
-            out[i] = (char)tolower((unsigned char)s[i]);
-        out[i] = '\0';
-        return val_str(out);
-    }
-
-    /* len(s) — returns string length as int */
-    if (strcmp(name, "len") == 0 && n_args == 1) {
-        if (args[0].tag == VAL_NULL) return val_null();
-        if (args[0].tag == VAL_STR) return val_int((int64_t)strlen(args[0].s));
-        return val_null();
+    if (!strcmp(name, "len") && n_args == 1) {
+        if (args[0].tag != VAL_STR) return val_null();
+        size_t count;
+        const char *s = args[0].s;
+        if (utf8_prefix(s, strlen(s), SIZE_MAX, &count) == SIZE_MAX) return val_null();
+        return val_int((int64_t)count);
     }
 
     /* trim(s) */
@@ -957,8 +906,8 @@ static eval_val eval_func(const char *name, eval_val *args, int n_args) {
         while (*s && isspace((unsigned char)*s)) s++;
         size_t len = strlen(s);
         while (len > 0 && isspace((unsigned char)s[len - 1])) len--;
-        char *out = scratch_alloc();
-        if (len >= SCRATCH_SLOT_SIZE) len = SCRATCH_SLOT_SIZE - 1;
+        char *out = string_alloc(ctx, len);
+        if (!out) return val_null();
         memcpy(out, s, len);
         out[len] = '\0';
         return val_str(out);
@@ -989,103 +938,89 @@ static eval_val eval_func(const char *name, eval_val *args, int n_args) {
         return val_bool(strstr(args[0].s, args[1].s) != NULL);
     }
 
-    /* slice(s, start, len) — substring */
-    if (strcmp(name, "slice") == 0 && n_args >= 2) {
-        if (args[0].tag == VAL_NULL) return val_null();
+    if (!strcmp(name, "slice") || !strcmp(name, "left") || !strcmp(name, "right")) {
+        int64_t start = 0, take = -1;
         if (args[0].tag != VAL_STR) return val_null();
-        int64_t start = 0, slice_len = -1;
-        if (args[1].tag == VAL_INT) start = args[1].i;
-        else if (args[1].tag == VAL_FLOAT) start = (int64_t)args[1].f;
-        if (n_args >= 3) {
-            if (args[2].tag == VAL_INT) slice_len = args[2].i;
-            else if (args[2].tag == VAL_FLOAT) slice_len = (int64_t)args[2].f;
+        const char *s = args[0].s;
+        size_t bytes = strlen(s);
+        if (!strcmp(name, "slice")) {
+            if (!index_value(args[1], &start) || (n_args == 3 && !index_value(args[2], &take)))
+                return val_null();
+        } else {
+            if (!index_value(args[1], &take)) return val_null();
+            if (take <= 0) return val_str("");
+            if (!strcmp(name, "right")) start = -take;
         }
-        size_t slen = strlen(args[0].s);
-        if (start < 0) start = (int64_t)slen + start;
-        if (start < 0) start = 0;
-        if ((size_t)start >= slen) return val_str("");
-        size_t avail = slen - (size_t)start;
-        size_t take = (slice_len < 0) ? avail : ((size_t)slice_len < avail ? (size_t)slice_len : avail);
-        char *out = scratch_alloc();
-        if (take >= SCRATCH_SLOT_SIZE) take = SCRATCH_SLOT_SIZE - 1;
-        memcpy(out, args[0].s + start, take);
-        out[take] = '\0';
+        if (start < 0) {
+            size_t count;
+            if (utf8_prefix(s, bytes, SIZE_MAX, &count) == SIZE_MAX) return val_null();
+            start += (int64_t)count;
+            if (start < 0) start = 0;
+        }
+        if ((uint64_t)start >= bytes) return val_str("");
+        size_t offset = utf8_prefix(s, bytes, (size_t)start, NULL);
+        if (offset == SIZE_MAX) return val_null();
+        if (take < 0 || (uint64_t)take >= bytes - offset) return val_str(s + offset);
+        size_t len = utf8_prefix(s + offset, bytes - offset, (size_t)take, NULL);
+        if (len == SIZE_MAX) return val_null();
+        char *out = string_alloc(ctx, len);
+        if (!out) return val_null();
+        memcpy(out, s + offset, len);
+        out[len] = '\0';
         return val_str(out);
     }
 
-    /* concat(a, b, ...) — concatenate strings */
-    if (strcmp(name, "concat") == 0 && n_args >= 1) {
-        char *out = scratch_alloc();
-        size_t pos = 0;
+    if (!strcmp(name, "concat")) {
+        size_t len = 0;
         char tmp[64];
-        for (int i = 0; i < n_args && pos < SCRATCH_SLOT_SIZE - 1; i++) {
+        for (int i = 0; i < n_args; i++) {
             if (args[i].tag == VAL_NULL) continue;
             const char *s = val_to_str(args[i], tmp, sizeof(tmp));
-            size_t sl = strlen(s);
-            if (pos + sl >= SCRATCH_SLOT_SIZE) sl = SCRATCH_SLOT_SIZE - 1 - pos;
-            memcpy(out + pos, s, sl);
-            pos += sl;
+            if (tf_size_add(len, strlen(s), &len) != TF_OK) { ctx->failed = 1; return val_null(); }
+        }
+        char *out = string_alloc(ctx, len);
+        if (!out) return val_null();
+        size_t pos = 0;
+        for (int i = 0; i < n_args; i++) {
+            if (args[i].tag == VAL_NULL) continue;
+            const char *s = val_to_str(args[i], tmp, sizeof(tmp));
+            size_t n = strlen(s);
+            memcpy(out + pos, s, n);
+            pos += n;
         }
         out[pos] = '\0';
         return val_str(out);
     }
 
-    /* pad_left(s, width, char) */
-    if (strcmp(name, "pad_left") == 0 && n_args >= 2) {
-        if (args[0].tag == VAL_NULL) return val_null();
+    if (!strcmp(name, "pad_left") || !strcmp(name, "pad_right")) {
+        int64_t width;
+        if (args[0].tag == VAL_NULL || !index_value(args[1], &width)) return val_null();
         char tmp[64];
         const char *s = val_to_str(args[0], tmp, sizeof(tmp));
-        int64_t width = 0;
-        if (args[1].tag == VAL_INT) width = args[1].i;
-        else if (args[1].tag == VAL_FLOAT) width = (int64_t)args[1].f;
-        char pad_ch = ' ';
-        if (n_args >= 3 && args[2].tag == VAL_STR && args[2].s[0])
-            pad_ch = args[2].s[0];
-        char *out = scratch_alloc();
-        size_t slen = strlen(s);
-        if (width < 0) width = 0;
-        if ((size_t)width >= SCRATCH_SLOT_SIZE) width = SCRATCH_SLOT_SIZE - 1;
-        if (slen >= (size_t)width) {
-            memcpy(out, s, slen < SCRATCH_SLOT_SIZE - 1 ? slen : SCRATCH_SLOT_SIZE - 1);
-            out[slen < SCRATCH_SLOT_SIZE - 1 ? slen : SCRATCH_SLOT_SIZE - 1] = '\0';
-        } else {
-            size_t pad_n = (size_t)width - slen;
-            memset(out, pad_ch, pad_n);
-            memcpy(out + pad_n, s, slen);
-            out[(size_t)width] = '\0';
+        const char *pad = n_args == 3 && args[2].tag == VAL_STR && *args[2].s ? args[2].s : " ";
+        size_t unit = tf_utf8_scalar_bytes((const uint8_t *)pad, strlen(pad));
+        size_t bytes = strlen(s), count;
+        if (!unit || utf8_prefix(s, bytes, SIZE_MAX, &count) == SIZE_MAX) return val_null();
+        if (width <= (int64_t)count) {
+            if (args[0].tag == VAL_STR) return args[0];
+            width = (int64_t)count;
         }
+        if (width > (int64_t)TF_MAX_CELL_BYTES) {
+            tf_set_last_error("expression: padding exceeds maximum cell bytes");
+            ctx->failed = 1;
+            return val_null();
+        }
+        size_t extra = ((size_t)width - count) * unit;
+        char *out = string_alloc(ctx, bytes + extra);
+        if (!out) return val_null();
+        int left = !strcmp(name, "pad_left");
+        memcpy(out + (left ? extra : 0), s, bytes);
+        char *dest = out + (left ? 0 : bytes);
+        for (size_t i = 0; i < extra; i += unit) memcpy(dest + i, pad, unit);
+        out[bytes + extra] = '\0';
         return val_str(out);
     }
 
-    /* pad_right(s, width, char) */
-    if (strcmp(name, "pad_right") == 0 && n_args >= 2) {
-        if (args[0].tag == VAL_NULL) return val_null();
-        char tmp[64];
-        const char *s = val_to_str(args[0], tmp, sizeof(tmp));
-        int64_t width = 0;
-        if (args[1].tag == VAL_INT) width = args[1].i;
-        else if (args[1].tag == VAL_FLOAT) width = (int64_t)args[1].f;
-        char pad_ch = ' ';
-        if (n_args >= 3 && args[2].tag == VAL_STR && args[2].s[0])
-            pad_ch = args[2].s[0];
-        char *out = scratch_alloc();
-        size_t slen = strlen(s);
-        if (width < 0) width = 0;
-        if ((size_t)width >= SCRATCH_SLOT_SIZE) width = SCRATCH_SLOT_SIZE - 1;
-        if (slen >= (size_t)width) {
-            memcpy(out, s, slen < SCRATCH_SLOT_SIZE - 1 ? slen : SCRATCH_SLOT_SIZE - 1);
-            out[slen < SCRATCH_SLOT_SIZE - 1 ? slen : SCRATCH_SLOT_SIZE - 1] = '\0';
-        } else {
-            memcpy(out, s, slen);
-            memset(out + slen, pad_ch, (size_t)width - slen);
-            out[(size_t)width] = '\0';
-        }
-        return val_str(out);
-    }
-
-    /* ---- Conditional functions ---- */
-
-    /* if(cond, then, else) */
     if (strcmp(name, "if") == 0 && n_args == 3) {
         return eval_truthy(args[0]) ? args[1] : args[2];
     }
@@ -1172,7 +1107,7 @@ static eval_val eval_func(const char *name, eval_val *args, int n_args) {
 
     if (strcmp(name, "date_trunc") == 0 && n_args == 2) {
         if (args[0].tag == VAL_NULL || args[1].tag != VAL_STR) return val_null();
-        tf_expr_trunc_level level;
+        tf_trunc_level level;
         if (!expr_parse_trunc_level(args[1].s, &level)) return val_null();
         int y, mo, d, h, mi, se, frac, is_ts, is_str;
         int32_t days;
@@ -1180,14 +1115,16 @@ static eval_val eval_func(const char *name, eval_val *args, int n_args) {
         if (!eval_temporal_parts(args[0], &y, &mo, &d, &h, &mi, &se, &frac,
                                  &days, &us, &is_ts, &is_str)) return val_null();
         (void)y; (void)mo; (void)d; (void)h; (void)mi; (void)se; (void)frac;
-        if (args[0].tag == VAL_DATE) return val_date(expr_trunc_date(days, level));
-        if (args[0].tag == VAL_TIMESTAMP) return val_timestamp(expr_trunc_timestamp(us, level));
+        if (args[0].tag == VAL_DATE) return val_date(tf_trunc_date(days, level));
+        if (is_ts && !tf_trunc_timestamp(us, level, &us)) return val_null();
+        if (args[0].tag == VAL_TIMESTAMP) return val_timestamp(us);
         if (is_str) {
-            char *out = scratch_alloc();
+            char *out = string_alloc(ctx, 63);
+            if (!out) return val_null();
             if (is_ts) {
-                tf_timestamp_format(expr_trunc_timestamp(us, level), out, SCRATCH_SLOT_SIZE);
+                tf_timestamp_format(us, out, 64);
             } else {
-                tf_date_format(expr_trunc_date(days, level), out, SCRATCH_SLOT_SIZE);
+                tf_date_format(tf_trunc_date(days, level), out, 64);
             }
             return val_str(out);
         }
@@ -1197,72 +1134,29 @@ static eval_val eval_func(const char *name, eval_val *args, int n_args) {
 
     /* abs(x) */
     if (strcmp(name, "abs") == 0 && n_args == 1) {
-        if (args[0].tag == VAL_INT) return val_int(args[0].i < 0 ? -args[0].i : args[0].i);
+        if (args[0].tag == VAL_INT)
+            return args[0].i < 0 ? integer_arith(0, args[0].i, EXPR_SUB) : args[0];
         if (args[0].tag == VAL_FLOAT) return val_float(fabs(args[0].f));
         return val_null();
     }
 
-    /* round(x) */
-    if (strcmp(name, "round") == 0 && n_args == 1) {
+    if ((!strcmp(name, "round") || !strcmp(name, "floor") || !strcmp(name, "ceil")) && n_args == 1) {
         if (args[0].tag == VAL_INT) return args[0];
-        if (args[0].tag == VAL_FLOAT) return val_int((int64_t)round(args[0].f));
-        return val_null();
+        if (args[0].tag != VAL_FLOAT) return val_null();
+        double v = !strcmp(name, "round") ? round(args[0].f) :
+                   !strcmp(name, "floor") ? floor(args[0].f) : ceil(args[0].f);
+        return tf_float64_is_int64(v) ? val_int((int64_t)v) : val_null();
     }
 
-    /* floor(x) */
-    if (strcmp(name, "floor") == 0 && n_args == 1) {
-        if (args[0].tag == VAL_INT) return args[0];
-        if (args[0].tag == VAL_FLOAT) return val_int((int64_t)floor(args[0].f));
-        return val_null();
-    }
-
-    /* ceil(x) */
-    if (strcmp(name, "ceil") == 0 && n_args == 1) {
-        if (args[0].tag == VAL_INT) return args[0];
-        if (args[0].tag == VAL_FLOAT) return val_int((int64_t)ceil(args[0].f));
-        return val_null();
-    }
-
-    /* min(a, b, ...) / least(a, b, ...) — variadic minimum */
-    if ((strcmp(name, "min") == 0 || strcmp(name, "least") == 0) && n_args >= 2) {
-        int all_int = 1;
+    if ((!strcmp(name, "min") || !strcmp(name, "least") ||
+         !strcmp(name, "max") || !strcmp(name, "greatest")) && n_args >= 2) {
+        cmp_op op = !strcmp(name, "min") || !strcmp(name, "least") ? CMP_LT : CMP_GT;
+        eval_val best = args[0];
         for (int i = 0; i < n_args; i++) {
             if (!is_numeric(args[i])) return val_null();
-            if (args[i].tag != VAL_INT) all_int = 0;
+            if (eval_cmp(args[i], best, op).b) best = args[i];
         }
-        if (all_int) {
-            int64_t result = args[0].i;
-            for (int i = 1; i < n_args; i++)
-                if (args[i].i < result) result = args[i].i;
-            return val_int(result);
-        }
-        double result = to_double(args[0]);
-        for (int i = 1; i < n_args; i++) {
-            double v = to_double(args[i]);
-            if (v < result) result = v;
-        }
-        return val_float(result);
-    }
-
-    /* max(a, b, ...) / greatest(a, b, ...) — variadic maximum */
-    if ((strcmp(name, "max") == 0 || strcmp(name, "greatest") == 0) && n_args >= 2) {
-        int all_int = 1;
-        for (int i = 0; i < n_args; i++) {
-            if (!is_numeric(args[i])) return val_null();
-            if (args[i].tag != VAL_INT) all_int = 0;
-        }
-        if (all_int) {
-            int64_t result = args[0].i;
-            for (int i = 1; i < n_args; i++)
-                if (args[i].i > result) result = args[i].i;
-            return val_int(result);
-        }
-        double result = to_double(args[0]);
-        for (int i = 1; i < n_args; i++) {
-            double v = to_double(args[i]);
-            if (v > result) result = v;
-        }
-        return val_float(result);
+        return best;
     }
 
     /* sign(x) — returns -1, 0, or 1 */
@@ -1276,67 +1170,7 @@ static eval_val eval_func(const char *name, eval_val *args, int n_args) {
 
     /* nullif(a, b) — returns NULL if a == b, else a */
     if (strcmp(name, "nullif") == 0 && n_args == 2) {
-        if (args[0].tag == VAL_NULL && args[1].tag == VAL_NULL) return val_null();
-        if (args[0].tag == VAL_INT && args[1].tag == VAL_INT)
-            return args[0].i == args[1].i ? val_null() : args[0];
-        if (is_numeric(args[0]) && is_numeric(args[1]))
-            return to_double(args[0]) == to_double(args[1]) ? val_null() : args[0];
-        if (args[0].tag == VAL_STR && args[1].tag == VAL_STR)
-            return strcmp(args[0].s, args[1].s) == 0 ? val_null() : args[0];
-        return args[0];
-    }
-
-    /* initcap(s) — title case */
-    if (strcmp(name, "initcap") == 0 && n_args == 1) {
-        if (args[0].tag == VAL_NULL) return val_null();
-        char tmp[64];
-        const char *s = val_to_str(args[0], tmp, sizeof(tmp));
-        char *out = scratch_alloc();
-        int word_start = 1;
-        size_t i;
-        for (i = 0; s[i] && i < SCRATCH_SLOT_SIZE - 1; i++) {
-            if (isspace((unsigned char)s[i]) || s[i] == '_' || s[i] == '-') {
-                out[i] = s[i];
-                word_start = 1;
-            } else if (word_start) {
-                out[i] = (char)toupper((unsigned char)s[i]);
-                word_start = 0;
-            } else {
-                out[i] = (char)tolower((unsigned char)s[i]);
-            }
-        }
-        out[i] = '\0';
-        return val_str(out);
-    }
-
-    /* left(s, n) — first n characters */
-    if (strcmp(name, "left") == 0 && n_args == 2) {
-        if (args[0].tag == VAL_NULL) return val_null();
-        if (args[0].tag != VAL_STR) return val_null();
-        int64_t n = args[1].tag == VAL_INT ? args[1].i : (int64_t)args[1].f;
-        if (n < 0) n = 0;
-        size_t slen = strlen(args[0].s);
-        size_t take = (size_t)n < slen ? (size_t)n : slen;
-        char *out = scratch_alloc();
-        if (take >= SCRATCH_SLOT_SIZE) take = SCRATCH_SLOT_SIZE - 1;
-        memcpy(out, args[0].s, take);
-        out[take] = '\0';
-        return val_str(out);
-    }
-
-    /* right(s, n) — last n characters */
-    if (strcmp(name, "right") == 0 && n_args == 2) {
-        if (args[0].tag == VAL_NULL) return val_null();
-        if (args[0].tag != VAL_STR) return val_null();
-        int64_t n = args[1].tag == VAL_INT ? args[1].i : (int64_t)args[1].f;
-        if (n < 0) n = 0;
-        size_t slen = strlen(args[0].s);
-        size_t take = (size_t)n < slen ? (size_t)n : slen;
-        char *out = scratch_alloc();
-        if (take >= SCRATCH_SLOT_SIZE) take = SCRATCH_SLOT_SIZE - 1;
-        memcpy(out, args[0].s + slen - take, take);
-        out[take] = '\0';
-        return val_str(out);
+        return eval_cmp(args[0], args[1], CMP_EQ).b ? val_null() : args[0];
     }
 
     /* replace(s, old, new) — string replace */
@@ -1350,27 +1184,22 @@ static eval_val eval_func(const char *name, eval_val *args, int n_args) {
         size_t old_len = strlen(old_s);
         size_t new_len = strlen(new_s);
         if (old_len == 0) return args[0];
-        char *out = scratch_alloc();
-        size_t pos = 0;
-        while (*s && pos < SCRATCH_SLOT_SIZE - 1) {
-            const char *found = strstr(s, old_s);
-            if (!found) {
-                size_t rest = strlen(s);
-                if (pos + rest >= SCRATCH_SLOT_SIZE) rest = SCRATCH_SLOT_SIZE - 1 - pos;
-                memcpy(out + pos, s, rest);
-                pos += rest;
-                break;
-            }
-            size_t before = (size_t)(found - s);
-            if (pos + before >= SCRATCH_SLOT_SIZE) before = SCRATCH_SLOT_SIZE - 1 - pos;
-            memcpy(out + pos, s, before);
-            pos += before;
-            if (pos + new_len >= SCRATCH_SLOT_SIZE) break;
-            memcpy(out + pos, new_s, new_len);
-            pos += new_len;
-            s = found + old_len;
+        size_t len = strlen(s);
+        const char *hit;
+        for (const char *p = s; (hit = strstr(p, old_s)); p = hit + old_len) {
+            if (tf_size_add(len - old_len, new_len, &len) != TF_OK) { ctx->failed = 1; return val_null(); }
         }
-        out[pos] = '\0';
+        char *out = string_alloc(ctx, len);
+        if (!out) return val_null();
+        char *dst = out;
+        while ((hit = strstr(s, old_s))) {
+            size_t before = (size_t)(hit - s);
+            memcpy(dst, s, before);
+            memcpy(dst + before, new_s, new_len);
+            dst += before + new_len;
+            s = hit + old_len;
+        }
+        memcpy(dst, s, strlen(s) + 1);
         return val_str(out);
     }
 
@@ -1407,6 +1236,7 @@ static eval_val eval_func(const char *name, eval_val *args, int n_args) {
         if (!is_numeric(args[0]) || !is_numeric(args[1])) return val_null();
         if (args[0].tag == VAL_INT && args[1].tag == VAL_INT) {
             if (args[1].i == 0) return val_null();
+            if (args[1].i == -1) return val_int(0);
             return val_int(args[0].i % args[1].i);
         }
         double b = to_double(args[1]);
@@ -1418,24 +1248,25 @@ static eval_val eval_func(const char *name, eval_val *args, int n_args) {
 
     /* substr → slice */
     if (strcmp(name, "substr") == 0 && n_args >= 2)
-        return eval_func("slice", args, n_args);
+        return eval_func(ctx, "slice", args, n_args);
 
     /* length → len */
     if (strcmp(name, "length") == 0 && n_args == 1)
-        return eval_func("len", args, n_args);
+        return eval_func(ctx, "len", args, n_args);
 
     /* lpad → pad_left */
     if (strcmp(name, "lpad") == 0 && n_args >= 2)
-        return eval_func("pad_left", args, n_args);
+        return eval_func(ctx, "pad_left", args, n_args);
 
     /* rpad → pad_right */
     if (strcmp(name, "rpad") == 0 && n_args >= 2)
-        return eval_func("pad_right", args, n_args);
+        return eval_func(ctx, "pad_right", args, n_args);
 
     return val_null(); /* unknown function */
 }
 
-static eval_val eval_node(const tf_expr *e, const tf_batch *batch, size_t row) {
+static eval_val eval_node(eval_context *ctx, const tf_expr *e, const tf_batch *batch, size_t row) {
+    if (ctx->failed) return val_null();
     switch (e->kind) {
         case EXPR_LIT_INT:
             return val_int(e->lit_int);
@@ -1460,66 +1291,66 @@ static eval_val eval_node(const tf_expr *e, const tf_batch *batch, size_t row) {
             }
         }
         case EXPR_CMP: {
-            eval_val lv = eval_node(e->cmp.left, batch, row);
-            eval_val rv = eval_node(e->cmp.right, batch, row);
+            eval_val lv = eval_node(ctx, e->cmp.left, batch, row);
+            eval_val rv = eval_node(ctx, e->cmp.right, batch, row);
             return eval_cmp(lv, rv, e->cmp.op);
         }
-        case EXPR_AND: {
-            eval_val lv = eval_node(e->binary.left, batch, row);
-            if (lv.tag == VAL_BOOL && !lv.b) return val_bool(0);
-            eval_val rv = eval_node(e->binary.right, batch, row);
-            return val_bool(lv.tag == VAL_BOOL && lv.b &&
-                            rv.tag == VAL_BOOL && rv.b);
-        }
+        case EXPR_AND:
         case EXPR_OR: {
-            eval_val lv = eval_node(e->binary.left, batch, row);
-            if (lv.tag == VAL_BOOL && lv.b) return val_bool(1);
-            eval_val rv = eval_node(e->binary.right, batch, row);
-            return val_bool((lv.tag == VAL_BOOL && lv.b) ||
-                            (rv.tag == VAL_BOOL && rv.b));
+            int left = eval_truthy(eval_node(ctx, e->binary.left, batch, row));
+            if (left == (e->kind == EXPR_OR)) return val_bool(left);
+            return val_bool(eval_truthy(eval_node(ctx, e->binary.right, batch, row)));
         }
-        case EXPR_NOT: {
-            eval_val cv = eval_node(e->child, batch, row);
-            return val_bool(!(cv.tag == VAL_BOOL && cv.b));
-        }
+        case EXPR_NOT:
+            return val_bool(!eval_truthy(eval_node(ctx, e->child, batch, row)));
         case EXPR_NEG: {
-            eval_val cv = eval_node(e->child, batch, row);
-            if (cv.tag == VAL_INT) return val_int(-cv.i);
+            eval_val cv = eval_node(ctx, e->child, batch, row);
+            if (cv.tag == VAL_INT) return integer_arith(0, cv.i, EXPR_SUB);
             if (cv.tag == VAL_FLOAT) return val_float(-cv.f);
             return val_null();
         }
         case EXPR_ADD: case EXPR_SUB: case EXPR_MUL: case EXPR_DIV: {
-            eval_val lv = eval_node(e->binary.left, batch, row);
-            eval_val rv = eval_node(e->binary.right, batch, row);
+            eval_val lv = eval_node(ctx, e->binary.left, batch, row);
+            eval_val rv = eval_node(ctx, e->binary.right, batch, row);
             return eval_arith(lv, rv, e->kind);
         }
         case EXPR_FUNC_CALL: {
-            /* Evaluate all arguments */
-            eval_val argv[16]; /* max 16 args */
-            int nargs = e->func.n_args;
-            if (nargs > 16) nargs = 16;
-            for (int i = 0; i < nargs; i++)
-                argv[i] = eval_node(e->func.args[i], batch, row);
-            return eval_func(e->func.name, argv, nargs);
+            eval_val local[4];
+            int n = e->func.n_args;
+            eval_val *argv = local;
+            if (n > 4) {
+                size_t bytes;
+                if (tf_size_mul((size_t)n, sizeof(*argv), &bytes) != TF_OK) {
+                    ctx->failed = 1;
+                    return val_null();
+                }
+                argv = eval_alloc(ctx, bytes);
+                if (!argv) return val_null();
+            }
+            for (int i = 0; i < n; i++)
+                argv[i] = eval_node(ctx, e->func.args[i], batch, row);
+            if (ctx->failed) return val_null();
+            return eval_func(ctx, e->func.name, argv, n);
         }
     }
     return val_null();
 }
 
-int tf_expr_eval(const tf_expr *e, const tf_batch *batch, size_t row, bool *result) {
-    eval_val v = eval_node(e, batch, row);
-    if (v.tag == VAL_BOOL) {
-        *result = v.b != 0;
-        return TF_OK;
-    }
-    /* Non-boolean result: treat truthy (non-null, non-zero) */
-    *result = (v.tag != VAL_NULL);
+int tf_expr_eval(tf_expr *e, const tf_batch *batch, size_t row, bool *result) {
+    eval_context ctx = { .root = e };
+    tf_arena_reset(e->scratch);
+    eval_val v = eval_node(&ctx, e, batch, row);
+    if (ctx.failed) return TF_ERROR;
+    *result = eval_truthy(v);
     return TF_OK;
 }
 
-int tf_expr_eval_val(const tf_expr *e, const tf_batch *batch, size_t row,
+int tf_expr_eval_val(tf_expr *e, const tf_batch *batch, size_t row,
                      tf_eval_result *result) {
-    eval_val v = eval_node(e, batch, row);
+    eval_context ctx = { .root = e };
+    tf_arena_reset(e->scratch);
+    eval_val v = eval_node(&ctx, e, batch, row);
+    if (ctx.failed) return TF_ERROR;
     switch (v.tag) {
         case VAL_NULL:
             result->type = TF_TYPE_NULL;

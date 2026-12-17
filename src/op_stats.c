@@ -604,7 +604,7 @@ static int stats_process(tf_step *self, tf_batch *in, tf_batch **out,
                 if (type == TF_TYPE_INT64) {
                     text = decimal_integer(buf + sizeof(buf), integer);
                 } else if (type == TF_TYPE_FLOAT64) {
-                    snprintf(buf, sizeof(buf), "%.17g", val);
+                    snprintf(buf, sizeof(buf), "%.17g", tf_float_key(val));
                     text = buf;
                 } else if (tf_batch_format_cell_as_string(in, r, c, TF_CELL_STRING_NUMERIC_TIME,
                                                           buf, sizeof(buf), &text) != TF_OK) {

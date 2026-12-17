@@ -567,7 +567,7 @@ function createTransformAPI(wasm) {
       }
       var textLengths = null
       if (isText) {
-        textLengths = config.data.map(function(cell, row) {
+        textLengths = Array.from(config.data, function(cell, row) {
           if (row % 4096 === 0) throwIfCancelled(cancelToken)
           if (cell === null) return null
           var length

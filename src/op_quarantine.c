@@ -74,10 +74,10 @@ static int quarantine_process(tf_step *self, tf_batch *in, tf_batch **out,
         st->row_index++;
         st->checked_rows++;
         bool should_quarantine = false;
-        int eval_ok = tf_expr_eval(st->expr, in, r, &should_quarantine) == TF_OK;
-        if (!eval_ok || should_quarantine) {
+        if (tf_expr_eval(st->expr, in, r, &should_quarantine) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
+        if (should_quarantine) {
             st->quarantined_rows++;
-            if (emit_quarantine_record(st, in, r, side, eval_ok ? "predicate_true" : "predicate_error") != TF_OK) {
+            if (emit_quarantine_record(st, in, r, side, "predicate_true") != TF_OK) {
                 tf_batch_free(ob);
                 return TF_ERROR;
             }

@@ -199,13 +199,26 @@ static void sql_quote_str(strbuf *sb, const char *s) {
 /* Function name mapping: tranfi → SQL */
 static const char *map_func_name(const char *name) {
   if (strcmp(name, "len") == 0) return "length";
-  if (strcmp(name, "pad_left") == 0) return "lpad";
-  if (strcmp(name, "pad_right") == 0) return "rpad";
-  if (strcmp(name, "mod") == 0) return NULL; /* special: a % b */
   return name; /* most map directly: upper, lower, abs, round, etc. */
 }
 
+/* Keep epoch seconds integral, including the second before time zero.
+ * Dividing microseconds directly avoids rounding at day boundaries. */
+static const char epoch_begin[] = "list_transform([epoch_us(";
+static const char epoch_end[] = ")], us -> us // 1000000 - if(us % 1000000 < 0, 1, 0))[1]";
+
 static int expr_to_sql(const tf_expr *e, strbuf *sb);
+
+/* A native predicate always returns a boolean. Null is false even
+ * under negation, where SQL three-valued logic would preserve null. */
+static int predicate_to_sql(const tf_expr *e, strbuf *sb) {
+  if (e->kind == EXPR_CMP || e->kind == EXPR_AND || e->kind == EXPR_OR || e->kind == EXPR_NOT)
+    return expr_to_sql(e, sb);
+  sb_append(sb, "coalesce(CAST(");
+  if (expr_to_sql(e, sb) != 0) return -1;
+  sb_append(sb, " AS BOOLEAN), FALSE)");
+  return 0;
+}
 
 static int expr_to_sql(const tf_expr *e, strbuf *sb) {
   if (!e) return -1;
@@ -232,40 +245,38 @@ static int expr_to_sql(const tf_expr *e, strbuf *sb) {
       return 0;
 
     case EXPR_CMP: {
-      sb_append(sb, "(");
+      /* Two missing values compare equal. With a non-null literal only
+       * one side can be missing, so <> is true on a null operand. */
+      int eq = e->cmp.op == CMP_EQ, ne = e->cmp.op == CMP_NE;
+      int nullable_pair = (eq || ne) && e->cmp.left->kind > EXPR_LIT_BOOL &&
+                          e->cmp.right->kind > EXPR_LIT_BOOL;
+      sb_append(sb, nullable_pair ? "(" : "coalesce(");
       if (expr_to_sql(e->cmp.left, sb) != 0) return -1;
       switch (e->cmp.op) {
         case CMP_GT: sb_append(sb, " > ");  break;
         case CMP_GE: sb_append(sb, " >= "); break;
         case CMP_LT: sb_append(sb, " < ");  break;
         case CMP_LE: sb_append(sb, " <= "); break;
-        case CMP_EQ: sb_append(sb, " = ");  break;
-        case CMP_NE: sb_append(sb, " <> "); break;
+        case CMP_EQ: sb_append(sb, nullable_pair ? " IS NOT DISTINCT FROM " : " = "); break;
+        case CMP_NE: sb_append(sb, nullable_pair ? " IS DISTINCT FROM " : " <> "); break;
       }
       if (expr_to_sql(e->cmp.right, sb) != 0) return -1;
-      sb_append(sb, ")");
+      sb_append(sb, nullable_pair ? ")" : ne ? ", TRUE)" : ", FALSE)");
       return 0;
     }
 
     case EXPR_AND:
-      sb_append(sb, "(");
-      if (expr_to_sql(e->binary.left, sb) != 0) return -1;
-      sb_append(sb, " AND ");
-      if (expr_to_sql(e->binary.right, sb) != 0) return -1;
-      sb_append(sb, ")");
-      return 0;
-
     case EXPR_OR:
       sb_append(sb, "(");
-      if (expr_to_sql(e->binary.left, sb) != 0) return -1;
-      sb_append(sb, " OR ");
-      if (expr_to_sql(e->binary.right, sb) != 0) return -1;
+      if (predicate_to_sql(e->binary.left, sb) != 0) return -1;
+      sb_append(sb, e->kind == EXPR_AND ? " AND " : " OR ");
+      if (predicate_to_sql(e->binary.right, sb) != 0) return -1;
       sb_append(sb, ")");
       return 0;
 
     case EXPR_NOT:
       sb_append(sb, "(NOT ");
-      if (expr_to_sql(e->child, sb) != 0) return -1;
+      if (predicate_to_sql(e->child, sb) != 0) return -1;
       sb_append(sb, ")");
       return 0;
 
@@ -302,9 +313,9 @@ static int expr_to_sql(const tf_expr *e, strbuf *sb) {
     case EXPR_DIV:
       sb_append(sb, "(");
       if (expr_to_sql(e->binary.left, sb) != 0) return -1;
-      sb_append(sb, " / ");
+      sb_append(sb, " / nullif(");
       if (expr_to_sql(e->binary.right, sb) != 0) return -1;
-      sb_append(sb, ")");
+      sb_append(sb, ", 0))");
       return 0;
 
     case EXPR_FUNC_CALL: {
@@ -377,7 +388,7 @@ static int expr_to_sql(const tf_expr *e, strbuf *sb) {
         sb_append(sb, "(");
         for (int i = 0; i < n; i++) {
           if (i > 0) sb_append(sb, is_any ? " OR " : " AND ");
-          if (expr_to_sql(e->func.args[i], sb) != 0) return -1;
+          if (predicate_to_sql(e->func.args[i], sb) != 0) return -1;
         }
         sb_append(sb, ")");
         return 0;
@@ -402,21 +413,33 @@ static int expr_to_sql(const tf_expr *e, strbuf *sb) {
            strcmp(name, "weekday") == 0 || strcmp(name, "epoch") == 0) && n == 1) {
         const char *part = name;
         if (strcmp(name, "weekday") == 0) part = "dow";
-        sb_append(sb, "EXTRACT(");
-        sb_append(sb, part);
-        sb_append(sb, " FROM ");
+        int epoch = !strcmp(part, "epoch");
+        if (epoch) sb_append(sb, epoch_begin);
+        else sb_appendf(sb, "EXTRACT(%s FROM ", part);
         if (expr_to_sql(e->func.args[0], sb) != 0) return -1;
-        sb_append(sb, ")");
+        sb_append(sb, epoch ? epoch_end : ")");
         return 0;
       }
 
-      /* Special: date_trunc(value, 'unit') → SQL date_trunc('unit', value) */
-      if (strcmp(name, "date_trunc") == 0 && n == 2 && e->func.args[1]->kind == EXPR_LIT_STR) {
-        sb_append(sb, "date_trunc(");
-        sql_quote_str(sb, e->func.args[1]->lit_str);
-        sb_append(sb, ", ");
-        if (expr_to_sql(e->func.args[0], sb) != 0) return -1;
-        sb_append(sb, ")");
+      if (strcmp(name, "date_trunc") == 0 && n == 2) {
+        /* DuckDB can return a DATE for a timestamp or vice versa depending
+         * on unit and version. Keep nested SQL linear in the expression size. */
+        const tf_expr *value = e->func.args[0], *unit = e->func.args[1];
+        if (value->kind == EXPR_COL_REF) {
+          sb_append(sb, "cast_to_type(date_trunc(");
+          if (expr_to_sql(unit, sb) != 0) return -1;
+          sb_append(sb, ", ");
+          sql_quote_ident(sb, value->col_name);
+          sb_append(sb, "), ");
+          sql_quote_ident(sb, value->col_name);
+          sb_append(sb, ")");
+        } else {
+          sb_append(sb, "list_transform([row(");
+          if (expr_to_sql(value, sb) != 0) return -1;
+          sb_append(sb, ", ");
+          if (expr_to_sql(unit, sb) != 0) return -1;
+          sb_append(sb, ")], v -> cast_to_type(date_trunc(v[2], v[1]), v[1]))[1]");
+        }
         return 0;
       }
 
@@ -430,25 +453,84 @@ static int expr_to_sql(const tf_expr *e, strbuf *sb) {
         return 0;
       }
 
-      /* Special: slice(s, start, len) → substr(s, start+1, len)
-       * tranfi uses 0-based, SQL uses 1-based */
-      if (strcmp(name, "slice") == 0 && n >= 2) {
-        sb_append(sb, "substr(");
+      if (!strcmp(name, "sqrt")) {
+        sb_append(sb, "sqrt(list_transform([");
         if (expr_to_sql(e->func.args[0], sb) != 0) return -1;
-        sb_append(sb, ", (");
-        if (expr_to_sql(e->func.args[1], sb) != 0) return -1;
-        sb_append(sb, ") + 1");
-        if (n >= 3) {
-          sb_append(sb, ", ");
-          if (expr_to_sql(e->func.args[2], sb) != 0) return -1;
+        sb_append(sb, "], x -> if(x >= 0, x, NULL))[1])");
+        return 0;
+      }
+
+      /* Native case conversion changes only ASCII letters. Split initcap
+       * into words and separators so whitespace and punctuation survive. */
+      if (!strcmp(name, "initcap") || !strcmp(name, "upper") || !strcmp(name, "lower")) {
+        const char *lower = "abcdefghijklmnopqrstuvwxyz";
+        const char *upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        int title = !strcmp(name, "initcap"), up = !strcmp(name, "upper");
+        sb_append(sb, title ? "array_to_string(list_transform(regexp_extract_all(CAST(" : "translate(CAST(");
+        if (expr_to_sql(e->func.args[0], sb) != 0) return -1;
+        if (title) {
+          sb_append(sb, " AS VARCHAR), '[^[:space:]_-]+|[[:space:]_-]+'), w -> ");
+          sb_appendf(sb, "translate(left(w, 1), '%s', '%s') || translate(substr(w, 2), '%s', '%s')), '')",
+                     lower, upper, upper, lower);
+        } else {
+          sb_appendf(sb, " AS VARCHAR), '%s', '%s')", up ? lower : upper, up ? upper : lower);
         }
-        sb_append(sb, ")");
+        return 0;
+      }
+
+      if (!strcmp(name, "log")) {
+        sb_append(sb, "ln(nullif(greatest(");
+        if (expr_to_sql(e->func.args[0], sb) != 0) return -1;
+        sb_append(sb, ", 0), 0))");
+        return 0;
+      }
+
+      /* Native extrema propagate nulls. DuckDB least/greatest skip them. */
+      int minimum = !strcmp(name, "min") || !strcmp(name, "least");
+      if (minimum || !strcmp(name, "max") || !strcmp(name, "greatest")) {
+        sb_append(sb, "list_sort([");
+        for (int i = 0; i < n; i++) {
+          if (i) sb_append(sb, ", ");
+          if (expr_to_sql(e->func.args[i], sb) != 0) return -1;
+        }
+        sb_appendf(sb, "], '%s', 'NULLS FIRST')[1]", minimum ? "ASC" : "DESC");
+        return 0;
+      }
+
+      int slice = !strcmp(name, "slice") || !strcmp(name, "substr");
+      int take = !strcmp(name, "left") || !strcmp(name, "right");
+      int lpad = !strcmp(name, "pad_left") || !strcmp(name, "lpad");
+      if (slice || take || lpad || !strcmp(name, "pad_right") || !strcmp(name, "rpad")) {
+        /* Bind the operands once. Repeating child SQL for each length or
+         * boundary check would grow exponentially for nested calls. */
+        sb_append(sb, "list_transform([row(CAST(");
+        if (expr_to_sql(e->func.args[0], sb) != 0) return -1;
+        sb_append(sb, " AS VARCHAR), TRY_CAST(trunc(");
+        if (expr_to_sql(e->func.args[1], sb) != 0) return -1;
+        sb_append(sb, ") AS BIGINT)");
+        if (n == 3) {
+          sb_append(sb, slice ? ", TRY_CAST(trunc(" : ", CAST(");
+          if (expr_to_sql(e->func.args[2], sb) != 0) return -1;
+          sb_append(sb, slice ? ") AS BIGINT)" : " AS VARCHAR)");
+        }
+        sb_append(sb, ")], v -> ");
+        if (slice) {
+          if (n == 3) sb_append(sb, "left(");
+          sb_append(sb, "substr(v[1], if(v[2] < 0 OR v[2] IS NULL, v[2], least(v[2], length(v[1])) + 1))");
+          if (n == 3) sb_append(sb, ", if(v[3] < 0, length(v[1]), v[3]))");
+        } else if (take) {
+          sb_appendf(sb, "%s(v[1], if(v[2] < 0, 0, v[2]))", name);
+        } else {
+          sb_appendf(sb, "if(v[2] <= length(v[1]), v[1], %s(v[1], v[2]::INT, ",
+                     lpad ? "lpad" : "rpad");
+          sb_append(sb, n == 3 ? "coalesce(nullif(left(v[3], 1), ''), ' ')))" : "' '))");
+        }
+        sb_append(sb, ")[1]");
         return 0;
       }
 
       /* General function call with name mapping */
       const char *sql_name = map_func_name(name);
-      if (!sql_name) sql_name = name;
       sb_append(sb, sql_name);
       sb_append(sb, "(");
       for (int i = 0; i < n; i++) {
@@ -795,7 +877,7 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
         sb_append(&ord, desc ? " DESC" : " ASC");
       }
     }
-    sb_appendf(sb, "%s AS (SELECT * FROM %s ORDER BY %s)", cte_name, prev, ord.data);
+    sb_appendf(sb, "%s AS (SELECT * FROM %s ORDER BY %s, ROW_NUMBER() OVER ())", cte_name, prev, ord.data);
     sb_free(&ord);
     return 0;
   }
@@ -817,8 +899,7 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
   /* ---- tail ---- */
   if (strcmp(op, "tail") == 0 || strcmp(op, "slice-tail") == 0) {
     int n = jint(args, "n", 10);
-    sb_appendf(sb, "%s AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER () AS _rn, "
-               "COUNT(*) OVER () AS _total FROM %s) WHERE _rn > _total - %d)",
+    sb_appendf(sb, "%s AS (SELECT * FROM %s QUALIFY ROW_NUMBER() OVER () > COUNT(*) OVER () - %d)",
                cte_name, prev, n);
     return 0;
   }
@@ -834,7 +915,7 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
     strbuf tmp;
     sb_init(&tmp);
     sql_quote_ident(&tmp, column);
-    sb_appendf(sb, "%s AS (SELECT * FROM %s ORDER BY %s %s LIMIT %d)",
+    sb_appendf(sb, "%s AS (SELECT * FROM %s ORDER BY %s %s, ROW_NUMBER() OVER () LIMIT %d)",
                cte_name, prev, tmp.data, desc ? "DESC" : "ASC", n);
     sb_free(&tmp);
     return 0;
@@ -1436,7 +1517,7 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
         strbuf qc;
         sb_init(&qc);
         sql_quote_ident(&qc, c->valuestring);
-        sb_appendf(&rep, "LAST_VALUE(%s IGNORE NULLS) OVER (ORDER BY _rn ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS %s",
+        sb_appendf(&rep, "LAST_VALUE(%s IGNORE NULLS) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS %s",
                    qc.data, qc.data);
         sb_free(&qc);
       }
@@ -1484,14 +1565,14 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
       }
       const char *sql_func = strcmp(func, "any") == 0 ? "BOOL_OR" : "BOOL_AND";
       if (strcmp(nulls, "propagate") == 0) {
-        sb_appendf(sb, "%s AS (SELECT *, CASE WHEN COUNT(*) OVER (ORDER BY _rn ROWS BETWEEN %d PRECEDING AND CURRENT ROW) > COUNT(%s) OVER (ORDER BY _rn ROWS BETWEEN %d PRECEDING AND CURRENT ROW) THEN NULL ELSE %s(%s) OVER (ORDER BY _rn ROWS BETWEEN %d PRECEDING AND CURRENT ROW) END AS %s FROM %s)",
+        sb_appendf(sb, "%s AS (SELECT *, CASE WHEN COUNT(*) OVER (ROWS BETWEEN %d PRECEDING AND CURRENT ROW) > COUNT(%s) OVER (ROWS BETWEEN %d PRECEDING AND CURRENT ROW) THEN NULL ELSE %s(%s) OVER (ROWS BETWEEN %d PRECEDING AND CURRENT ROW) END AS %s FROM %s)",
                    cte_name, preceding, qcol.data, preceding, sql_func, qcol.data, preceding, qres.data, prev);
       } else if (strcmp(nulls, "false") == 0 || strcmp(nulls, "true") == 0) {
         const char *fill = strcmp(nulls, "true") == 0 ? "TRUE" : "FALSE";
-        sb_appendf(sb, "%s AS (SELECT *, %s(COALESCE(%s, %s)) OVER (ORDER BY _rn ROWS BETWEEN %d PRECEDING AND CURRENT ROW) AS %s FROM %s)",
+        sb_appendf(sb, "%s AS (SELECT *, %s(COALESCE(%s, %s)) OVER (ROWS BETWEEN %d PRECEDING AND CURRENT ROW) AS %s FROM %s)",
                    cte_name, sql_func, qcol.data, fill, preceding, qres.data, prev);
       } else {
-        sb_appendf(sb, "%s AS (SELECT *, %s(%s) OVER (ORDER BY _rn ROWS BETWEEN %d PRECEDING AND CURRENT ROW) AS %s FROM %s)",
+        sb_appendf(sb, "%s AS (SELECT *, %s(%s) OVER (ROWS BETWEEN %d PRECEDING AND CURRENT ROW) AS %s FROM %s)",
                    cte_name, sql_func, qcol.data, preceding, qres.data, prev);
       }
       sb_free(&qcol); sb_free(&qres);
@@ -1504,12 +1585,14 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
     else if (strcmp(func, "max") == 0) sql_func = "MAX";
     else if (strcmp(func, "count") == 0) sql_func = "COUNT";
     else if (strcmp(func, "avg") == 0 || strcmp(func, "mean") == 0) sql_func = "AVG";
-    sb_appendf(sb, "%s AS (SELECT * EXCLUDE (__tf_window_nn), "
-                 "CASE WHEN %s IS NULL THEN NULL ELSE %s(%s) OVER "
+    /* Number the current stage, since earlier steps can reorder or project.
+     * Pack the user columns so helper names can never shadow them. */
+    sb_appendf(sb, "%s AS (SELECT __tf_row.*, "
+                 "CASE WHEN __tf_row.%s IS NULL THEN NULL ELSE %s(__tf_row.%s) OVER "
                  "(ORDER BY __tf_window_nn RANGE BETWEEN %d PRECEDING AND CURRENT ROW) END AS %s "
-                 "FROM (SELECT *, COUNT(%s) OVER "
-                 "(ORDER BY _rn ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
-                 "AS __tf_window_nn FROM %s) __tf_window_src)",
+                 "FROM (SELECT struct_pack(*COLUMNS(*)) AS __tf_row, ROW_NUMBER() OVER () AS ord, "
+                 "COUNT(%s) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
+                 "AS __tf_window_nn FROM %s) stage ORDER BY stage.ord)",
                cte_name, qcol.data, sql_func, qcol.data, preceding,
                qres.data, qcol.data, prev);
     sb_free(&qcol); sb_free(&qres);
@@ -1532,7 +1615,7 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
     sql_quote_ident(&qcol, column);
     if (result) sql_quote_ident(&qres, result);
     else sb_appendf(&qres, "\"%s_%s\"", func, column);
-    sb_appendf(sb, "%s AS (SELECT *, %s(%s) OVER (ORDER BY _rn ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS %s FROM %s)",
+    sb_appendf(sb, "%s AS (SELECT *, %s(%s) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS %s FROM %s)",
                cte_name, sql_func, qcol.data, qres.data, prev);
     sb_free(&qcol); sb_free(&qres);
     return 0;
@@ -1564,16 +1647,18 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
         sb_init(&qcol);
         sql_quote_ident(&qcol, item->valuestring);
         if (i > 0) sb_append(&partition, ", ");
-        sb_append(&partition, qcol.data);
+        sb_appendf(&partition, "__tf_row.%s", qcol.data);
         sb_free(&qcol);
       }
     }
 
     if (partition.len > 0) {
-      sb_appendf(sb, "%s AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY _rn) AS %s FROM %s)",
+      sb_appendf(sb, "%s AS (SELECT __tf_row.*, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY stage.ord) AS %s "
+                  "FROM (SELECT struct_pack(*COLUMNS(*)) AS __tf_row, ROW_NUMBER() OVER () AS ord FROM %s) "
+                  "stage ORDER BY stage.ord)",
                  cte_name, partition.data, qres.data, prev);
     } else {
-      sb_appendf(sb, "%s AS (SELECT *, ROW_NUMBER() OVER (ORDER BY _rn) AS %s FROM %s)",
+      sb_appendf(sb, "%s AS (SELECT *, ROW_NUMBER() OVER () AS %s FROM %s)",
                  cte_name, qres.data, prev);
     }
     sb_free(&qres);
@@ -1610,16 +1695,16 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
       sb_init(&qcol);
       sql_quote_ident(&qcol, item->valuestring);
       if (i > 0) sb_append(&change, " OR ");
-      sb_appendf(&change, "%s IS DISTINCT FROM LAG(%s) OVER (ORDER BY _rn)",
+      sb_appendf(&change, "%s IS DISTINCT FROM LAG(%s) OVER ()",
                  qcol.data, qcol.data);
       sb_free(&qcol);
     }
 
-    sb_appendf(sb, "%s AS (SELECT * EXCLUDE (__tf_rleid_changed, __tf_rleid_ord), "
-                   "SUM(__tf_rleid_changed) OVER (ORDER BY __tf_rleid_ord ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS %s "
-                   "FROM (SELECT *, _rn AS __tf_rleid_ord, "
-                   "CASE WHEN ROW_NUMBER() OVER (ORDER BY _rn) = 1 OR %s THEN 1 ELSE 0 END AS __tf_rleid_changed "
-                   "FROM %s) __tf_rleid_src)",
+    sb_appendf(sb, "%s AS (SELECT __tf_row.*, "
+                   "SUM(__tf_rleid_changed) OVER (ORDER BY stage.ord ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS %s "
+                   "FROM (SELECT struct_pack(*COLUMNS(*)) AS __tf_row, ROW_NUMBER() OVER () AS ord, "
+                   "CASE WHEN ROW_NUMBER() OVER () = 1 OR %s THEN 1 ELSE 0 END AS __tf_rleid_changed "
+                   "FROM %s) stage ORDER BY stage.ord)",
                cte_name, qres.data, change.data, prev);
     sb_free(&qres);
     sb_free(&change);
@@ -1647,7 +1732,7 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
     sql_quote_ident(&qcol, column);
     if (result) sql_quote_ident(&qres, result);
     else sb_appendf(&qres, "\"%s_%s\"", column, suffix);
-    sb_appendf(sb, "%s AS (SELECT *, %s(%s, %d) OVER (ORDER BY _rn) AS %s FROM %s)",
+    sb_appendf(sb, "%s AS (SELECT *, %s(%s, %d) OVER () AS %s FROM %s)",
                cte_name, fn, qcol.data, offset, qres.data, prev);
     sb_free(&qcol); sb_free(&qres);
     return 0;
@@ -1668,7 +1753,10 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
     for (int i = 0; i < DT_COUNT; i++) {
       if (!options.parts[i]) continue;
       const char *part = tf_datetime_names[i];
-      sb_appendf(sb, ", EXTRACT(%s FROM CASE WHEN typeof(", part);
+      sb_append(sb, ", ");
+      if (i == DT_EPOCH) sb_append(sb, epoch_begin);
+      else sb_appendf(sb, "EXTRACT(%s FROM ", part);
+      sb_append(sb, "CASE WHEN typeof(");
       sql_quote_ident(sb, column);
       sb_append(sb, ") IN ('VARCHAR','DATE','TIMESTAMP','TIMESTAMP_S','TIMESTAMP_MS','TIMESTAMP_NS',"
                     "'TIMESTAMP WITH TIME ZONE') THEN TRY_CAST(");
@@ -1676,7 +1764,9 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
       sb_append(sb, " AS TIMESTAMP) ELSE ");
       if (options.on_type_error == DATETIME_TYPE_NULL) sb_append(sb, "NULL");
       else sb_append(sb, "error('datetime: input must be string, date, or timestamp')");
-      sb_append(sb, " END) AS ");
+      sb_append(sb, " END");
+      sb_append(sb, i == DT_EPOCH ? epoch_end : ")");
+      sb_append(sb, " AS ");
       sql_quote_joined_ident(sb, column, "_", part);
     }
     sb_appendf(sb, " FROM %s)", prev);
@@ -1689,21 +1779,16 @@ static int emit_cte(strbuf *sb, const char *cte_name, const char *prev,
     const char *trunc = jstr(args, "trunc");
     const char *result = jstr(args, "result");
     if (!column || !trunc) { *error = strdup("date-trunc: missing args"); return -1; }
-    strbuf qcol;
-    sb_init(&qcol);
-    sql_quote_ident(&qcol, column);
-    strbuf qres;
-    sb_init(&qres);
-    int in_place = result == NULL;
-    sql_quote_ident(&qres, result ? result : column);
-    if (in_place) {
-      sb_appendf(sb, "%s AS (SELECT * REPLACE (date_trunc('%s', %s::TIMESTAMP) AS %s) FROM %s)",
-                 cte_name, trunc, qcol.data, qres.data, prev);
-    } else {
-      sb_appendf(sb, "%s AS (SELECT *, date_trunc('%s', %s::TIMESTAMP) AS %s FROM %s)",
-                 cte_name, trunc, qcol.data, qres.data, prev);
-    }
-    sb_free(&qcol); sb_free(&qres);
+    sb_appendf(sb, "%s AS (SELECT *%s", cte_name, result ? ", " : " REPLACE (");
+    sb_append(sb, "cast_to_type(date_trunc(");
+    sql_quote_str(sb, trunc);
+    sb_append(sb, ", ");
+    sql_quote_ident(sb, column);
+    sb_append(sb, "::TIMESTAMP), ");
+    sql_quote_ident(sb, column);
+    sb_append(sb, ") AS ");
+    sql_quote_ident(sb, result ? result : column);
+    sb_appendf(sb, "%s FROM %s)", result ? "" : ")", prev);
     return 0;
   }
 
@@ -1787,22 +1872,6 @@ char *tf_ir_to_sql(const tf_ir_plan *plan, char **error) {
     return sql;
   }
 
-  /* Check if any operator needs row ordering (_rn column) */
-  int needs_rn = 0;
-  for (size_t i = first_transform; i < last_transform; i++) {
-    const char *op = plan->nodes[i].op;
-    if (strcmp(op, "window") == 0 || strcmp(op, "rolling-sum") == 0 ||
-        strcmp(op, "rolling-mean") == 0 || strcmp(op, "rolling-min") == 0 ||
-        strcmp(op, "rolling-max") == 0 || strcmp(op, "rolling-any") == 0 ||
-        strcmp(op, "rolling-all") == 0 || strcmp(op, "step") == 0 ||
-        strcmp(op, "lead") == 0 || strcmp(op, "lag") == 0 ||
-        strcmp(op, "shift") == 0 || strcmp(op, "rowid") == 0 ||
-        strcmp(op, "rleid") == 0 || strcmp(op, "fill-down") == 0) {
-      needs_rn = 1;
-      break;
-    }
-  }
-
   /* Build CTE chain — use two alternating name buffers so prev != current */
   int n_ctes = 0;
   char name_bufs[2][32];
@@ -1810,13 +1879,6 @@ char *tf_ir_to_sql(const tf_ir_plan *plan, char **error) {
   char *err = NULL;
 
   sb_append(&sb, "WITH\n");
-
-  /* If row ordering is needed, inject a _rn column from the source */
-  if (needs_rn) {
-    sb_appendf(&sb, "  _numbered AS (SELECT *, ROW_NUMBER() OVER () AS _rn FROM %s)", input_source);
-    prev = "_numbered";
-    n_ctes++;
-  }
 
   for (size_t i = first_transform; i < last_transform; i++) {
     const tf_ir_node *node = &plan->nodes[i];
@@ -1842,12 +1904,7 @@ char *tf_ir_to_sql(const tf_ir_plan *plan, char **error) {
     n_ctes++;
   }
 
-  /* Final SELECT from last CTE — exclude internal _rn column */
-  if (needs_rn) {
-    sb_appendf(&sb, "\nSELECT * EXCLUDE (_rn) FROM %s", prev);
-  } else {
-    sb_appendf(&sb, "\nSELECT * FROM %s", prev);
-  }
+  sb_appendf(&sb, "\nSELECT * FROM %s", prev);
 
   char *sql = sb_detach(&sb);
   if (!sql && error && !*error) *error = strdup("sql: out of memory");

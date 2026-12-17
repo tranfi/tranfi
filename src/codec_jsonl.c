@@ -95,18 +95,6 @@ static tf_type widen_type(tf_type current, tf_type incoming) {
     return TF_TYPE_STRING;
 }
 
-static size_t jsonl_type_size(tf_type t) {
-    switch (t) {
-        case TF_TYPE_BOOL: return sizeof(uint8_t);
-        case TF_TYPE_INT64: return sizeof(int64_t);
-        case TF_TYPE_FLOAT64: return sizeof(double);
-        case TF_TYPE_STRING: return sizeof(char *);
-        case TF_TYPE_DATE: return sizeof(int32_t);
-        case TF_TYPE_TIMESTAMP: return sizeof(int64_t);
-        default: return 0;
-    }
-}
-
 static void jsonl_free_schema_arrays(char **col_names, tf_type *col_types, size_t n_names) {
     if (col_names) {
         for (size_t i = 0; i < n_names; i++) free(col_names[i]);
@@ -119,16 +107,12 @@ static int jsonl_convert_batch_column(tf_batch *batch, size_t col, tf_type new_t
     if (!batch || col >= batch->n_cols || batch->col_types[col] == new_type) return TF_OK;
 
     tf_type old_type = batch->col_types[col];
-    size_t sz = jsonl_type_size(new_type);
+    if (new_type != TF_TYPE_STRING || old_type == TF_TYPE_NULL)
+        return tf_batch_reconcile_column(batch, col, new_type, 0);
+
+    size_t sz = sizeof(char *);
     void *new_col = NULL;
     uint8_t *new_nulls = NULL;
-    if (sz == 0) {
-        batch->col_types[col] = new_type;
-        batch->columns[col] = NULL;
-        batch->nulls[col] = NULL;
-        return TF_OK;
-    }
-
     size_t column_bytes = 0;
     if (tf_size_mul(sz, batch->capacity, &column_bytes) != TF_OK) return TF_ERROR;
     new_col = tf_arena_alloc(batch->arena, column_bytes);
@@ -140,50 +124,42 @@ static int jsonl_convert_batch_column(tf_batch *batch, size_t col, tf_type new_t
         int was_null = (!batch->nulls[col] || batch->nulls[col][r] != 0);
         if (was_null) continue;
 
-        if (new_type == TF_TYPE_FLOAT64 && old_type == TF_TYPE_INT64) {
-            ((double *)new_col)[r] = (double)((int64_t *)batch->columns[col])[r];
-            new_nulls[r] = 0;
-        } else if (new_type == TF_TYPE_FLOAT64 && old_type == TF_TYPE_FLOAT64) {
-            ((double *)new_col)[r] = ((double *)batch->columns[col])[r];
-            new_nulls[r] = 0;
-        } else if (new_type == TF_TYPE_STRING) {
-            char numbuf[64];
-            const char *s = NULL;
-            switch (old_type) {
-                case TF_TYPE_BOOL:
-                    s = ((uint8_t *)batch->columns[col])[r] ? "true" : "false";
-                    break;
-                case TF_TYPE_INT64:
-                    snprintf(numbuf, sizeof(numbuf), "%lld",
-                             (long long)((int64_t *)batch->columns[col])[r]);
-                    s = numbuf;
-                    break;
-                case TF_TYPE_FLOAT64:
-                    if (tf_format_float64(numbuf, sizeof(numbuf),
-                                          ((double *)batch->columns[col])[r]) != TF_OK)
-                        return TF_ERROR;
-                    s = numbuf;
-                    break;
-                case TF_TYPE_STRING:
-                    s = ((char **)batch->columns[col])[r];
-                    break;
-                default:
-                    s = "";
-                    break;
-            }
-            size_t len = 0, bytes = 0;
-            const char *safe_s = s ? s : "";
-            if (tf_string_length_bounded(safe_s, TF_MAX_CELL_BYTES,
-                                         &len, "jsonl", "cell") != TF_OK ||
-                tf_size_add(len, 1, &bytes) != TF_OK)
-                return TF_ERROR;
-            char *copy = tf_arena_alloc(batch->arena, bytes);
-            if (!copy) return TF_ERROR;
-            memcpy(copy, safe_s, len);
-            copy[len] = '\0';
-            ((char **)new_col)[r] = copy;
-            new_nulls[r] = 0;
+        char numbuf[64];
+        const char *s = NULL;
+        switch (old_type) {
+            case TF_TYPE_BOOL:
+                s = ((uint8_t *)batch->columns[col])[r] ? "true" : "false";
+                break;
+            case TF_TYPE_INT64:
+                snprintf(numbuf, sizeof(numbuf), "%lld",
+                         (long long)((int64_t *)batch->columns[col])[r]);
+                s = numbuf;
+                break;
+            case TF_TYPE_FLOAT64:
+                if (tf_format_float64(numbuf, sizeof(numbuf),
+                                      ((double *)batch->columns[col])[r]) != TF_OK)
+                    return TF_ERROR;
+                s = numbuf;
+                break;
+            case TF_TYPE_STRING:
+                s = ((char **)batch->columns[col])[r];
+                break;
+            default:
+                s = "";
+                break;
         }
+        size_t len = 0, bytes = 0;
+        const char *safe_s = s ? s : "";
+        if (tf_string_length_bounded(safe_s, TF_MAX_CELL_BYTES,
+                                     &len, "jsonl", "cell") != TF_OK ||
+            tf_size_add(len, 1, &bytes) != TF_OK)
+            return TF_ERROR;
+        char *copy = tf_arena_alloc(batch->arena, bytes);
+        if (!copy) return TF_ERROR;
+        memcpy(copy, safe_s, len);
+        copy[len] = '\0';
+        ((char **)new_col)[r] = copy;
+        new_nulls[r] = 0;
     }
 
     batch->col_types[col] = new_type;
@@ -202,7 +178,7 @@ static int jsonl_widen_column(jsonl_decoder_state *st, size_t col, const cJSON *
             for (size_t r = 0; r < st->batch->n_rows; r++) {
                 if (tf_batch_is_null(st->batch, r, col)) continue;
                 int64_t v = tf_batch_get_int64(st->batch, r, col);
-                if (v > 9007199254740991LL || v < -9007199254740991LL) {
+                if (!tf_int64_is_safe(v)) {
                     widened = TF_TYPE_STRING;
                     break;
                 }

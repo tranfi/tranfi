@@ -1444,15 +1444,14 @@ def test_expr_parser_date_functions_chunk_boundaries_match_oracle():
 @settings(max_examples=30, deadline=None)
 def test_expr_parser_invalid_inputs_fail_cleanly(prefix, expr, suffix):
     """Malformed expressions should set fresh, bounded, UTF-8-safe errors."""
-    data = b'x,y,name,city\n1,2,Alice,NY\n'
     messages = []
     for _ in range(3):
         try:
-            tf.pipeline(f'csv | filter "{prefix}{expr}{suffix}" | csv').run(input=data)
+            tf.pipeline(f'csv | filter "{prefix}{expr}{suffix}" | csv')
         except RuntimeError as exc:
             msg = str(exc)
             messages.append(msg)
-            assert msg.startswith("Failed to create pipeline: failed to create 'filter': expression: ")
+            assert msg.startswith("DSL compile failed: filter: expression: ")
             assert len(msg) < 160
             assert '\ufffd' not in msg
         else:

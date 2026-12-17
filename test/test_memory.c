@@ -499,7 +499,7 @@ static void test_bounded_flush_latent_top_stays_small(void) {
     tf_pipeline_free(p);
 }
 
-static void test_top_heap_replacements_compact_string_storage(void) {
+static void test_top_heap_replacements_release_old_strings(void) {
     assert_contract_for_op("csv | top-k 25 score | csv", "top-k",
                            TF_MEM_BOUNDED_STATE, TF_EMIT_ON_FLUSH);
     tf_pipeline *p = create_pipeline_from_dsl("csv | top-k 25 score | csv");
@@ -538,6 +538,44 @@ static void test_top_heap_replacements_compact_string_storage(void) {
     tf_pipeline_free(p);
 }
 
+
+static void test_overwritten_string_keys_stay_bounded(void) {
+    tf_pipeline *p = create_pipeline_from_dsl(
+        "csv batch_size=16 | group-agg k,m v:sum:v sorted=true | "
+        "pivot m v sum categories=a sorted=true | lag k 1 previous | tail 2 | csv");
+    const char *header = "k,m,v\n";
+    assert(tf_pipeline_push(p, (const uint8_t *)header, strlen(header)) == TF_OK);
+    long start_kb = current_rss_kb(), peak_kb = start_kb;
+
+    /* Each stage needs at most two rows. Keeping even one old string per
+     * key would retain over 100 MiB after 54,000 distinct groups. */
+    char key[2049], chunk[34000];
+    memset(key, 'a', sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    for (int first = 0; first < 54000; first += 16) {
+        size_t used = 0;
+        for (int i = first; i < first + 16; i++) {
+            int n = snprintf(chunk + used, sizeof(chunk) - used, "%s%05d,a,1\n", key, i);
+            assert(n > 0 && (size_t)n < sizeof(chunk) - used);
+            used += (size_t)n;
+        }
+        assert(tf_pipeline_push(p, (const uint8_t *)chunk, used) == TF_OK);
+        if (first % 1024 == 0) {
+            update_peak(&peak_kb);
+            assert_rss_delta_bounded(start_kb, peak_kb);
+        }
+    }
+    assert(tf_pipeline_finish(p) == TF_OK);
+    assert(p->rows_in == 54000 && p->rows_out == 2);
+    char out[9000];
+    size_t n = tf_pipeline_pull(p, TF_CHAN_MAIN, (uint8_t *)out, sizeof(out) - 1);
+    out[n] = '\0';
+    assert(strstr(out, "53998,1,") && strstr(out, "53997\n"));
+    assert(strstr(out, "53999,1,") && strstr(out, "53998\n"));
+    update_peak(&peak_kb);
+    assert_rss_delta_bounded(start_kb, peak_kb);
+    tf_pipeline_free(p);
+}
 
 static void test_tail_flush_latent_stays_small(void) {
     assert_contract_for_op("csv | tail 50 | csv", "tail",
@@ -2060,8 +2098,11 @@ int main(void) {
     test_bounded_flush_latent_top_stays_small();
     printf("  bounded flush-latent top stays small         PASS\n");
 
-    test_top_heap_replacements_compact_string_storage();
-    printf("  top-k heap replacements compact strings      PASS\n");
+    test_top_heap_replacements_release_old_strings();
+    printf("  top-k replacements release old strings       PASS\n");
+
+    test_overwritten_string_keys_stay_bounded();
+    printf("  overwritten string keys stay bounded         PASS\n");
 
     test_tail_flush_latent_stays_small();
     printf("  bounded tail stays small                     PASS\n");
@@ -2150,6 +2191,6 @@ int main(void) {
     test_sorted_pivot_declared_categories_streams_current_group();
     printf("  sorted pivot declared categories stream      PASS\n");
 
-    printf("\n35/35 memory regression tests passed\n");
+    printf("\n36/36 memory regression tests passed\n");
     return 0;
 }

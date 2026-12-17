@@ -164,127 +164,6 @@ static int fast_double(const char *s, size_t len, double *out) {
     return 1;
 }
 
-/*
- * Fast date parser: exactly YYYY-MM-DD (10 chars) → int32_t days since epoch.
- * Returns 1 on success, 0 on failure.
- */
-static int fast_date(const char *s, size_t len, int32_t *out) {
-    if (len != 10) return 0;
-    if (s[4] != '-' || s[7] != '-') return 0;
-    /* Parse YYYY */
-    int y = 0;
-    for (int i = 0; i < 4; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        y = y * 10 + (s[i] - '0');
-    }
-    /* Parse MM */
-    int m = 0;
-    for (int i = 5; i < 7; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        m = m * 10 + (s[i] - '0');
-    }
-    /* Parse DD */
-    int d = 0;
-    for (int i = 8; i < 10; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        d = d * 10 + (s[i] - '0');
-    }
-    if (m < 1 || m > 12 || d < 1 || d > 31) return 0;
-    *out = tf_date_from_ymd(y, m, d);
-    return 1;
-}
-
-/*
- * Fast timestamp parser: YYYY-MM-DD[T ]HH:MM:SS[.ffffff][Z|+HH:MM|-HH:MM]
- * Returns 1 on success, 0 on failure.
- */
-static int fast_timestamp(const char *s, size_t len, int64_t *out) {
-    if (len < 19) return 0;
-    if (s[4] != '-' || s[7] != '-') return 0;
-    if (s[10] != 'T' && s[10] != ' ') return 0;
-    if (s[13] != ':' || s[16] != ':') return 0;
-
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
-    /* YYYY */
-    for (int i = 0; i < 4; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        y = y * 10 + (s[i] - '0');
-    }
-    /* MM */
-    for (int i = 5; i < 7; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        mo = mo * 10 + (s[i] - '0');
-    }
-    /* DD */
-    for (int i = 8; i < 10; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        d = d * 10 + (s[i] - '0');
-    }
-    /* HH */
-    for (int i = 11; i < 13; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        h = h * 10 + (s[i] - '0');
-    }
-    /* MM */
-    for (int i = 14; i < 16; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        mi = mi * 10 + (s[i] - '0');
-    }
-    /* SS */
-    for (int i = 17; i < 19; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        se = se * 10 + (s[i] - '0');
-    }
-    if (mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
-    if (h > 23 || mi > 59 || se > 59) return 0;
-
-    /* Optional fractional seconds */
-    int frac_us = 0;
-    size_t pos = 19;
-    if (pos < len && s[pos] == '.') {
-        pos++;
-        int frac_digits = 0;
-        int frac_val = 0;
-        while (pos < len && s[pos] >= '0' && s[pos] <= '9' && frac_digits < 6) {
-            frac_val = frac_val * 10 + (s[pos] - '0');
-            frac_digits++;
-            pos++;
-        }
-        /* Skip remaining digits beyond 6 */
-        while (pos < len && s[pos] >= '0' && s[pos] <= '9') pos++;
-        /* Pad to 6 digits */
-        while (frac_digits < 6) { frac_val *= 10; frac_digits++; }
-        frac_us = frac_val;
-    }
-
-    /* Optional timezone */
-    int64_t tz_offset_us = 0;
-    if (pos < len) {
-        if (s[pos] == 'Z') {
-            pos++;
-        } else if (s[pos] == '+' || s[pos] == '-') {
-            int tz_sign = (s[pos] == '-') ? -1 : 1;
-            pos++;
-            if (pos + 2 > len) return 0;
-            int tz_h = (s[pos] - '0') * 10 + (s[pos + 1] - '0');
-            pos += 2;
-            int tz_m = 0;
-            if (pos < len && s[pos] == ':') {
-                pos++;
-                if (pos + 2 > len) return 0;
-                tz_m = (s[pos] - '0') * 10 + (s[pos + 1] - '0');
-                pos += 2;
-            }
-            tz_offset_us = tz_sign * ((int64_t)tz_h * 3600000000LL + (int64_t)tz_m * 60000000LL);
-        }
-    }
-
-    if (pos != len) return 0;
-
-    *out = tf_timestamp_from_parts(y, mo, d, h, mi, se, frac_us) - tz_offset_us;
-    return 1;
-}
-
 static int ascii_lower_char(int ch) {
     return (ch >= 'A' && ch <= 'Z') ? ch + ('a' - 'A') : ch;
 }
@@ -317,8 +196,8 @@ static tf_type detect_type_slice(const char *s, size_t len) {
     if (fast_bool(s, len, NULL)) return TF_TYPE_BOOL;
     if (fast_int64(s, len, &iv)) return TF_TYPE_INT64;
     if (fast_double(s, len, &fv)) return TF_TYPE_FLOAT64;
-    if (fast_date(s, len, &dv)) return TF_TYPE_DATE;
-    if (fast_timestamp(s, len, &iv)) return TF_TYPE_TIMESTAMP;
+    if (tf_parse_iso_date(s, len, &dv)) return TF_TYPE_DATE;
+    if (tf_parse_iso_timestamp(s, len, &iv)) return TF_TYPE_TIMESTAMP;
     return TF_TYPE_STRING;
 }
 
@@ -1092,7 +971,7 @@ static int add_row_typed(tf_batch *b, const csv_decoder_state *st,
             }
             case TF_TYPE_DATE: {
                 int32_t v;
-                if (fast_date(fields[i].ptr, fields[i].len, &v)) {
+                if (tf_parse_iso_date(fields[i].ptr, fields[i].len, &v)) {
                     if (tf_batch_set_date(b, row, i, v) != TF_OK) return TF_ERROR;
                 } else {
                     if (csv_type_failure(b, row, i, st) != TF_OK) return TF_ERROR;
@@ -1101,12 +980,12 @@ static int add_row_typed(tf_batch *b, const csv_decoder_state *st,
             }
             case TF_TYPE_TIMESTAMP: {
                 int64_t v;
-                if (fast_timestamp(fields[i].ptr, fields[i].len, &v)) {
+                if (tf_parse_iso_timestamp(fields[i].ptr, fields[i].len, &v)) {
                     if (tf_batch_set_timestamp(b, row, i, v) != TF_OK) return TF_ERROR;
                 } else {
                     /* Also try parsing a date-only string as timestamp at midnight */
                     int32_t dv;
-                    if (fast_date(fields[i].ptr, fields[i].len, &dv)) {
+                    if (tf_parse_iso_date(fields[i].ptr, fields[i].len, &dv)) {
                         v = (int64_t)dv * 86400LL * 1000000LL;
                         if (tf_batch_set_timestamp(b, row, i, v) != TF_OK) return TF_ERROR;
                     } else {
@@ -1222,7 +1101,7 @@ static tf_batch *convert_batch_types(csv_decoder_state *st) {
                 }
                 case TF_TYPE_DATE: {
                     int32_t dv;
-                    if (fast_date(val, vlen, &dv)) {
+                    if (tf_parse_iso_date(val, vlen, &dv)) {
                         if (tf_batch_set_date(dst, r, c, dv) != TF_OK) {
                             tf_batch_free(dst);
                             return NULL;
@@ -1237,14 +1116,14 @@ static tf_batch *convert_batch_types(csv_decoder_state *st) {
                 }
                 case TF_TYPE_TIMESTAMP: {
                     int64_t tv;
-                    if (fast_timestamp(val, vlen, &tv)) {
+                    if (tf_parse_iso_timestamp(val, vlen, &tv)) {
                         if (tf_batch_set_timestamp(dst, r, c, tv) != TF_OK) {
                             tf_batch_free(dst);
                             return NULL;
                         }
                     } else {
                         int32_t dv;
-                        if (fast_date(val, vlen, &dv)) {
+                        if (tf_parse_iso_date(val, vlen, &dv)) {
                             tv = (int64_t)dv * 86400LL * 1000000LL;
                             if (tf_batch_set_timestamp(dst, r, c, tv) != TF_OK) {
                                 tf_batch_free(dst);

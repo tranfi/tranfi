@@ -31,6 +31,7 @@ typedef enum {
 
 struct tf_expr {
   expr_kind kind;
+  struct tf_arena *scratch; /* root only, reset before the next row */
   union {
     int64_t lit_int;
     double  lit_float;

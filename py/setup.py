@@ -2,7 +2,14 @@ from pathlib import Path
 import os
 import subprocess
 import sys
-from setuptools import setup, Extension
+from setuptools import Extension, __version__ as setuptools_version, setup
+
+# Older system backends can shadow the build dependencies and emit UNKNOWN-0.0.0.
+if int(setuptools_version.split(".", 1)[0]) < 77:
+    raise SystemExit(
+        f"Tranfi requires setuptools>=77, loaded {setuptools_version}. "
+        "Install in a virtual environment with build isolation enabled."
+    )
 
 here = os.path.dirname(os.path.abspath(__file__))
 csrc = os.path.join(here, 'csrc')

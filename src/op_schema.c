@@ -159,19 +159,6 @@ static int parse_expected_type(const char *s, schema_expected_type *out) {
     return 0;
 }
 
-static const char *type_name(tf_type type) {
-    switch (type) {
-        case TF_TYPE_BOOL: return "bool";
-        case TF_TYPE_INT64: return "int";
-        case TF_TYPE_FLOAT64: return "float";
-        case TF_TYPE_STRING: return "string";
-        case TF_TYPE_DATE: return "date";
-        case TF_TYPE_TIMESTAMP: return "timestamp";
-        case TF_TYPE_NULL: return "null";
-        default: return "unknown";
-    }
-}
-
 static int type_matches(schema_expected_type expected, tf_type actual) {
     switch (expected) {
         case SCHEMA_EXPECT_ANY: return 1;
@@ -862,7 +849,7 @@ static int check_schema_once(schema_state *st, const tf_batch *in, tf_side_chann
             schema_record_failure(st, "type");
             if (handle_schema_level_failure(st, "type", r->column,
                                             r->expected_type_name ? r->expected_type_name : "type",
-                                            type_name(in->col_types[(size_t)r->col_idx]), side) != TF_OK)
+                                            tf_type_name(in->col_types[(size_t)r->col_idx]), side) != TF_OK)
                 return TF_ERROR;
         }
     }
@@ -981,7 +968,7 @@ static int row_rule_ok(schema_state *st, schema_rule *r, const tf_batch *in, siz
             *failed_rule = "regex";
             *failed_column = r->column;
             *expected = "string";
-            snprintf(actual, actual_size, "%s", type_name(in->col_types[col]));
+            snprintf(actual, actual_size, "%s", tf_type_name(in->col_types[col]));
             if (st->action == SCHEMA_FAIL || st->action == SCHEMA_WARN || st->action == SCHEMA_QUARANTINE) {
                 if (emit_failure(st, *failed_rule, r->column, *expected, actual, in, st->row_index, row, side,
                                  st->action == SCHEMA_FAIL || st->action == SCHEMA_QUARANTINE) != TF_OK)

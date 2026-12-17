@@ -134,7 +134,8 @@ typedef struct tf_batch {
     size_t       capacity;   /* allocated row slots per column */
     void       **columns;    /* array of typed column arrays */
     uint8_t    **nulls;      /* null bitmap per column (1 byte per row for simplicity) */
-    tf_arena    *arena;      /* owns all memory for this batch */
+    tf_arena    *arena;
+    bool         reusable;   /* overwritten string cells own individual allocations */
     size_t       schema_name_bytes;
 } tf_batch;
 
@@ -156,6 +157,8 @@ typedef union tf_owned_cell_value {
 } tf_owned_cell_value;
 
 tf_batch *tf_batch_create(size_t n_cols, size_t capacity);
+/* Use for slots overwritten during a stream, e.g. a ring or reservoir. */
+tf_batch *tf_batch_create_reusable(size_t n_cols, size_t capacity);
 TF_WARN_UNUSED int tf_batch_set_schema(tf_batch *b, size_t col, const char *name, tf_type type);
 TF_WARN_UNUSED int tf_batch_ensure_capacity(tf_batch *b, size_t min_rows);
 TF_WARN_UNUSED int tf_batch_expose_row(tf_batch *b, size_t row);
@@ -196,12 +199,38 @@ typedef enum tf_cell_string_format {
     TF_CELL_STRING_NUMERIC_TIME /* round-trip floats, numeric dates/timestamps */
 } tf_cell_string_format;
 
+/* Hash keys must agree with numeric comparisons for both signs of zero. */
+static inline double tf_float_key(double x) {
+    return x == 0.0 ? 0.0 : x;
+}
+
+/* JSONL can emit a null-only batch before observing the first number.
+ * Callers must still skip null cells and check each subsequent batch. */
+static inline int tf_type_numeric_or_null(tf_type type) {
+    return type == TF_TYPE_INT64 || type == TF_TYPE_FLOAT64 || type == TF_TYPE_NULL;
+}
+
+static inline int tf_int64_is_safe(int64_t v) {
+    return v >= -INT64_C(9007199254740991) && v <= INT64_C(9007199254740991);
+}
+
+/* Numeric keys must agree across batch widening. Check the half-open range
+ * before casting, since INT64_MAX rounds up to 2^63 as a double. */
+static inline int tf_float64_is_int64(double x) {
+    return x >= -0x1p63 && x < 0x1p63 && (double)(int64_t)x == x;
+}
+const char *tf_type_name(tf_type type);
+TF_WARN_UNUSED int tf_retained_type_error(const char *column, tf_type old, tf_type incoming, int frozen);
+TF_WARN_UNUSED int tf_batch_reconcile_column(tf_batch *batch, size_t col, tf_type incoming, int frozen);
+TF_WARN_UNUSED int tf_batch_reconcile_schema(tf_batch *batch, const tf_batch *in, int frozen);
 TF_WARN_UNUSED int tf_batch_clone_schema(tf_batch *dst, const tf_batch *src);
 TF_WARN_UNUSED int tf_batch_clone_with_extra_cols(tf_batch *dst, const tf_batch *src,
                                                   const char **names, const tf_type *types,
                                                   size_t n_extra);
 TF_WARN_UNUSED int tf_batch_copy_cell(tf_batch *dst, size_t dst_row, size_t dst_col,
                                       const tf_batch *src, size_t src_row, size_t src_col);
+TF_WARN_UNUSED int tf_batch_copy_retained_cell(tf_batch *dst, size_t dst_row,
+                                               const tf_batch *src, size_t src_row, size_t col);
 TF_WARN_UNUSED int tf_batch_copy_cell_index(tf_batch *dst, size_t dst_row, size_t dst_col,
                                             const tf_batch *src, size_t src_row, int src_col);
 TF_WARN_UNUSED int tf_batch_format_cell_as_string(const tf_batch *src, size_t src_row, size_t src_col,
@@ -557,8 +586,9 @@ tf_encoder *tf_view_encoder_create(const cJSON *args);
 typedef struct tf_expr tf_expr;
 
 tf_expr    *tf_expr_parse(const char *text);
-int         tf_expr_eval(const tf_expr *e, const tf_batch *batch, size_t row, bool *result);
-int         tf_expr_eval_val(const tf_expr *e, const tf_batch *batch, size_t row,
+int         tf_expr_eval(tf_expr *e, const tf_batch *batch, size_t row, bool *result);
+/* String results borrow storage until the next evaluation or expression destruction. */
+int         tf_expr_eval_val(tf_expr *e, const tf_batch *batch, size_t row,
                              tf_eval_result *result);
 void        tf_expr_free(tf_expr *e);
 

@@ -8,6 +8,8 @@
  */
 
 #include "internal.h"
+#include "aggregate.h"
+#include "group_key.h"
 #include "op_options.h"
 #include "spill.h"
 #include "date_utils.h"
@@ -15,7 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <float.h>
 #include <errno.h>
 #include <stdint.h>
 #include <unistd.h>
@@ -28,13 +29,15 @@
 #define PIVOT_MIN_RUN_ROWS 16
 
 typedef struct {
-    double *sums;
-    double *mins;
-    double *maxs;
-    size_t *counts;
-    int    *has_first;
-    double *firsts;
-    size_t  n;
+    double value;
+    double correction;
+    size_t count;
+    int seen; /* FIRST must distinguish a leading null from an absent category. */
+} pivot_cell;
+
+typedef struct {
+    pivot_cell *cells;
+    size_t n;
 } pivot_accum;
 
 typedef struct {
@@ -131,72 +134,77 @@ TF_WARN_UNUSED static int pivot_write_error(tf_side_channels *side, const char *
 }
 
 static int pivot_accum_init(pivot_accum *a, size_t n) {
-    memset(a, 0, sizeof(*a));
-    if (n == 0) return TF_OK;
-
-    double *sums = tf_callocarray_checked(n, sizeof(double));
-    double *mins = tf_mallocarray_checked(n, sizeof(double));
-    double *maxs = tf_mallocarray_checked(n, sizeof(double));
-    size_t *counts = tf_callocarray_checked(n, sizeof(size_t));
-    int *has_first = tf_callocarray_checked(n, sizeof(int));
-    double *firsts = tf_callocarray_checked(n, sizeof(double));
-    if (!sums || !mins || !maxs || !counts || !has_first || !firsts) {
-        free(sums);
-        free(mins);
-        free(maxs);
-        free(counts);
-        free(has_first);
-        free(firsts);
-        return TF_ERROR;
-    }
-
-    a->sums = sums;
-    a->mins = mins;
-    a->maxs = maxs;
-    a->counts = counts;
-    a->has_first = has_first;
-    a->firsts = firsts;
     a->n = n;
-    for (size_t i = 0; i < n; i++) {
-        a->mins[i] = DBL_MAX;
-        a->maxs[i] = -DBL_MAX;
-    }
-    return TF_OK;
+    a->cells = n ? tf_callocarray_checked(n, sizeof(*a->cells)) : NULL;
+    return n && !a->cells ? TF_ERROR : TF_OK;
 }
 
 static void pivot_accum_reset(pivot_accum *a) {
-    if (!a || a->n == 0) return;
-    memset(a->sums, 0, a->n * sizeof(double));
-    memset(a->counts, 0, a->n * sizeof(size_t));
-    memset(a->has_first, 0, a->n * sizeof(int));
-    memset(a->firsts, 0, a->n * sizeof(double));
-    for (size_t i = 0; i < a->n; i++) {
-        a->mins[i] = DBL_MAX;
-        a->maxs[i] = -DBL_MAX;
-    }
+    if (a->n) memset(a->cells, 0, a->n * sizeof(*a->cells));
 }
 
 static void pivot_accum_free(pivot_accum *a) {
-    if (!a) return;
-    free(a->sums);
-    free(a->mins);
-    free(a->maxs);
-    free(a->counts);
-    free(a->has_first);
-    free(a->firsts);
+    free(a->cells);
     memset(a, 0, sizeof(*a));
 }
 
-static void pivot_accum_add(pivot_accum *a, size_t idx, double v) {
-    if (!a || idx >= a->n) return;
-    a->sums[idx] += v;
-    if (v < a->mins[idx]) a->mins[idx] = v;
-    if (v > a->maxs[idx]) a->maxs[idx] = v;
-    a->counts[idx]++;
-    if (!a->has_first[idx]) {
-        a->firsts[idx] = v;
-        a->has_first[idx] = 1;
+/* In-memory and sorted modes read a batch. Spill reads a single owned row. */
+static int pivot_accum_add(const pivot_state *st, pivot_accum *a, size_t idx,
+                           const tf_batch *in, size_t row, const pivot_spill_row *spill) {
+    if (idx >= a->n) return TF_ERROR;
+    pivot_cell *cell = &a->cells[idx];
+    if (st->agg == PIVOT_FIRST && cell->seen) return TF_OK;
+    cell->seen = 1;
+    size_t c = (size_t)st->val_ci;
+    if (in ? tf_batch_is_null(in, row, c) : spill->nulls[c]) return TF_OK;
+    if (st->agg == PIVOT_COUNT) {
+        cell->count++;
+        return TF_OK;
     }
+
+    tf_type type = in ? in->col_types[c] : st->schema_types[c];
+    double v;
+    int64_t integer = 0;
+    switch (type) {
+        case TF_TYPE_INT64:
+            integer = in ? tf_batch_get_int64(in, row, c) : spill->cells[c].i64;
+            v = (double)integer;
+            break;
+        case TF_TYPE_FLOAT64:
+            v = in ? tf_batch_get_float64(in, row, c) : spill->cells[c].f64;
+            break;
+        case TF_TYPE_BOOL:
+            v = in ? tf_batch_get_bool(in, row, c) : spill->cells[c].b;
+            break;
+        case TF_TYPE_DATE:
+            v = in ? tf_batch_get_date(in, row, c) : spill->cells[c].date;
+            break;
+        case TF_TYPE_TIMESTAMP:
+            integer = in ? tf_batch_get_timestamp(in, row, c) : spill->cells[c].i64;
+            v = (double)integer;
+            break;
+        case TF_TYPE_STRING: {
+            const char *text = in ? tf_batch_get_string(in, row, c) : spill->cells[c].str;
+            if (!tf_parse_aggregate_number(text, &v)) {
+                tf_set_last_error("pivot: value column must be numeric");
+                return TF_ERROR;
+            }
+            break;
+        }
+        default: return TF_ERROR;
+    }
+
+    if (st->agg == PIVOT_SUM || st->agg == PIVOT_AVG) {
+        if (type == TF_TYPE_INT64 || type == TF_TYPE_TIMESTAMP)
+            tf_sum_add_integer(&cell->value, &cell->correction, integer);
+        else
+            tf_sum_add(&cell->value, &cell->correction, v);
+    } else if (!cell->count || (st->agg == PIVOT_MIN && v < cell->value) ||
+               (st->agg == PIVOT_MAX && v > cell->value)) {
+        cell->value = v;
+    }
+    cell->count++;
+    return TF_OK;
 }
 
 static int find_unique_name(const pivot_state *st, const char *name) {
@@ -239,81 +247,6 @@ static int unknown_declared_category(pivot_state *st, const char *name, tf_side_
              name ? name : "", st->name_column ? st->name_column : "");
     if (pivot_write_error(side, msg) != TF_OK) return TF_ERROR;
     return TF_ERROR;
-}
-
-static char *build_pivot_key(const tf_batch *b, size_t row,
-                             const int *pt_cols, size_t n_pt) {
-    size_t buf_cap = 256;
-    char *buf = malloc(buf_cap);
-    if (!buf) return NULL;
-    size_t buf_len = 0;
-    for (size_t k = 0; k < n_pt; k++) {
-        int c = pt_cols[k];
-        if (k > 0) buf[buf_len++] = '\x01';
-        char val_buf[64];
-        const char *val = "";
-        size_t val_len = 0;
-        if (tf_batch_is_null(b, row, (size_t)c)) {
-            val = "\\N";
-            val_len = 2;
-        } else {
-            switch (b->col_types[c]) {
-                case TF_TYPE_STRING:
-                    val = tf_batch_get_string(b, row, (size_t)c);
-                    val_len = strlen(val);
-                    break;
-                case TF_TYPE_INT64:
-                    val_len = snprintf(val_buf, sizeof(val_buf), "%lld",
-                                       (long long)tf_batch_get_int64(b, row, (size_t)c));
-                    val = val_buf;
-                    break;
-                case TF_TYPE_FLOAT64:
-                    val_len = snprintf(val_buf, sizeof(val_buf), "%.17g", tf_batch_get_float64(b, row, (size_t)c));
-                    val = val_buf;
-                    break;
-                case TF_TYPE_BOOL:
-                    val = tf_batch_get_bool(b, row, (size_t)c) ? "T" : "F";
-                    val_len = 1;
-                    break;
-                case TF_TYPE_DATE:
-                    val_len = snprintf(val_buf, sizeof(val_buf), "%d", (int)tf_batch_get_date(b, row, (size_t)c));
-                    val = val_buf;
-                    break;
-                case TF_TYPE_TIMESTAMP:
-                    val_len = snprintf(val_buf, sizeof(val_buf), "%lld",
-                                       (long long)tf_batch_get_timestamp(b, row, (size_t)c));
-                    val = val_buf;
-                    break;
-                default:
-                    val = "\\N";
-                    val_len = 2;
-                    break;
-            }
-        }
-        size_t need = 0;
-        if (tf_size_add(buf_len, val_len, &need) != TF_OK ||
-            tf_size_add(need, 2, &need) != TF_OK) {
-            free(buf);
-            return NULL;
-        }
-        if (need >= buf_cap) {
-            size_t new_cap = 0;
-            size_t min_cap = 0;
-            if (tf_size_add(need, 1, &min_cap) != TF_OK ||
-                tf_size_grow_pow2(buf_cap, min_cap, 256, &new_cap) != TF_OK) {
-                free(buf);
-                return NULL;
-            }
-            char *tmp = tf_reallocarray_checked(buf, new_cap, sizeof(char));
-            if (!tmp) { free(buf); return NULL; }
-            buf = tmp;
-            buf_cap = new_cap;
-        }
-        memcpy(buf + buf_len, val, val_len);
-        buf_len += val_len;
-    }
-    buf[buf_len] = '\0';
-    return buf;
 }
 
 static int find_or_add_pivot_group(pivot_map *map, const char *key,
@@ -384,18 +317,6 @@ static void pivot_map_free(pivot_map *map) {
     memset(map, 0, sizeof(*map));
 }
 
-static double get_numeric_value(const tf_batch *b, size_t row, int col) {
-    if (tf_batch_is_null(b, row, (size_t)col)) return 0.0;
-    switch (b->col_types[col]) {
-        case TF_TYPE_INT64:     return (double)tf_batch_get_int64(b, row, (size_t)col);
-        case TF_TYPE_FLOAT64:   return tf_batch_get_float64(b, row, (size_t)col);
-        case TF_TYPE_DATE:      return (double)tf_batch_get_date(b, row, (size_t)col);
-        case TF_TYPE_TIMESTAMP: return (double)tf_batch_get_timestamp(b, row, (size_t)col);
-        case TF_TYPE_BOOL:      return tf_batch_get_bool(b, row, (size_t)col) ? 1.0 : 0.0;
-        default: return 0.0;
-    }
-}
-
 static const char *get_name_str(const tf_batch *b, size_t row, int col, char *buf, size_t buf_sz) {
     if (tf_batch_is_null(b, row, (size_t)col)) return NULL;
     switch (b->col_types[col]) {
@@ -404,7 +325,7 @@ static const char *get_name_str(const tf_batch *b, size_t row, int col, char *bu
             snprintf(buf, buf_sz, "%lld", (long long)tf_batch_get_int64(b, row, (size_t)col));
             return buf;
         case TF_TYPE_FLOAT64:
-            snprintf(buf, buf_sz, "%.17g", tf_batch_get_float64(b, row, (size_t)col));
+            snprintf(buf, buf_sz, "%.17g", tf_float_key(tf_batch_get_float64(b, row, (size_t)col)));
             return buf;
         case TF_TYPE_BOOL:
             return tf_batch_get_bool(b, row, (size_t)col) ? "true" : "false";
@@ -445,22 +366,18 @@ static int pivot_emit_row(const pivot_state *st, tf_batch *ob, size_t out_row,
     }
     for (size_t k = 0; k < st->n_names; k++) {
         size_t oc = n_pt + k;
-        if (a->counts[k] == 0) {
+        const pivot_cell *cell = &a->cells[k];
+        if (st->agg == PIVOT_COUNT) {
+            if (tf_batch_set_int64(ob, out_row, oc, (int64_t)cell->count) != TF_OK) return TF_ERROR;
+            continue;
+        }
+        if (!cell->count) {
             if (tf_batch_set_null(ob, out_row, oc) != TF_OK) return TF_ERROR;
             continue;
         }
-        double v = 0.0;
-        switch (st->agg) {
-            case PIVOT_INVALID: return TF_ERROR;
-            case PIVOT_FIRST: v = a->firsts[k]; break;
-            case PIVOT_SUM:   v = a->sums[k]; break;
-            case PIVOT_COUNT:
-                if (tf_batch_set_int64(ob, out_row, oc, (int64_t)a->counts[k]) != TF_OK) return TF_ERROR;
-                continue;
-            case PIVOT_AVG:   v = a->sums[k] / (double)a->counts[k]; break;
-            case PIVOT_MIN:   v = a->mins[k]; break;
-            case PIVOT_MAX:   v = a->maxs[k]; break;
-        }
+        double v = cell->value;
+        if (st->agg == PIVOT_SUM || st->agg == PIVOT_AVG) v += cell->correction;
+        if (st->agg == PIVOT_AVG) v /= (double)cell->count;
         if (tf_batch_set_float64(ob, out_row, oc, v) != TF_OK) return TF_ERROR;
     }
     if (tf_batch_expose_row(ob, out_row) != TF_OK) return TF_ERROR;
@@ -480,41 +397,6 @@ static int pivot_set_output_schema_from_arrays(const pivot_state *st, tf_batch *
             return TF_ERROR;
     }
     return TF_OK;
-}
-
-static int pivot_key_append(char **buf, size_t *buf_cap, size_t *buf_len,
-                            const char *data, size_t data_len) {
-    size_t need = 0;
-    size_t min_cap = 0;
-    if (tf_size_add(*buf_len, data_len, &need) != TF_OK ||
-        tf_size_add(need, 1, &min_cap) != TF_OK) {
-        return TF_ERROR;
-    }
-    if (min_cap >= *buf_cap) {
-        size_t new_cap = 0;
-        if (tf_size_grow_pow2(*buf_cap, min_cap, 256, &new_cap) != TF_OK) return TF_ERROR;
-        char *tmp = tf_reallocarray_checked(*buf, new_cap, sizeof(char));
-        if (!tmp) return TF_ERROR;
-        *buf = tmp;
-        *buf_cap = new_cap;
-    }
-    memcpy(*buf + *buf_len, data, data_len);
-    *buf_len += data_len;
-    (*buf)[*buf_len] = '\0';
-    return TF_OK;
-}
-
-static int pivot_key_append_cstr(char **buf, size_t *buf_cap, size_t *buf_len,
-                                 const char *s) {
-    return pivot_key_append(buf, buf_cap, buf_len, s, strlen(s));
-}
-
-static int pivot_key_append_size(char **buf, size_t *buf_cap, size_t *buf_len,
-                                 size_t value) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%zu", value);
-    if (n < 0 || (size_t)n >= sizeof(tmp)) return TF_ERROR;
-    return pivot_key_append(buf, buf_cap, buf_len, tmp, (size_t)n);
 }
 
 static int pivot_ensure_ordinals(uint64_t **ord, size_t *cap, size_t need) {
@@ -713,24 +595,11 @@ static const char *pivot_spill_name_str(const pivot_state *st, const pivot_spill
     switch (st->schema_types[c]) {
         case TF_TYPE_STRING: return row->cells[c].str ? row->cells[c].str : "";
         case TF_TYPE_INT64: snprintf(buf, buf_sz, "%lld", (long long)row->cells[c].i64); return buf;
-        case TF_TYPE_FLOAT64: snprintf(buf, buf_sz, "%.17g", row->cells[c].f64); return buf;
+        case TF_TYPE_FLOAT64: snprintf(buf, buf_sz, "%.17g", tf_float_key(row->cells[c].f64)); return buf;
         case TF_TYPE_BOOL: return row->cells[c].b ? "true" : "false";
         case TF_TYPE_DATE: tf_date_format(row->cells[c].date, buf, buf_sz); return buf;
         case TF_TYPE_TIMESTAMP: tf_timestamp_format(row->cells[c].i64, buf, buf_sz); return buf;
         default: return NULL;
-    }
-}
-
-static double pivot_spill_numeric_value(const pivot_state *st, const pivot_spill_row *row) {
-    if (st->val_ci < 0 || row->nulls[(size_t)st->val_ci]) return 0.0;
-    size_t c = (size_t)st->val_ci;
-    switch (st->schema_types[c]) {
-        case TF_TYPE_INT64: return (double)row->cells[c].i64;
-        case TF_TYPE_FLOAT64: return row->cells[c].f64;
-        case TF_TYPE_DATE: return (double)row->cells[c].date;
-        case TF_TYPE_TIMESTAMP: return (double)row->cells[c].i64;
-        case TF_TYPE_BOOL: return row->cells[c].b ? 1.0 : 0.0;
-        default: return 0.0;
     }
 }
 
@@ -898,8 +767,12 @@ static size_t pivot_estimated_spill_row_bytes(const pivot_state *st) {
     return bytes < 64 ? 64 : bytes;
 }
 
-static int pivot_init_spill_schema(pivot_state *st, const tf_batch *in, tf_side_channels *side) {
-    if (st->has_schema) return TF_OK;
+static int pivot_init_spill_schema(pivot_state *st, const tf_batch *in) {
+    if (st->has_schema) {
+        if (tf_batch_reconcile_schema(st->buf, in, st->n_runs != 0) != TF_OK) return TF_ERROR;
+        memcpy(st->schema_types, in->col_types, in->n_cols * sizeof(tf_type));
+        return TF_OK;
+    }
     st->n_schema_cols = in->n_cols;
     st->schema_names = tf_callocarray_checked(in->n_cols ? in->n_cols : 1, sizeof(char *));
     st->schema_types = tf_callocarray_checked(in->n_cols ? in->n_cols : 1, sizeof(tf_type));
@@ -908,19 +781,6 @@ static int pivot_init_spill_schema(pivot_state *st, const tf_batch *in, tf_side_
         st->schema_names[c] = strdup(in->col_names[c] ? in->col_names[c] : "");
         if (!st->schema_names[c]) return TF_ERROR;
         st->schema_types[c] = in->col_types[c];
-    }
-    st->name_ci = tf_batch_col_index(in, st->name_column);
-    st->val_ci = tf_batch_col_index(in, st->value_column);
-    if (st->name_ci < 0 || st->val_ci < 0) {
-        if (pivot_write_error(side, "pivot spill: name_column or value_column not found") != TF_OK)
-            return TF_ERROR;
-        return TF_ERROR;
-    }
-    st->pt_cols = tf_mallocarray_checked(in->n_cols, sizeof(int));
-    if (!st->pt_cols) return TF_ERROR;
-    st->n_pt = 0;
-    for (size_t c = 0; c < in->n_cols; c++) {
-        if ((int)c != st->name_ci && (int)c != st->val_ci) st->pt_cols[st->n_pt++] = (int)c;
     }
     if (st->configured_run_rows > 0) {
         st->run_rows = st->configured_run_rows;
@@ -1064,74 +924,6 @@ static int pivot_best_ordinal_reader(const pivot_state *st) {
     return best;
 }
 
-static char *pivot_build_spill_group_key(const pivot_state *st, const pivot_spill_row *row) {
-    size_t buf_cap = 256;
-    char *buf = malloc(buf_cap);
-    if (!buf) return NULL;
-    size_t buf_len = 0;
-    buf[0] = '\0';
-    for (size_t k = 0; k < st->n_pt; k++) {
-        int ci = st->pt_cols[k];
-        char val_buf[64];
-        const char *val = "";
-        size_t val_len = 0;
-        if (ci < 0 || row->nulls[(size_t)ci]) {
-            if (pivot_key_append_cstr(&buf, &buf_cap, &buf_len, "N|") != TF_OK) { free(buf); return NULL; }
-            continue;
-        }
-        size_t c = (size_t)ci;
-        switch (st->schema_types[c]) {
-            case TF_TYPE_STRING:
-                val = row->cells[c].str ? row->cells[c].str : "";
-                val_len = strlen(val);
-                if (pivot_key_append_cstr(&buf, &buf_cap, &buf_len, "S") != TF_OK ||
-                    pivot_key_append_size(&buf, &buf_cap, &buf_len, val_len) != TF_OK ||
-                    pivot_key_append_cstr(&buf, &buf_cap, &buf_len, ":") != TF_OK ||
-                    pivot_key_append(&buf, &buf_cap, &buf_len, val, val_len) != TF_OK ||
-                    pivot_key_append_cstr(&buf, &buf_cap, &buf_len, "|") != TF_OK) { free(buf); return NULL; }
-                continue;
-            case TF_TYPE_INT64: {
-                int n = snprintf(val_buf, sizeof(val_buf), "%lld", (long long)row->cells[c].i64);
-                if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
-                val = val_buf; val_len = (size_t)n;
-                if (pivot_key_append_cstr(&buf, &buf_cap, &buf_len, "I") != TF_OK) { free(buf); return NULL; }
-                break;
-            }
-            case TF_TYPE_FLOAT64: {
-                int n = snprintf(val_buf, sizeof(val_buf), "%.17g", row->cells[c].f64);
-                if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
-                val = val_buf; val_len = (size_t)n;
-                if (pivot_key_append_cstr(&buf, &buf_cap, &buf_len, "F") != TF_OK) { free(buf); return NULL; }
-                break;
-            }
-            case TF_TYPE_BOOL:
-                val = row->cells[c].b ? "1" : "0"; val_len = 1;
-                if (pivot_key_append_cstr(&buf, &buf_cap, &buf_len, "B") != TF_OK) { free(buf); return NULL; }
-                break;
-            case TF_TYPE_DATE: {
-                int n = snprintf(val_buf, sizeof(val_buf), "%d", (int)row->cells[c].date);
-                if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
-                val = val_buf; val_len = (size_t)n;
-                if (pivot_key_append_cstr(&buf, &buf_cap, &buf_len, "D") != TF_OK) { free(buf); return NULL; }
-                break;
-            }
-            case TF_TYPE_TIMESTAMP: {
-                int n = snprintf(val_buf, sizeof(val_buf), "%lld", (long long)row->cells[c].i64);
-                if (n < 0 || (size_t)n >= sizeof(val_buf)) { free(buf); return NULL; }
-                val = val_buf; val_len = (size_t)n;
-                if (pivot_key_append_cstr(&buf, &buf_cap, &buf_len, "T") != TF_OK) { free(buf); return NULL; }
-                break;
-            }
-            default:
-                if (pivot_key_append_cstr(&buf, &buf_cap, &buf_len, "N|") != TF_OK) { free(buf); return NULL; }
-                continue;
-        }
-        if (pivot_key_append(&buf, &buf_cap, &buf_len, val, val_len) != TF_OK ||
-            pivot_key_append_cstr(&buf, &buf_cap, &buf_len, "|") != TF_OK) { free(buf); return NULL; }
-    }
-    return buf;
-}
-
 static int pivot_copy_spill_pt_values(tf_batch *dst, const pivot_state *st, const pivot_spill_row *row) {
     if (tf_batch_ensure_capacity(dst, 1) != TF_OK) return TF_ERROR;
     for (size_t k = 0; k < st->n_pt; k++) {
@@ -1172,7 +964,7 @@ static int pivot_append_spill_group(pivot_state *st, const tf_batch *pt_batch,
 
 static int pivot_finish_spill_group(pivot_state *st, char **current_key, tf_batch **current_pt,
                                     pivot_accum *accum, uint64_t first_ordinal) {
-    if (!*current_key || !*current_pt) return TF_OK;
+    if (!*current_key) return TF_OK;
     size_t key_bytes_delta = 0;
     size_t new_spill_key_bytes = 0;
     int rc = TF_ERROR;
@@ -1196,9 +988,11 @@ static int pivot_start_spill_group(pivot_state *st, const char *key, const pivot
                                    pivot_accum *accum, uint64_t *first_ordinal) {
     *current_key = strdup(key);
     if (!*current_key) return TF_ERROR;
-    *current_pt = pivot_create_pt_batch(st);
-    if (!*current_pt) return TF_ERROR;
-    if (pivot_copy_spill_pt_values(*current_pt, st, row) != TF_OK) return TF_ERROR;
+    if (st->n_pt) {
+        *current_pt = pivot_create_pt_batch(st);
+        if (!*current_pt) return TF_ERROR;
+        if (pivot_copy_spill_pt_values(*current_pt, st, row) != TF_OK) return TF_ERROR;
+    }
     if (pivot_accum_init(accum, st->n_names) != TF_OK) return TF_ERROR;
     *first_ordinal = row->ordinal;
     return TF_OK;
@@ -1229,7 +1023,8 @@ static int pivot_produce_output_runs(pivot_state *st) {
         int best = pivot_best_key_reader(st);
         if (best < 0) break;
         pivot_run_reader *reader = &st->readers[best];
-        char *key = pivot_build_spill_group_key(st, &reader->row);
+        char *key = build_spill_group_key(st->schema_types, reader->row.cells,
+                                          reader->row.nulls, st->pt_cols, st->n_pt);
         if (!key) goto fail;
         if (!have_group) {
             if (pivot_start_spill_group(st, key, &reader->row, &current_key, &current_pt,
@@ -1242,7 +1037,7 @@ static int pivot_produce_output_runs(pivot_state *st) {
             if (pivot_start_spill_group(st, key, &reader->row, &current_key, &current_pt,
                                         &accum, &first_ordinal) != TF_OK) { free(key); goto fail; }
         } else if (reader->row.ordinal < first_ordinal) {
-            if (pivot_copy_spill_pt_values(current_pt, st, &reader->row) != TF_OK) { free(key); goto fail; }
+            if (current_pt && pivot_copy_spill_pt_values(current_pt, st, &reader->row) != TF_OK) { free(key); goto fail; }
             first_ordinal = reader->row.ordinal;
         }
         free(key);
@@ -1251,7 +1046,8 @@ static int pivot_produce_output_runs(pivot_state *st) {
         const char *name = pivot_spill_name_str(st, &reader->row, nbuf, sizeof(nbuf));
         if (name) {
             int ni = find_unique_name(st, name);
-            if (ni >= 0) pivot_accum_add(&accum, (size_t)ni, pivot_spill_numeric_value(st, &reader->row));
+            if (ni >= 0 && pivot_accum_add(st, &accum, (size_t)ni, NULL, 0, &reader->row) != TF_OK)
+                goto fail;
         }
         int rc = pivot_reader_advance(st, reader, 0);
         if (rc < 0) goto fail;
@@ -1318,7 +1114,7 @@ static int pivot_output_next_batch(pivot_state *st, tf_batch **out) {
 }
 
 static int pivot_process_spill(pivot_state *st, tf_batch *in, tf_side_channels *side) {
-    if (pivot_init_spill_schema(st, in, side) != TF_OK) return TF_ERROR;
+    if (pivot_init_spill_schema(st, in) != TF_OK) return TF_ERROR;
     for (size_t r = 0; r < in->n_rows; r++) {
         if (!tf_batch_is_null(in, r, (size_t)st->name_ci)) {
             char nbuf[64];
@@ -1375,28 +1171,29 @@ static int pivot_resolve_name(pivot_state *st, const char *name,
 
 static int pivot_prepare_sorted(pivot_state *st, const tf_batch *in,
                                 tf_side_channels *side) {
-    if (st->has_schema) return TF_OK;
+    if (st->has_schema) {
+        /* Sorted pivot retains only the pass-through columns of the current group. */
+        for (size_t k = 0; k < st->n_pt; k++) {
+            size_t c = (size_t)st->pt_cols[k];
+            if (c >= in->n_cols || strcmp(st->current_pt->col_names[k], in->col_names[c]) != 0) {
+                tf_set_last_error("pivot: pass-through columns changed while retaining a group");
+                return TF_ERROR;
+            }
+            if (tf_batch_reconcile_column(st->current_pt, k, in->col_types[c], 0) != TF_OK)
+                return TF_ERROR;
+        }
+        return TF_OK;
+    }
     if (!st->categories_declared || st->n_names == 0) {
         if (pivot_write_error(side, "pivot: sorted=true requires declared categories") != TF_OK)
             return TF_ERROR;
         return TF_ERROR;
     }
-    st->name_ci = tf_batch_col_index(in, st->name_column);
-    st->val_ci = tf_batch_col_index(in, st->value_column);
-    if (st->name_ci < 0 || st->val_ci < 0) {
-        if (pivot_write_error(side, "pivot: name_column or value_column not found") != TF_OK)
-            return TF_ERROR;
-        return TF_ERROR;
+    /* With no pass-through columns the entire input is a single group. */
+    if (st->n_pt) {
+        st->current_pt = tf_batch_create_reusable(st->n_pt, 1);
+        if (!st->current_pt) return TF_ERROR;
     }
-    st->pt_cols = tf_mallocarray_checked(in->n_cols, sizeof(int));
-    if (!st->pt_cols) return TF_ERROR;
-    st->n_pt = 0;
-    for (size_t c = 0; c < in->n_cols; c++) {
-        if ((int)c != st->name_ci && (int)c != st->val_ci)
-            st->pt_cols[st->n_pt++] = (int)c;
-    }
-    st->current_pt = tf_batch_create(st->n_pt, 1);
-    if (!st->current_pt) return TF_ERROR;
     for (size_t k = 0; k < st->n_pt; k++) {
         int sc = st->pt_cols[k];
         if (tf_batch_set_schema(st->current_pt, k, in->col_names[sc], in->col_types[sc]) != TF_OK)
@@ -1412,12 +1209,11 @@ static int pivot_start_sorted_group(pivot_state *st, char *key,
     free(st->current_key);
     st->current_key = key;
     pivot_accum_reset(&st->current_accum);
-    st->current_pt->n_rows = 0;
-    if (tf_batch_ensure_capacity(st->current_pt, 1) != TF_OK) return TF_ERROR;
+    if (st->current_pt) st->current_pt->n_rows = 0;
     for (size_t k = 0; k < st->n_pt; k++) {
         if (tf_batch_copy_cell_index(st->current_pt, 0, k, in, row, st->pt_cols[k]) != TF_OK) return TF_ERROR;
     }
-    if (tf_batch_expose_row(st->current_pt, 0) != TF_OK) return TF_ERROR;
+    if (st->current_pt && tf_batch_expose_row(st->current_pt, 0) != TF_OK) return TF_ERROR;
     st->have_current = 1;
     return TF_OK;
 }
@@ -1429,8 +1225,7 @@ static int pivot_add_sorted_row(pivot_state *st, const tf_batch *in, size_t row,
     if (!name) return TF_OK;
     int ni = pivot_resolve_name(st, name, side);
     if (ni < 0) return TF_ERROR;
-    pivot_accum_add(&st->current_accum, (size_t)ni, get_numeric_value(in, row, st->val_ci));
-    return TF_OK;
+    return pivot_accum_add(st, &st->current_accum, (size_t)ni, in, row, NULL);
 }
 
 static int pivot_process_sorted(tf_step *self, tf_batch *in, tf_batch **out,
@@ -1448,7 +1243,7 @@ static int pivot_process_sorted(tf_step *self, tf_batch *in, tf_batch **out,
 
     size_t out_rows = 0;
     for (size_t r = 0; r < in->n_rows; r++) {
-        char *key = build_pivot_key(in, r, st->pt_cols, st->n_pt);
+        char *key = build_group_key(in, r, st->pt_cols, st->n_pt);
         if (!key) { tf_batch_free(ob); return TF_ERROR; }
         if (!st->have_current) {
             if (pivot_start_sorted_group(st, key, in, r) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
@@ -1476,6 +1271,21 @@ static int pivot_process_sorted(tf_step *self, tf_batch *in, tf_batch **out,
 static int pivot_process(tf_step *self, tf_batch *in, tf_batch **out,
                          tf_side_channels *side) {
     pivot_state *st = self->state;
+    if (!st->has_schema) {
+        st->name_ci = tf_batch_col_index(in, st->name_column);
+        st->val_ci = tf_batch_col_index(in, st->value_column);
+        if (st->name_ci < 0 || st->val_ci < 0) {
+            if (pivot_write_error(side, "pivot: name_column or value_column not found") != TF_OK)
+                return TF_ERROR;
+            return TF_ERROR;
+        }
+        st->pt_cols = tf_mallocarray_checked(in->n_cols, sizeof(int));
+        if (!st->pt_cols) return TF_ERROR;
+        for (size_t c = 0; c < in->n_cols; c++) {
+            if ((int)c != st->name_ci && (int)c != st->val_ci)
+                st->pt_cols[st->n_pt++] = (int)c;
+        }
+    }
     if (st->sorted) return pivot_process_sorted(self, in, out, side);
     *out = NULL;
     if (st->use_spill) return pivot_process_spill(st, in, side);
@@ -1488,15 +1298,15 @@ static int pivot_process(tf_step *self, tf_batch *in, tf_batch **out,
                 return TF_ERROR;
         }
         st->has_schema = 1;
-    }
+    } else if (tf_batch_reconcile_schema(st->buf, in, 0) != TF_OK) return TF_ERROR;
 
-    int name_ci = tf_batch_col_index(in, st->name_column);
+    int name_ci = st->name_ci;
     for (size_t r = 0; r < in->n_rows; r++) {
         size_t dst_row = st->buf->n_rows;
         if (tf_batch_copy_row(st->buf, dst_row, in, r) != TF_OK) return TF_ERROR;
         if (tf_batch_expose_row(st->buf, dst_row) != TF_OK) return TF_ERROR;
 
-        if (name_ci >= 0 && !tf_batch_is_null(in, r, (size_t)name_ci)) {
+        if (!tf_batch_is_null(in, r, (size_t)name_ci)) {
             char nbuf[64];
             const char *name = get_name_str(in, r, name_ci, nbuf, sizeof(nbuf));
             if (!name) continue;
@@ -1523,7 +1333,7 @@ static int pivot_flush_sorted(tf_step *self, tf_batch **out, tf_side_channels *s
     st->current_key = NULL;
     st->have_current = 0;
     pivot_accum_reset(&st->current_accum);
-    st->current_pt->n_rows = 0;
+    if (st->current_pt) st->current_pt->n_rows = 0;
     *out = ob;
     return TF_OK;
 }
@@ -1537,38 +1347,31 @@ static int pivot_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
     if (!st->buf || st->buf->n_rows == 0 || st->n_names == 0) return TF_OK;
 
     tf_batch *buf = st->buf;
-    int name_ci = tf_batch_col_index(buf, st->name_column);
-    int val_ci = tf_batch_col_index(buf, st->value_column);
-    if (name_ci < 0 || val_ci < 0) return TF_OK;
-
-    int *pt_cols = tf_mallocarray_checked(buf->n_cols, sizeof(int));
-    if (!pt_cols) return TF_ERROR;
-    size_t n_pt = 0;
-    for (size_t c = 0; c < buf->n_cols; c++) {
-        if ((int)c != name_ci && (int)c != val_ci)
-            pt_cols[n_pt++] = (int)c;
-    }
-
+    int name_ci = st->name_ci;
+    const int *pt_cols = st->pt_cols;
+    size_t n_pt = st->n_pt;
     pivot_map map = {0};
     for (size_t r = 0; r < buf->n_rows; r++) {
-        char *key = build_pivot_key(buf, r, pt_cols, n_pt);
-        if (!key) { free(pt_cols); pivot_map_free(&map); return TF_ERROR; }
+        char *key = build_group_key(buf, r, pt_cols, n_pt);
+        if (!key) { pivot_map_free(&map); return TF_ERROR; }
         int gi = find_or_add_pivot_group(&map, key, st->n_names, r);
         free(key);
-        if (gi < 0) { free(pt_cols); pivot_map_free(&map); return TF_ERROR; }
+        if (gi < 0) { pivot_map_free(&map); return TF_ERROR; }
 
         char nbuf[64];
         const char *name = get_name_str(buf, r, name_ci, nbuf, sizeof(nbuf));
         if (!name) continue;
         int ni = find_unique_name(st, name);
         if (ni < 0) continue;
-        pivot_accum_add(&map.accums[gi], (size_t)ni, get_numeric_value(buf, r, val_ci));
+        if (pivot_accum_add(st, &map.accums[gi], (size_t)ni, buf, r, NULL) != TF_OK) {
+            pivot_map_free(&map);
+            return TF_ERROR;
+        }
     }
 
     tf_batch *ob = tf_batch_create(n_pt + st->n_names, map.count);
-    if (!ob) { free(pt_cols); pivot_map_free(&map); return TF_ERROR; }
+    if (!ob) { pivot_map_free(&map); return TF_ERROR; }
     if (pivot_set_output_schema_from_source(st, ob, buf, pt_cols, n_pt) != TF_OK) {
-        free(pt_cols);
         pivot_map_free(&map);
         tf_batch_free(ob);
         return TF_ERROR;
@@ -1576,7 +1379,6 @@ static int pivot_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
 
     for (size_t g = 0; g < map.count; g++) {
         if (pivot_emit_row(st, ob, g, buf, map.pass_rows[g], pt_cols, n_pt, &map.accums[g]) != TF_OK) {
-            free(pt_cols);
             pivot_map_free(&map);
             tf_batch_free(ob);
             return TF_ERROR;
@@ -1584,7 +1386,6 @@ static int pivot_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
     }
 
     pivot_map_free(&map);
-    free(pt_cols);
     *out = ob;
     return TF_OK;
 }

@@ -55,6 +55,7 @@ static int lead_process(tf_step *self, tf_batch *in, tf_batch **out,
         return TF_ERROR;
     }
 
+    if (st->pending && tf_batch_reconcile_schema(st->pending, in, 0) != TF_OK) return TF_ERROR;
     size_t pend_count = st->pending ? st->pending->n_rows : 0;
     size_t total = pend_count + in->n_rows;
 

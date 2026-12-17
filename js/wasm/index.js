@@ -1,6 +1,7 @@
 
+const { wasmNeedsPolicy } = require('../src/host_paths.js')
 var createTransformAPI = require('./transform.js')
-const { rowsToCsv, csvOptions } = require('../src/engines/duckdb_csv.js')
+const { rowsToCsv, csvOptions, csvView, temporalSql } = require('../src/engines/duckdb_csv.js')
 // DuckDBDataProtocol.BROWSER_FILEREADER in the optional DuckDB-WASM peer.
 const BROWSER_FILEREADER = 2
 
@@ -367,22 +368,6 @@ async function createTranfi() {
     }
   }
 
-  function planUsesHostPaths(planJson) {
-    try {
-      var plan = JSON.parse(planJson)
-      var steps = Array.isArray(plan.steps) ? plan.steps : []
-      return steps.some(function(step) {
-        var args = step && step.args
-        if (!args || typeof args !== 'object') return false
-        return ['file', 'rules_file', 'rulesFile', 'spill_dir', 'spillDir'].some(function(key) {
-          return typeof args[key] === 'string' && args[key].length > 0
-        })
-      })
-    } catch (_) {
-      return false
-    }
-  }
-
   return {
     ...require('./batches.js')(wasm),
     readColumns(input, options) { return require('../src/table.js').readColumns(this, input, options) },
@@ -438,10 +423,10 @@ async function createTranfi() {
     /** Create a native pipeline (push/pull streaming) */
     createPipeline(planJson, options) {
       options = options || {}
+      const needsPolicyCreate = wasmNeedsPolicy(planJson, options)
       var s = allocString(planJson)
       var root = options.workspaceRoot ? allocString(String(options.workspaceRoot)) : { ptr: 0 }
       var hasPolicyCreate = typeof wasm._wasm_pipeline_create_with_policy === 'function'
-      var needsPolicyCreate = options.allowFs || options.allowSpill || options.allowRulesFile || root.ptr || planUsesHostPaths(planJson)
       var handle = -1
       if (hasPolicyCreate) {
         handle = wasm.ccall('wasm_pipeline_create_with_policy', 'number',
@@ -696,6 +681,7 @@ async function createTranfi() {
       const id = globalThis.crypto.getRandomValues(new Uint32Array(4)).join('_')
       const file = `tranfi_${id}.csv`
       const conn = await db.connect()
+      let registered = false, failure
       try {
         if (typeof data === 'string' || data instanceof Uint8Array) {
           const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data)
@@ -705,17 +691,28 @@ async function createTranfi() {
         } else {
           throw new Error('data must be a string, Uint8Array, or File')
         }
-        try {
-          await conn.query(`CREATE TEMP VIEW input_data AS SELECT * FROM read_csv('${file}', ${options})`)
-          const result = await conn.query(sql)
-          const rows = result.toArray().map(row => row.toJSON())
-          const outputText = rowsToCsv(rows, result.schema.fields.map(f => f.name))
-          return { output: new TextEncoder().encode(outputText), rows, outputText }
-        } finally {
-          await db.dropFile(file)
-        }
+        registered = true
+        const queryRows = async query => (await conn.query(query)).toArray().map(row => row.toJSON())
+        await conn.query(await csvView(file, options, queryRows, { utc: true }))
+        const result = await conn.query(temporalSql(sql, await queryRows('DESCRIBE ' + sql)))
+        const rows = result.toArray().map(row => row.toJSON())
+        const outputText = rowsToCsv(rows, result.schema.fields.map(f => f.name), options.output)
+        return { output: new TextEncoder().encode(outputText), rows, outputText }
+      } catch (error) {
+        failure = error
+        throw error
       } finally {
-        await conn.close()
+        // Release the view first. A failed query can also leave its file in use.
+        const errors = []
+        try { await conn.close() } catch (error) { errors.push(error) }
+        if (registered) {
+          try { await db.dropFile(file) } catch (error) { errors.push(error) }
+        }
+        if (errors.length) {
+          if (failure) errors.unshift(failure)
+          if (errors.length === 1) throw errors[0]
+          throw new AggregateError(errors, errors.map(e => e.message).join(' / '))
+        }
       }
     },
 

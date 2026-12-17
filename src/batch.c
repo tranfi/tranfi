@@ -38,6 +38,7 @@ tf_batch *tf_batch_create(size_t n_cols, size_t capacity) {
     if (!b) { tf_arena_free(arena); return NULL; }
 
     b->arena = arena;
+    b->reusable = false;
     b->n_cols = n_cols;
     b->n_rows = 0;
     b->capacity = capacity;
@@ -70,6 +71,103 @@ tf_batch *tf_batch_create(size_t n_cols, size_t capacity) {
     return b;
 }
 
+tf_batch *tf_batch_create_reusable(size_t n_cols, size_t capacity) {
+    tf_batch *b = tf_batch_create(n_cols, capacity);
+    if (b) b->reusable = true;
+    return b;
+}
+
+/* A failed row copy can own cells beyond n_rows. The null bitmap tracks
+ * ownership for every slot, including partially written rows. */
+static void release_strings(tf_batch *b, size_t col) {
+    if (!b->reusable || b->col_types[col] != TF_TYPE_STRING) return;
+    for (size_t r = 0; r < b->capacity; r++) {
+        if (!b->nulls[col][r]) free(((char **)b->columns[col])[r]);
+    }
+}
+
+const char *tf_type_name(tf_type type) {
+    switch (type) {
+        case TF_TYPE_BOOL: return "bool";
+        case TF_TYPE_INT64: return "int";
+        case TF_TYPE_FLOAT64: return "float";
+        case TF_TYPE_STRING: return "string";
+        case TF_TYPE_DATE: return "date";
+        case TF_TYPE_TIMESTAMP: return "timestamp";
+        case TF_TYPE_NULL: return "null";
+        default: return "unknown";
+    }
+}
+
+static int allocate_column(tf_batch *b, size_t col, tf_type type) {
+    void *column = NULL;
+    uint8_t *nulls = NULL;
+    size_t sz = type_size(type);
+    if (sz > 0 && b->capacity > 0) {
+        size_t column_bytes = 0;
+        if (tf_size_mul(sz, b->capacity, &column_bytes) != TF_OK) return TF_ERROR;
+        column = tf_arena_alloc(b->arena, column_bytes);
+        nulls = tf_arena_alloc(b->arena, b->capacity);
+        if (!column || !nulls) return TF_ERROR;
+        memset(nulls, 1, b->capacity); /* all null by default */
+    }
+
+    release_strings(b, col);
+    b->col_types[col] = type;
+    b->columns[col] = column;
+    b->nulls[col] = nulls;
+    return TF_OK;
+}
+
+int tf_retained_type_error(const char *column, tf_type old, tf_type incoming, int frozen) {
+    char msg[256];
+    snprintf(msg, sizeof(msg), "cannot change retained column '%.128s' from %s to %s%s",
+             column, tf_type_name(old), tf_type_name(incoming), frozen ? " after spilling" : "");
+    tf_set_last_error(msg);
+    return TF_ERROR;
+}
+
+/* Retained rows may outlive the decoder batch that established their types.
+ * Only order-preserving conversions are safe for already ranked values.
+ * Written spill runs have a fixed layout and cannot be reinterpreted. */
+int tf_batch_reconcile_column(tf_batch *b, size_t col, tf_type incoming, int frozen) {
+    tf_type old = b->col_types[col];
+    if (old == incoming) return TF_OK;
+    if (!frozen && old == TF_TYPE_NULL) return allocate_column(b, col, incoming);
+    if (!frozen && old == TF_TYPE_INT64 && incoming == TF_TYPE_FLOAT64) {
+        const int64_t *ints = b->columns[col];
+        for (size_t r = 0; r < b->n_rows; r++) {
+            if (tf_batch_is_null(b, r, col)) continue;
+            if (!tf_int64_is_safe(ints[r]))
+                return tf_retained_type_error(b->col_names[col], old, incoming, frozen);
+        }
+        /* Both representations occupy eight bytes. Keep the existing null mask. */
+        for (size_t r = 0; r < b->n_rows; r++) {
+            if (tf_batch_is_null(b, r, col)) continue;
+            double v = (double)ints[r];
+            memcpy((char *)b->columns[col] + r * sizeof(v), &v, sizeof(v));
+        }
+        b->col_types[col] = incoming;
+        return TF_OK;
+    }
+    return tf_retained_type_error(b->col_names[col], old, incoming, frozen);
+}
+
+int tf_batch_reconcile_schema(tf_batch *b, const tf_batch *in, int frozen) {
+    if (b->n_cols != in->n_cols) {
+        tf_set_last_error("column count changed while retaining rows");
+        return TF_ERROR;
+    }
+    for (size_t c = 0; c < b->n_cols; c++) {
+        if (strcmp(b->col_names[c], in->col_names[c]) != 0) {
+            tf_set_last_error("column names changed while retaining rows");
+            return TF_ERROR;
+        }
+        if (tf_batch_reconcile_column(b, c, in->col_types[c], frozen) != TF_OK) return TF_ERROR;
+    }
+    return TF_OK;
+}
+
 int tf_batch_set_schema(tf_batch *b, size_t col, const char *name, tf_type type) {
     if (!b || col >= b->n_cols) return TF_ERROR;
     const char *safe_name = name ? name : "";
@@ -86,22 +184,8 @@ int tf_batch_set_schema(tf_batch *b, size_t col, const char *name, tf_type type)
     memcpy(name_copy, safe_name, name_len);
     name_copy[name_len] = '\0';
 
-    void *column = NULL;
-    uint8_t *nulls = NULL;
-    size_t sz = type_size(type);
-    if (sz > 0 && b->capacity > 0) {
-        size_t column_bytes = 0;
-        if (tf_size_mul(sz, b->capacity, &column_bytes) != TF_OK) return TF_ERROR;
-        column = tf_arena_alloc(b->arena, column_bytes);
-        nulls = tf_arena_alloc(b->arena, b->capacity);
-        if (!column || !nulls) return TF_ERROR;
-        memset(nulls, 1, b->capacity); /* all null by default */
-    }
-
+    if (allocate_column(b, col, type) != TF_OK) return TF_ERROR;
     b->col_names[col] = name_copy;
-    b->col_types[col] = type;
-    b->columns[col] = column;
-    b->nulls[col] = nulls;
     b->schema_name_bytes = schema_bytes;
     return TF_OK;
 }
@@ -118,19 +202,20 @@ int tf_batch_ensure_capacity(tf_batch *b, size_t min_rows) {
         size_t sz = type_size(b->col_types[i]);
         if (sz == 0) continue;
 
+        size_t rows = b->reusable && b->col_types[i] == TF_TYPE_STRING ? b->capacity : b->n_rows;
         size_t column_bytes = 0;
         size_t copy_bytes = 0;
         if (tf_size_mul(sz, new_cap, &column_bytes) != TF_OK ||
-            tf_size_mul(sz, b->n_rows, &copy_bytes) != TF_OK) return TF_ERROR;
+            tf_size_mul(sz, rows, &copy_bytes) != TF_OK) return TF_ERROR;
         void *new_col = tf_arena_alloc(b->arena, column_bytes);
         uint8_t *new_null = tf_arena_alloc(b->arena, new_cap);
         if (!new_col || !new_null) return TF_ERROR;
 
-        if (b->columns[i] && b->n_rows > 0) {
+        if (b->columns[i] && rows > 0) {
             memcpy(new_col, b->columns[i], copy_bytes);
-            memcpy(new_null, b->nulls[i], b->n_rows);
+            memcpy(new_null, b->nulls[i], rows);
         }
-        memset(new_null + b->n_rows, 1, new_cap - b->n_rows);
+        memset(new_null + rows, 1, new_cap - rows);
         b->columns[i] = new_col;
         b->nulls[i] = new_null;
     }
@@ -152,6 +237,10 @@ int tf_batch_expose_row(tf_batch *b, size_t row) {
 int tf_batch_set_null(tf_batch *b, size_t row, size_t col) {
     if (!b || row >= b->capacity || col >= b->n_cols) return TF_ERROR;
     if (!b->nulls[col]) return TF_OK;
+    if (b->reusable && b->col_types[col] == TF_TYPE_STRING && !b->nulls[col][row]) {
+        free(((char **)b->columns[col])[row]);
+        ((char **)b->columns[col])[row] = NULL;
+    }
     b->nulls[col][row] = 1;
     return TF_OK;
 }
@@ -196,10 +285,12 @@ int tf_batch_set_string_len(tf_batch *b, size_t row, size_t col,
         return TF_ERROR;
     size_t bytes = 0;
     if (tf_size_add(len, 1, &bytes) != TF_OK) return TF_ERROR;
-    char *copy = tf_arena_alloc(b->arena, bytes);
+    char *copy = b->reusable ? malloc(bytes) : tf_arena_alloc(b->arena, bytes);
     if (!copy) return TF_ERROR;
     memcpy(copy, val, len);
     copy[len] = '\0';
+    /* Copy first in case the source aliases the slot being replaced. */
+    if (b->reusable && !b->nulls[col][row]) free(((char **)b->columns[col])[row]);
     ((char **)b->columns[col])[row] = copy;
     b->nulls[col][row] = 0;
     return TF_OK;
@@ -452,6 +543,27 @@ int tf_batch_copy_cell_as_string(tf_batch *dst, size_t dst_row, size_t dst_col,
         return tf_batch_set_null(dst, dst_row, dst_col);
     }
     return tf_batch_set_string(dst, dst_row, dst_col, text);
+}
+
+/* Copy an earlier row into the latest schema. String widening is safe
+ * for carried values, but not for keys already compared or sorted. */
+int tf_batch_copy_retained_cell(tf_batch *dst, size_t dst_row,
+                                const tf_batch *src, size_t src_row, size_t col) {
+    if (col >= dst->n_cols || col >= src->n_cols || src_row >= src->n_rows ||
+        strcmp(dst->col_names[col], src->col_names[col]) != 0) {
+        tf_set_last_error("columns changed while retaining rows");
+        return TF_ERROR;
+    }
+    tf_type old = src->col_types[col], incoming = dst->col_types[col];
+    if (old == incoming) return tf_batch_copy_cell(dst, dst_row, col, src, src_row, col);
+    if (tf_batch_is_null(src, src_row, col)) return tf_batch_set_null(dst, dst_row, col);
+    if (incoming == TF_TYPE_STRING)
+        return tf_batch_copy_cell_as_string(dst, dst_row, col, src, src_row, col);
+    if (old == TF_TYPE_INT64 && incoming == TF_TYPE_FLOAT64) {
+        int64_t value = tf_batch_get_int64(src, src_row, col);
+        if (tf_int64_is_safe(value)) return tf_batch_set_float64(dst, dst_row, col, (double)value);
+    }
+    return tf_retained_type_error(dst->col_names[col], old, incoming, 0);
 }
 
 int tf_batch_clone_schema(tf_batch *dst, const tf_batch *src) {
@@ -977,8 +1089,10 @@ cJSON *tf_audit_row_to_json(const tf_batch *b, size_t row, const tf_audit_option
 
 void tf_batch_free(tf_batch *b) {
     if (!b) return;
-    tf_arena *arena = b->arena;
-    tf_arena_free(arena);
+    if (b->reusable) {
+        for (size_t c = 0; c < b->n_cols; c++) release_strings(b, c);
+    }
+    tf_arena_free(b->arena);
 }
 
 void tf_batch_array_free_items(tf_batch **batches, size_t n_batches) {

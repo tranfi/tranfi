@@ -186,7 +186,7 @@ static int tee_process(tf_step *self, tf_batch *in, tf_batch **out,
         st->row_index++;
         bool should_emit = true;
         if (st->expr) {
-            if (tf_expr_eval(st->expr, in, r, &should_emit) != TF_OK) should_emit = false;
+            if (tf_expr_eval(st->expr, in, r, &should_emit) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
         }
         if (should_emit && st->every > 1 && ((st->row_index - 1) % st->every) != 0)
             should_emit = false;

@@ -495,8 +495,33 @@ static const char *check_operator_options(const char *op, const cJSON *args) {
     return NULL;
 }
 
+static int check_expression(const char *op, const cJSON *item, char *error, size_t size) {
+    if (!item) return TF_OK;
+    tf_expr *expr = tf_expr_parse(cJSON_GetStringValue(item));
+    if (!expr) {
+        snprintf(error, size, "%s: %s", op, tf_last_error());
+        return TF_ERROR;
+    }
+    tf_expr_free(expr);
+    return TF_OK;
+}
+
 /* Also used before CLI inference, when the input codec may still be unknown. */
 int tf_ir_check_options(const char *op, const cJSON *args, char *error, size_t size) {
+    if (!strcmp(op, "filter") || !strcmp(op, "validate") || !strcmp(op, "assert") ||
+        !strcmp(op, "quarantine") || !strcmp(op, "tee")) {
+        const cJSON *expr = cJSON_GetObjectItemCaseSensitive(args, "expr");
+        if (check_expression(op, expr, error, size) != TF_OK) return TF_ERROR;
+    }
+    if (!strcmp(op, "derive") || !strcmp(op, "validate")) {
+        const char *key = !strcmp(op, "derive") ? "columns" : "rules";
+        const cJSON *items = cJSON_GetObjectItemCaseSensitive(args, key);
+        const cJSON *item;
+        cJSON_ArrayForEach(item, items) {
+            const cJSON *expr = cJSON_IsString(item) ? item : cJSON_GetObjectItemCaseSensitive(item, "expr");
+            if (check_expression(op, expr, error, size) != TF_OK) return TF_ERROR;
+        }
+    }
     if (!strcmp(op, "stats") || !strcmp(op, "scan")) {
         const cJSON *stats = cJSON_GetObjectItemCaseSensitive(args, "stats");
         if (stats && (!cJSON_IsArray(stats) || !stats->child)) {

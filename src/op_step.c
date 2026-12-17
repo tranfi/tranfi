@@ -6,6 +6,7 @@
  */
 
 #include "internal.h"
+#include "aggregate.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,7 @@ typedef struct {
     char     *result;
     step_func func;
     double    running_sum;
+    double    running_correction;
     double    running_min;
     double    running_max;
     size_t    running_count;
@@ -65,10 +67,6 @@ static int parse_func(const char *s, step_func *out) {
 
 static int step_is_numeric_func(step_func func) {
     return func != STEP_RUNNING_COUNT;
-}
-
-static int step_is_numeric_type(tf_type type) {
-    return type == TF_TYPE_INT64 || type == TF_TYPE_FLOAT64;
 }
 
 static double get_numeric(const tf_batch *b, size_t r, int ci) {
@@ -153,7 +151,7 @@ static int step_process(tf_step *self, tf_batch *in, tf_batch **out,
         }
         force_null = 1;
     } else if (step_is_numeric_func(st->func) &&
-               !step_is_numeric_type(in->col_types[(size_t)ci])) {
+               !tf_type_numeric_or_null(in->col_types[(size_t)ci])) {
         if (st->on_type_error == STEP_TYPE_FAIL) {
             step_set_col_error(st->column, "must be numeric");
             return TF_ERROR;
@@ -185,6 +183,7 @@ static int step_process(tf_step *self, tf_batch *in, tf_batch **out,
         double val = step_is_numeric_func(st->func) ? get_numeric(in, r, ci) : 0.0;
         double result = 0;
         double next_running_sum = st->running_sum;
+        double next_correction = st->running_correction;
         double next_running_min = st->running_min;
         double next_running_max = st->running_max;
         size_t next_running_count = st->running_count;
@@ -194,14 +193,16 @@ static int step_process(tf_step *self, tf_batch *in, tf_batch **out,
 
         switch (st->func) {
             case STEP_RUNNING_SUM:
-                next_running_sum += val;
-                result = next_running_sum;
-                break;
             case STEP_RUNNING_AVG:
-                if (next_running_count == SIZE_MAX) { tf_batch_free(ob); return TF_ERROR; }
-                next_running_sum += val;
-                next_running_count++;
-                result = next_running_sum / next_running_count;
+                if (in->col_types[ci] == TF_TYPE_INT64)
+                    tf_sum_add_integer(&next_running_sum, &next_correction, tf_batch_get_int64(in, r, ci));
+                else
+                    tf_sum_add(&next_running_sum, &next_correction, val);
+                result = next_running_sum + next_correction;
+                if (st->func == STEP_RUNNING_AVG) {
+                    if (next_running_count == SIZE_MAX) { tf_batch_free(ob); return TF_ERROR; }
+                    result /= ++next_running_count;
+                }
                 break;
             case STEP_RUNNING_MIN:
                 if (next_running_count == SIZE_MAX) { tf_batch_free(ob); return TF_ERROR; }
@@ -259,6 +260,7 @@ static int step_process(tf_step *self, tf_batch *in, tf_batch **out,
             return TF_ERROR;
         }
         st->running_sum = next_running_sum;
+        st->running_correction = next_correction;
         st->running_min = next_running_min;
         st->running_max = next_running_max;
         st->running_count = next_running_count;

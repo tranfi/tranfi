@@ -6,6 +6,7 @@
  */
 
 #include "internal.h"
+#include "aggregate.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,7 @@ typedef struct {
     win_func func;
     size_t   size;
     double  *ring;     /* circular buffer */
+    int16_t *roundoff; /* only allocated if an integer loses precision */
     size_t   head;     /* next write position */
     size_t   count;    /* items in buffer */
     window_missing_policy missing;
@@ -48,10 +50,6 @@ static int parse_win_func(const char *s, win_func *out) {
     if (strcmp(s, "max") == 0) { *out = WIN_MAX; return TF_OK; }
     if (strcmp(s, "count") == 0) { *out = WIN_COUNT; return TF_OK; }
     return TF_ERROR;
-}
-
-static int window_is_numeric_type(tf_type type) {
-    return type == TF_TYPE_INT64 || type == TF_TYPE_FLOAT64;
 }
 
 static double window_get_numeric(const tf_batch *b, size_t r, int ci) {
@@ -164,7 +162,7 @@ static int window_process(tf_step *self, tf_batch *in, tf_batch **out,
         }
         if (st->missing == WIN_MISSING_IGNORE) return window_passthrough(in, out);
         force_null = 1;
-    } else if (st->func != WIN_COUNT && !window_is_numeric_type(in->col_types[ci])) {
+    } else if (st->func != WIN_COUNT && !tf_type_numeric_or_null(in->col_types[ci])) {
         if (st->on_type_error == WIN_TYPE_FAIL) {
             window_set_col_error(st, "must be numeric");
             return TF_ERROR;
@@ -197,14 +195,27 @@ static int window_process(tf_step *self, tf_batch *in, tf_batch **out,
         size_t next_head = (st->head + 1) % st->size;
         size_t next_count = st->count < st->size ? st->count + 1 : st->count;
 
+        int16_t residual = 0;
         /* Compute window aggregate */
         double result = 0;
         switch (st->func) {
             case WIN_SUM:
             case WIN_AVG: {
-                double sum = 0;
-                for (size_t i = 0; i < next_count; i++)
-                    sum += i == st->head ? val : st->ring[i];
+                if (in->col_types[ci] == TF_TYPE_INT64)
+                    residual = tf_integer_roundoff(tf_batch_get_int64(in, r, ci));
+                if (residual && !st->roundoff) {
+                    st->roundoff = tf_callocarray_checked(st->size, sizeof(*st->roundoff));
+                    if (!st->roundoff) { tf_batch_free(ob); return TF_ERROR; }
+                }
+                double sum = 0, correction = 0;
+                for (size_t i = 0; i < next_count; i++) {
+                    tf_sum_add(&sum, &correction, i == st->head ? val : st->ring[i]);
+                    if (st->roundoff) {
+                        int16_t extra = i == st->head ? residual : st->roundoff[i];
+                        if (extra) tf_sum_add(&sum, &correction, extra);
+                    }
+                }
+                sum += correction;
                 result = (st->func == WIN_AVG) ? sum / next_count : sum;
                 break;
             }
@@ -238,6 +249,7 @@ static int window_process(tf_step *self, tf_batch *in, tf_batch **out,
             return TF_ERROR;
         }
         st->ring[st->head] = val;
+        if (st->roundoff) st->roundoff[st->head] = residual;
         st->head = next_head;
         st->count = next_count;
     }
@@ -252,7 +264,14 @@ static int window_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
 
 static void window_destroy(tf_step *self) {
     window_state *st = self->state;
-    if (st) { free(st->column); free(st->result); free(st->op_label); free(st->ring); free(st); }
+    if (st) {
+        free(st->column);
+        free(st->result);
+        free(st->op_label);
+        free(st->ring);
+        free(st->roundoff);
+        free(st);
+    }
     free(self);
 }
 

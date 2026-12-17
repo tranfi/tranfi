@@ -9,6 +9,7 @@ const { createReadStream } = require('fs')
 const { Readable } = require('stream')
 const { createGunzip } = require('zlib')
 const { finished } = require('stream/promises')
+const { wasmNeedsPolicy } = require('./host_paths.js')
 const nativeBinding = require('./native.js')
 const { prepareNativePlan, validateNativeMemoryPolicy } = require('./memory_policy.js')
 
@@ -87,22 +88,6 @@ function effectiveHostPolicy({ allowFs, allowRulesFile = false, workspaceRoot, s
   }
 }
 
-function planUsesHostPaths(planJson) {
-  try {
-    const plan = JSON.parse(planJson)
-    const steps = Array.isArray(plan.steps) ? plan.steps : []
-    return steps.some((step) => {
-      const args = step && step.args
-      if (!args || typeof args !== 'object') return false
-      return ['file', 'rules_file', 'rulesFile', 'spill_dir', 'spillDir'].some((key) =>
-        typeof args[key] === 'string' && args[key].length > 0
-      )
-    })
-  } catch (_) {
-    return false
-  }
-}
-
 async function getBackend() {
   if (_backend) return _backend
 
@@ -122,6 +107,7 @@ async function getBackend() {
     inferSchema: require('../wasm/schema.js')(wasm).inferSchema,
     ...require('../wasm/dsl.js')(wasm, true),
     createPipeline(planJson, options = {}) {
+      const needsPolicyCreate = wasmNeedsPolicy(planJson, options)
       const len = wasm.lengthBytesUTF8(planJson)
       const ptr = wasm._malloc(len + 1)
       wasm.stringToUTF8(planJson, ptr, len + 1)
@@ -133,7 +119,6 @@ async function getBackend() {
         wasm.stringToUTF8(root, rootPtr, rootLen + 1)
       }
       const hasPolicyCreate = typeof wasm._wasm_pipeline_create_with_policy === 'function'
-      const needsPolicyCreate = options.allowFs || options.allowSpill || options.allowRulesFile || rootPtr || planUsesHostPaths(planJson)
       let handle = -1
       if (hasPolicyCreate) {
         handle = wasm.ccall('wasm_pipeline_create_with_policy', 'number',

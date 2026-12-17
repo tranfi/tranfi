@@ -883,3 +883,85 @@ class TestParityEdgeCases:
         """Single unique value frequency."""
         data = b'x\na\na\na\n'
         assert_parity('csv | frequency x | csv', data=data)
+
+
+@pytest.mark.parametrize('steps', [
+    'tail 2', 'slice-tail 2', 'sort x | rowid result=n', 'sort x | rowid id result=n',
+    'select x | rowid result=n', 'rowid result=n | select x,n',
+    'sort x | rolling-sum x 2 total', 'sort x | rleid id result=n',
+    'sort x | lag x 1 prev', 'sort -x | head 2',
+])
+def test_ordered_stages_preserve_input_columns(steps):
+    data = b'x,id,_rn,_total,__tf_window_nn,__tf_rleid_ord,__tf_rleid_changed\n3,a,7,2,2,7,9\n1,b,8,2,1,7,9\n2,a,9,2,3,7,9\n'
+    dsl = 'csv | ' + steps + ' | csv'
+    actual = tf.pipeline(dsl, engine='duckdb').run(input=data).output
+    assert actual == tf.pipeline(dsl).run(input=data, allow_blocking=True).output
+
+
+@pytest.mark.parametrize('options', ['n_max=1', 'n_max=0', 'skip=1', 'header=false', 'skip=1 header=false n_max=1'])
+def test_duckdb_csv_options(options):
+    data = b'x,id\n3,a\n1,b\n2,c\n'
+    dsl = f'csv {options} | csv'
+    assert tf.pipeline(dsl, engine='duckdb').run(input=data).output == tf.pipeline(dsl).run(input=data).output
+
+
+@pytest.mark.parametrize('dsl', ['csv | jsonl', 'jsonl | csv', 'csv strict=true | csv'])
+def test_duckdb_unsupported_codecs(dsl):
+    with pytest.raises(ValueError, match='DuckDB.*CSV'):
+        tf.pipeline(dsl, engine='duckdb').run(input_file='never-open.csv')
+
+
+def test_duckdb_csv_delimiters_and_headerless_output():
+    dsl = 'csv delimiter=; | csv header=false'
+    data = b'a;b\n1;"hi,there"\n2;next\n'
+    assert tf.pipeline(dsl, engine='duckdb').run(input=data).output == tf.pipeline(dsl).run(input=data).output
+
+
+@pytest.mark.parametrize('expr', [
+    'min(col(x),5)', 'max(col(x),5)', 'least(col(x),4)', 'greatest(col(x),4)',
+    'substr(col(s),1,2)', 'slice(col(s),-2)', 'slice(col(s),-20,2)',
+    'slice(col(s),1,-1)', 'left(col(s),-1)', 'right(col(s),-1)',
+    "pad_left(col(s),2,'*')", 'rpad(col(s),5)', 'pad_left(col(s),5)',
+    'col(x)/0',
+])
+def test_expr_alias_parity(expr):
+    data = 'id,x,s\n1,10,🙂東京é\n2,2,hi\n3,,abc\n'.encode()
+    assert_parity(f'csv | derive "y={expr}" | csv', data, ordered=True)
+
+
+def test_expr_natural_log_parity():
+    assert_parity('csv | derive y=log(col(age)) | csv', ordered=True, float_cols={'y'})
+
+
+def test_expr_dynamic_date_trunc_parity():
+    data = b'id,x,unit\n1,2024-02-29,month\n2,2023-02-01,year\n'
+    assert_parity('csv | derive y=date_trunc(col(x),col(unit)) | csv', data, ordered=True)
+
+
+def test_expr_timestamp_trunc_parity():
+    data = b'id,x\n1,2024-02-29T23:59:59Z\n'
+    assert_parity("csv | derive y=date_trunc(col(x),'month') | csv", data, ordered=True)
+
+
+@pytest.mark.parametrize('expr', [
+    'col(a)==col(b)', 'col(a)!=col(b)', 'col(a)>col(b)', 'col(a)<=col(b)',
+    'col(a)==1', 'col(a)!=1', 'if_any(col(a)>0,col(b)>2)', 'if_all(col(a)>0,col(b)>2)',
+    'if_any(col(a),col(b))', 'if_all(col(a),col(b))', 'not col(a)',
+    'col(a) and col(b)', 'col(a) or col(b)', 'sqrt(col(a))',
+    'initcap(col(s))', 'lower(col(s))', 'upper(col(s))',
+])
+def test_expr_nullable_parity(expr):
+    data = 'id,a,b,s\n1,1,,ßÉ_ABc-éZZ\n2,,0,foo bar\n3,,,a-b_C\n4,-1,1,\n5,0,0,東京\n'.encode()
+    assert_parity(f'csv | derive "y={expr}" | csv', data, ordered=True)
+
+
+@pytest.mark.parametrize('op', [
+    "derive y=date_trunc(col(x),'month')", 'date-trunc x month result=y',
+    'derive y=epoch(col(x))', 'datetime x extract=epoch',
+])
+@pytest.mark.parametrize('dates', [
+    b'2024-02-29\n1969-12-31\n',
+    b'2024-02-29T23:59:59.125\n1969-12-31T23:59:59.75\n',
+])
+def test_expr_utc_precision_parity(op, dates):
+    assert_parity(f'csv | {op} | csv', b'x\n' + dates, ordered=True)

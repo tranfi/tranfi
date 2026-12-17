@@ -127,7 +127,11 @@ static int resolve_sort_columns(sort_state *st) {
 }
 
 static int init_schema(sort_state *st, const tf_batch *in) {
-    if (st->has_schema) return TF_OK;
+    if (st->has_schema) {
+        if (tf_batch_reconcile_schema(st->buf, in, st->n_runs != 0) != TF_OK) return TF_ERROR;
+        memcpy(st->schema_types, in->col_types, in->n_cols * sizeof(tf_type));
+        return TF_OK;
+    }
 
     st->n_schema_cols = in->n_cols;
     st->schema_names = tf_callocarray_checked(in->n_cols ? in->n_cols : 1, sizeof(char *));

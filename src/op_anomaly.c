@@ -36,10 +36,6 @@ typedef struct {
     anomaly_type_policy on_type_error;
 } anomaly_state;
 
-static int anomaly_is_numeric_type(tf_type type) {
-    return type == TF_TYPE_INT64 || type == TF_TYPE_FLOAT64;
-}
-
 static double anomaly_get_numeric(const tf_batch *b, size_t r, int ci) {
     if (b->col_types[ci] == TF_TYPE_INT64) return (double)tf_batch_get_int64(b, r, ci);
     return tf_batch_get_float64(b, r, ci);
@@ -122,7 +118,7 @@ static int anomaly_process(tf_step *self, tf_batch *in, tf_batch **out,
         }
         if (st->missing == ANOMALY_MISSING_IGNORE) return anomaly_passthrough(in, out);
         force_null = 1;
-    } else if (!anomaly_is_numeric_type(in->col_types[ci])) {
+    } else if (!tf_type_numeric_or_null(in->col_types[ci])) {
         if (st->on_type_error == ANOMALY_TYPE_FAIL) {
             anomaly_set_col_error(st->column, "must be numeric");
             return TF_ERROR;

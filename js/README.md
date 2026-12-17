@@ -730,6 +730,14 @@ Plan-internal file reads are denied by default in Node and WASM. Pass `allowFs: 
 
 Run pipelines on DuckDB instead of the native C streaming core. The DSL is transpiled to SQL in C, then executed by DuckDB.
 
+The DuckDB execution adapters accept CSV input and output. They support
+`header` and `delimiter` on both ends and `infer=false`, `skip`, and `n_max`
+on input. Headerless input uses `col1`, `col2`, and so on. DuckDB controls
+batching and type inference and disambiguates duplicate column names.
+Other codecs and unsupported CSV options fail
+before the adapter opens the input. Standalone SQL expects an existing
+`input_data` relation and leaves file handling to the caller.
+
 ```bash
 npm install duckdb
 ```
@@ -771,8 +779,11 @@ their own compatibility tests and SQL-generation rules.
 ### Browser (WASM + DuckDB-WASM)
 
 In the browser, use `@duckdb/duckdb-wasm` with the Tranfi WASM module.
-For this example, serve `duckdb-browser-mvp.worker.js` and `duckdb-mvp.wasm`
-from the same package's `dist/` directory at your site's root.
+Use a browser with WebAssembly exception handling. Serve
+`duckdb-browser-eh.worker.js` and `duckdb-eh.wasm` from the same package's
+`dist/` directory at your site's root. With the MVP build of DuckDB-WASM
+1.32.0, a missing column in Chromium produced `_setThrew is not defined`
+and the worker kept the CSV file open. The EH build returned the column error.
 
 <!-- readme-test: browser -->
 ```js
@@ -785,10 +796,10 @@ const tf = await createTranfi()
 const sql = tf.compileToSql('csv | filter "age > 25" | csv', { dialect: 'duckdb' })
 
 const csvData = 'name,age\nAlice,30\nBetty,20\n'
-const worker = new Worker('/duckdb-browser-mvp.worker.js')
+const worker = new Worker('/duckdb-browser-eh.worker.js')
 const db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker)
 try {
-  await db.instantiate('/duckdb-mvp.wasm')
+  await db.instantiate('/duckdb-eh.wasm')
   const result = await tf.runDuckDB(db, 'csv | filter "age > 25" | csv', csvData)
   console.log(result.outputText)
   console.log(result.rows)
@@ -799,8 +810,9 @@ try {
 
 `runDuckDB` accepts a string, a `Uint8Array` or a browser `File`. It copies
 input bytes before transferring them to the worker and registers files by
-handle. Each run closes its connection and removes its temporary file.
-The caller owns the database and can reuse it across runs.
+handle. Each run closes its connection and requests removal of its temporary
+file. If a query and cleanup both fail, the first entry in `AggregateError.errors`
+is the query failure. The caller owns the database and can reuse it across runs.
 
 ## Advanced
 
@@ -978,7 +990,11 @@ microseconds. Integer conversion for numerical models is the consumer's decision
 Numeric null slots are zeroed; their validity bit determines missingness.
 
 Input can be CSV text, bytes, File/Blob, an async byte stream, or a replayable
-`{ size, read(offset, length) }` source. UTF-8 BOM is removed at this boundary.
+`{ size, read(offset, length) }` source. Each read returns a `Uint8Array`
+of one to `length` bytes until `size` bytes have been read. Short reads are
+allowed. A zero-length response before EOF or an oversized response fails.
+Inspection includes the last unterminated record when the byte budget reaches
+a known end of input. The reader strips an initial UTF-8 BOM.
 The native decoder owns strict CSV parsing and inference. Empty/duplicate headers,
 ragged records and late type conflicts fail. Default missing values are empty
 fields; `columnNulls` explicitly overrides tokens per column. `stringColumns`

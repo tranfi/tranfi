@@ -16,15 +16,6 @@
 #include <stdio.h>
 
 typedef enum {
-    TRUNC_YEAR,
-    TRUNC_MONTH,
-    TRUNC_DAY,
-    TRUNC_HOUR,
-    TRUNC_MINUTE,
-    TRUNC_SECOND,
-} trunc_level;
-
-typedef enum {
     DATE_TRUNC_MISSING_ERROR,
     DATE_TRUNC_MISSING_NULL,
     DATE_TRUNC_MISSING_IGNORE,
@@ -38,55 +29,24 @@ typedef enum {
 typedef struct {
     char       *column;
     char       *result;
-    trunc_level level;
+    tf_trunc_level level;
     date_trunc_missing_policy missing;
     date_trunc_type_policy on_type_error;
 } date_trunc_state;
 
-static int parse_level(const char *s, trunc_level *out) {
+static int parse_level(const char *s, tf_trunc_level *out) {
     if (!s) return TF_ERROR;
-    if (strcmp(s, "year") == 0) { *out = TRUNC_YEAR; return TF_OK; }
-    if (strcmp(s, "month") == 0) { *out = TRUNC_MONTH; return TF_OK; }
-    if (strcmp(s, "day") == 0) { *out = TRUNC_DAY; return TF_OK; }
-    if (strcmp(s, "hour") == 0) { *out = TRUNC_HOUR; return TF_OK; }
-    if (strcmp(s, "minute") == 0) { *out = TRUNC_MINUTE; return TF_OK; }
-    if (strcmp(s, "second") == 0) { *out = TRUNC_SECOND; return TF_OK; }
+    if (strcmp(s, "year") == 0) { *out = TF_TRUNC_YEAR; return TF_OK; }
+    if (strcmp(s, "month") == 0) { *out = TF_TRUNC_MONTH; return TF_OK; }
+    if (strcmp(s, "day") == 0) { *out = TF_TRUNC_DAY; return TF_OK; }
+    if (strcmp(s, "hour") == 0) { *out = TF_TRUNC_HOUR; return TF_OK; }
+    if (strcmp(s, "minute") == 0) { *out = TF_TRUNC_MINUTE; return TF_OK; }
+    if (strcmp(s, "second") == 0) { *out = TF_TRUNC_SECOND; return TF_OK; }
     return TF_ERROR;
 }
 
 static int date_trunc_is_temporal_type(tf_type type) {
     return type == TF_TYPE_STRING || type == TF_TYPE_DATE || type == TF_TYPE_TIMESTAMP;
-}
-
-/* Truncate a date (days since epoch) to the given level. */
-static int32_t trunc_date(int32_t days, trunc_level level) {
-    int y, m, d;
-    tf_date_to_ymd(days, &y, &m, &d);
-    switch (level) {
-        case TRUNC_YEAR:   return tf_date_from_ymd(y, 1, 1);
-        case TRUNC_MONTH:  return tf_date_from_ymd(y, m, 1);
-        default:           return days; /* day or finer — date is already at day granularity */
-    }
-}
-
-/* Truncate a timestamp (microseconds since epoch) to the given level. */
-static int64_t trunc_timestamp(int64_t us, trunc_level level) {
-    int y, mo, d, h, mi, s, frac;
-    tf_timestamp_to_parts(us, &y, &mo, &d, &h, &mi, &s, &frac);
-    switch (level) {
-        case TRUNC_YEAR:   return tf_timestamp_from_parts(y, 1, 1, 0, 0, 0, 0);
-        case TRUNC_MONTH:  return tf_timestamp_from_parts(y, mo, 1, 0, 0, 0, 0);
-        case TRUNC_DAY:    return tf_timestamp_from_parts(y, mo, d, 0, 0, 0, 0);
-        case TRUNC_HOUR:   return tf_timestamp_from_parts(y, mo, d, h, 0, 0, 0);
-        case TRUNC_MINUTE: return tf_timestamp_from_parts(y, mo, d, h, mi, 0, 0);
-        case TRUNC_SECOND: return tf_timestamp_from_parts(y, mo, d, h, mi, s, 0);
-    }
-    return us;
-}
-
-/* Try to parse a date string. Returns 1 on success. */
-static int parse_date_string(const char *s, int *y, int *m, int *d) {
-    return sscanf(s, "%d-%d-%d", y, m, d) == 3;
 }
 
 static int date_trunc_set_error(tf_side_channels *side, const char *msg) {
@@ -254,26 +214,28 @@ static int date_trunc_process(tf_step *self, tf_batch *in, tf_batch **out,
         switch (in->col_types[ci]) {
             case TF_TYPE_DATE: {
                 int32_t d = tf_batch_get_date(in, r, ci);
-                if (tf_batch_set_date(ob, r, result_col, trunc_date(d, st->level)) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
+                if (tf_batch_set_date(ob, r, result_col, tf_trunc_date(d, st->level)) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
                 break;
             }
             case TF_TYPE_TIMESTAMP: {
                 int64_t ts = tf_batch_get_timestamp(in, r, ci);
-                if (tf_batch_set_timestamp(ob, r, result_col, trunc_timestamp(ts, st->level)) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
+                int rc = tf_trunc_timestamp(ts, st->level, &ts)
+                    ? tf_batch_set_timestamp(ob, r, result_col, ts)
+                    : tf_batch_set_null(ob, r, result_col);
+                if (rc != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
                 break;
             }
             case TF_TYPE_STRING: {
                 const char *s = tf_batch_get_string(in, r, ci);
-                int y, m, d;
-                if (s && parse_date_string(s, &y, &m, &d)) {
-                    int32_t days = tf_date_from_ymd(y, m, d);
-                    int32_t trunc = trunc_date(days, st->level);
-                    char buf[32];
-                    tf_date_format(trunc, buf, sizeof(buf));
-                    if (tf_batch_set_string(ob, r, result_col, buf) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
-                } else {
-                    if (tf_batch_set_string(ob, r, result_col, s ? s : "") != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
-                }
+                size_t len = s ? strlen(s) : 0;
+                int32_t days;
+                int64_t us;
+                char buf[64];
+                if (tf_parse_iso_date(s, len, &days))
+                    s = tf_date_format(tf_trunc_date(days, st->level), buf, sizeof(buf));
+                else if (tf_parse_iso_timestamp(s, len, &us) && tf_trunc_timestamp(us, st->level, &us))
+                    s = tf_timestamp_format(us, buf, sizeof(buf));
+                if (tf_batch_set_string(ob, r, result_col, s ? s : "") != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
                 break;
             }
             default:

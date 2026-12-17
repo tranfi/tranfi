@@ -3,6 +3,28 @@ const assert = require('node:assert/strict')
 const native = require('../js/src')
 const createWasm = require('../js/wasm')
 for (const engine of ['native', 'wasm']) {
+  test(engine + ': short reads, byte budgets and known EOF', async () => {
+    const tf = engine === 'native' ? native : await createWasm()
+    const bytes = Buffer.from('\uFEFFcity\n東京\nParis')
+    const source = { size: bytes.length, read: offset => bytes.subarray(offset, offset + 1) }
+    const table = await tf.readColumns(source)
+    assert.deepEqual(table.columns[0].data, ['東京', 'Paris'])
+    for (const input of [source, bytes, bytes.toString(), new Blob([bytes])]) {
+      const sample = await tf.describe(input, { maxBytes: bytes.length })
+      assert.equal(sample.rows, 2)
+      assert.equal(sample.sampled, false)
+    }
+    const partial = await tf.describe(bytes, { maxBytes: bytes.length - 1 })
+    assert.equal(partial.rows, 1)
+    assert.equal(partial.sampled, true)
+    async function *unknownSize() { yield bytes }
+    const limited = await tf.describe(unknownSize(), { maxBytes: bytes.length })
+    assert.equal(limited.rows, 1)
+    assert.equal(limited.sampled, true)
+    for (const result of [new Uint8Array(0), bytes, 'abc']) {
+      await assert.rejects(tf.readColumns({ size: 4, read: () => result }), /read/i)
+    }
+  })
   test(engine + ': selected typed columns retain identity without whole-file reads', async () => {
     const tf = engine === 'native' ? native : await createWasm()
     const file = new Blob(['\uFEFF001,x,label,unused\r\n', '9007199254740993,2.5,001,"line\r\nbreak"\r\n', '4,,NA,text\r\n'])

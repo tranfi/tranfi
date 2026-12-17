@@ -24,12 +24,12 @@ static int tail_process(tf_step *self, tf_batch *in, tf_batch **out,
     *out = NULL;
 
     if (!st->has_schema) {
-        st->buf = tf_batch_create(in->n_cols, st->limit);
+        st->buf = tf_batch_create_reusable(in->n_cols, st->limit);
         if (!st->buf) return TF_ERROR;
         if (tf_batch_clone_schema(st->buf, in) != TF_OK) return TF_ERROR;
         st->buf->n_rows = 0;
         st->has_schema = 1;
-    }
+    } else if (tf_batch_reconcile_schema(st->buf, in, 0) != TF_OK) return TF_ERROR;
 
     for (size_t r = 0; r < in->n_rows; r++) {
         size_t dst = st->head % st->limit;

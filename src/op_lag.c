@@ -31,9 +31,9 @@ static int lag_set_error(tf_side_channels *side, const char *msg) {
 }
 
 static int ensure_history(lag_state *st, const tf_batch *in) {
-    if (st->history) return TF_OK;
+    if (st->history) return tf_batch_reconcile_schema(st->history, in, 0);
 
-    tf_batch *h = tf_batch_create(in->n_cols, st->offset);
+    tf_batch *h = tf_batch_create_reusable(in->n_cols, st->offset);
     if (!h) return TF_ERROR;
     if (tf_batch_clone_schema(h, in) != TF_OK) {
         tf_batch_free(h);

@@ -11,6 +11,7 @@
 
 const { Pipeline, getBackend, fileInputStream, fileSourceName, normalizeSqlDialect, recipes } = require('./pipeline.js')
 const { readFileSync, writeFileSync, openSync, closeSync, statSync, fstatSync, ftruncateSync, constants } = require('fs')
+const { inputPaths } = require('./host_paths.js')
 const { version } = require('../package.json')
 
 function usage() {
@@ -212,6 +213,7 @@ async function runPlan(plan, options, { inputFile, pipelineFile, outputFile, sta
   const descriptorStats = fd => fstatSync(fd, { bigint: true })
   const sources = [inputFile ? fileStats(inputFile) : descriptorStats(0)]
   if (pipelineFile) sources.push(fileStats(pipelineFile))
+  for (const path of inputPaths(JSON.parse(plan).steps)) sources.push(fileStats(path))
   const opened = []
   function destination(path, fallback) {
     const fd = path ? openSync(path, constants.O_WRONLY | constants.O_CREAT) : fallback

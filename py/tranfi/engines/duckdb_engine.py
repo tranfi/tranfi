@@ -80,18 +80,20 @@ def _normalize_duckdb_dataframe(df, description):
     return df
 
 
-def _csv_escape(text):
-    if any(ch in text for ch in ',\"\r\n'):
+def _csv_escape(text, delimiter):
+    if delimiter in text or any(ch in text for ch in '\"\r\n'):
         return '"' + text.replace('"', '""') + '"'
     return text
 
 
-def _dataframe_to_tranfi_csv(df):
+def _dataframe_to_tranfi_csv(df, encoder):
     """Serialize DuckDB results with Tranfi CSV null/boolean/date formatting."""
     try:
         import pandas as pd
     except ImportError:
         pd = None
+
+    delimiter = encoder.get('delimiter', ',')
 
     def field(value):
         if value is None:
@@ -99,13 +101,40 @@ def _dataframe_to_tranfi_csv(df):
         if pd is not None and pd.isna(value):
             return ''
         if isinstance(value, _FLOAT_TYPES):
-            return _csv_escape(_format_float(value))
-        return _csv_escape(str(value))
+            return _csv_escape(_format_float(value), delimiter)
+        return _csv_escape(str(value), delimiter)
 
-    lines = [','.join(_csv_escape(str(column)) for column in df.columns)]
+    lines = []
+    if encoder.get('header', True):
+        lines.append(delimiter.join(_csv_escape(str(column), delimiter) for column in df.columns))
     for row in df.itertuples(index=False, name=None):
-        lines.append(','.join(field(value) for value in row))
-    return '\n'.join(lines) + '\n'
+        lines.append(delimiter.join(field(value) for value in row))
+    return '\n'.join(lines) + '\n' if lines else ''
+
+
+def _csv_options(steps):
+    decoder, encoder = steps[0], steps[-1]
+    if decoder['op'] != 'codec.csv.decode' or encoder['op'] != 'codec.csv.encode':
+        raise ValueError('DuckDB execution requires CSV input and CSV output')
+    args, output = decoder.get('args', {}), encoder.get('args', {})
+    allowed = {'header', 'delimiter', 'infer', 'batch_size', 'batchSize', 'skip', 'skip_rows',
+               'skipRows', 'n_max', 'nMax', 'max_rows', 'maxRows'}
+    unsupported = (args.keys() - allowed) | (output.keys() - {'delimiter', 'header'})
+    if unsupported:
+        raise ValueError('DuckDB unsupported CSV options: ' + ', '.join(sorted(unsupported)))
+    header = args.get('header', True)
+    options = ["header=" + ('true' if header else 'false'),
+               "delim='" + _sql_string(args.get('delimiter', ',')) + "'"]
+    if args.get('infer') is False:
+        options.append('all_varchar=true')
+    skip = args.get('skip', args.get('skip_rows', args.get('skipRows', 0)))
+    limit = args.get('n_max', args.get('nMax', args.get('max_rows', args.get('maxRows'))))
+    for value in (skip, limit):
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError('DuckDB CSV skip and row limit must be nonnegative integers')
+    if skip:
+        options.append(f'skip={skip}')
+    return ', '.join(options), header, limit, output
 
 
 class DuckDBEngine:
@@ -121,13 +150,13 @@ class DuckDBEngine:
             )
 
         sql = compile_to_sql(dsl)
-        decoder = json.loads(parse_dsl(dsl))['steps'][0]
-        text = decoder['op'] == 'codec.csv.decode' and decoder.get('args', {}).get('infer') is False
-        csv_options = 'header=true, all_varchar=true' if text else 'header=true'
+        csv_options, header, limit, encoder = _csv_options(json.loads(parse_dsl(dsl))['steps'])
         conn = duckdb.connect(':memory:')
 
         tmp_path = None
         try:
+            # Calendar extraction and truncation use UTC in the native engine.
+            conn.execute("SET TimeZone = 'UTC'")
             memory_limit = memory_for_engine(memory)
             if memory_limit:
                 conn.execute(f"SET memory_limit = '{_sql_string(memory_limit)}'")
@@ -157,14 +186,18 @@ class DuckDBEngine:
                 raise ValueError("Either input or input_file must be provided")
 
             # The relation name may also occur in column names or string literals.
-            conn.execute(
-                "CREATE TEMP VIEW input_data AS SELECT * FROM "
-                f"read_csv('{_sql_string(source)}', auto_detect=true, {csv_options})"
-            )
+            query = f"SELECT * FROM read_csv('{_sql_string(source)}', auto_detect=true, {csv_options})"
+            aliases = ''
+            if not header:
+                columns = conn.execute('DESCRIBE ' + query).fetchall()
+                aliases = '(' + ', '.join(f'col{i + 1}' for i in range(len(columns))) + ')'
+            if limit is not None:
+                query += f' LIMIT {limit}'
+            conn.execute(f'CREATE TEMP VIEW input_data{aliases} AS {query}')
             result = conn.execute(sql)
             description = result.description
             df = _normalize_duckdb_dataframe(result.fetchdf(), description)
-            output = _dataframe_to_tranfi_csv(df).encode('utf-8')
+            output = _dataframe_to_tranfi_csv(df, encoder).encode('utf-8')
         finally:
             conn.close()
             if tmp_path and os.path.exists(tmp_path):

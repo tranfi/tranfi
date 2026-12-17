@@ -329,7 +329,8 @@ static FILE *open_destination(const char *path) {
     return stream;
 }
 
-static int prepare_destinations(FILE *in, const char *recipe, FILE *out, FILE *stats) {
+static int prepare_destinations(FILE *in, const char *recipe, FILE *out, FILE *stats,
+                                const tf_ir_plan *plan) {
     struct stat files[4];
     if (fstat(fileno(in), &files[0]) || (recipe && stat(recipe, &files[1])) ||
         fstat(fileno(out), &files[2]) || (stats && fstat(fileno(stats), &files[3]))) {
@@ -343,6 +344,26 @@ static int prepare_destinations(FILE *in, const char *recipe, FILE *out, FILE *s
             if (files[i].st_dev == files[j].st_dev && files[i].st_ino == files[j].st_ino) {
                 fprintf(stderr, "error: CLI output and another stream refer to the same file\n");
                 return -1;
+            }
+        }
+    }
+    /* Operators can defer opening secondary inputs until after the first write. */
+    const char *keys[] = {"file", "rules_file", "rulesFile"};
+    for (size_t n = 0; n < plan->n_nodes; n++) {
+        for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+            const cJSON *arg = cJSON_GetObjectItemCaseSensitive(plan->nodes[n].args, keys[k]);
+            if (!cJSON_IsString(arg) || !arg->valuestring[0]) continue;
+            struct stat source;
+            if (stat(arg->valuestring, &source)) {
+                perror(arg->valuestring);
+                return -1;
+            }
+            for (int i = 2; i < (stats ? 4 : 3); i++) {
+                if (S_ISREG(files[i].st_mode) && files[i].st_dev == source.st_dev &&
+                    files[i].st_ino == source.st_ino) {
+                    fprintf(stderr, "error: CLI output and '%s' refer to the same file\n", arg->valuestring);
+                    return -1;
+                }
             }
         }
     }
@@ -1141,11 +1162,11 @@ int main(int argc, char **argv) {
     int report = !raw_stats && !output_file && isatty(STDOUT_FILENO) && cli_stats_report(ir);
     /* Compile to native pipeline */
     tf_pipeline *p = tf_pipeline_create_from_ir(ir);
-    tf_ir_plan_free(ir);
 
     if (!p) {
         fprintf(stderr, "error: %s\n",
                 tf_last_error() ? tf_last_error() : "failed to create pipeline");
+        tf_ir_plan_free(ir);
         return 1;
     }
 
@@ -1160,6 +1181,7 @@ int main(int argc, char **argv) {
         if (!fin) {
             fprintf(stderr, "error: cannot open input file '%s'\n", input_file);
             tf_pipeline_free(p);
+            tf_ir_plan_free(ir);
             return 1;
         }
     }
@@ -1170,6 +1192,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: could not set input source name\n");
         fclose(fin);
         tf_pipeline_free(p);
+        tf_ir_plan_free(ir);
         return 1;
     }
 
@@ -1179,6 +1202,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: cannot open output file '%s'\n", output_file);
             if (fin != stdin) fclose(fin);
             tf_pipeline_free(p);
+            tf_ir_plan_free(ir);
             return 1;
         }
     }
@@ -1193,19 +1217,22 @@ int main(int argc, char **argv) {
                 if (fin != stdin) fclose(fin);
                 if (fout != stdout) fclose(fout);
                 tf_pipeline_free(p);
+                tf_ir_plan_free(ir);
                 return 1;
             }
             close_stats = 1;
         }
     }
 
-    if (prepare_destinations(fin, pipeline_file, fout, fstats) != 0) {
+    if (prepare_destinations(fin, pipeline_file, fout, fstats, ir) != 0) {
         if (fin != stdin) fclose(fin);
         if (fout != stdout) fclose(fout);
         if (close_stats) fclose(fstats);
         tf_pipeline_free(p);
+        tf_ir_plan_free(ir);
         return 1;
     }
+    tf_ir_plan_free(ir);
 
     if (report) {
         if (tf_pipeline_set_batch_sink(p, cli_print_report, p) != TF_OK ||

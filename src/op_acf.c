@@ -31,17 +31,12 @@ typedef struct {
     double *values;
     size_t  n_values;
     size_t  cap_values;
-    int     checked_schema;
     int     col_idx;
     int     ignore;
     int     force_null;
     acf_missing_policy missing;
     acf_type_policy on_type_error;
 } acf_state;
-
-static int acf_is_numeric(tf_type type) {
-    return type == TF_TYPE_INT64 || type == TF_TYPE_FLOAT64;
-}
 
 static double get_numeric(const tf_batch *b, size_t r, int ci) {
     if (b->col_types[ci] == TF_TYPE_INT64) return (double)tf_batch_get_int64(b, r, ci);
@@ -91,7 +86,7 @@ static int acf_set_col_error(acf_state *st, const tf_batch *in) {
         tf_set_last_error(msg);
         return TF_ERROR;
     }
-    if (!acf_is_numeric(in->col_types[st->col_idx])) {
+    if (!tf_type_numeric_or_null(in->col_types[st->col_idx])) {
         char msg[256];
         snprintf(msg, sizeof(msg), "acf: column '%s' must be numeric", st->column);
         tf_set_last_error(msg);
@@ -101,8 +96,6 @@ static int acf_set_col_error(acf_state *st, const tf_batch *in) {
 }
 
 static int acf_check_schema(acf_state *st, const tf_batch *in) {
-    if (st->checked_schema) return TF_OK;
-    st->checked_schema = 1;
     st->col_idx = tf_batch_col_index(in, st->column);
     if (st->col_idx < 0) {
         if (st->missing == ACF_MISSING_ERROR) return acf_set_col_error(st, in);
@@ -110,7 +103,7 @@ static int acf_check_schema(acf_state *st, const tf_batch *in) {
         else st->force_null = 1;
         return TF_OK;
     }
-    if (!acf_is_numeric(in->col_types[st->col_idx])) {
+    if (!tf_type_numeric_or_null(in->col_types[st->col_idx])) {
         if (st->on_type_error == ACF_TYPE_FAIL) return acf_set_col_error(st, in);
         st->force_null = 1;
     }

@@ -1050,7 +1050,7 @@ await test('stats channel', async () => {
   ]).run({ input: rowidData })
   assert(rowids.statsText.includes('"op":"rowid"'), 'rowid stats should include op name')
   assert(rowids.statsText.includes('"tracked_keys":2'), 'rowid stats should report tracked keys')
-  assert(rowids.statsText.includes('"tracked_key_bytes":26'), 'rowid stats should report serialized key bytes')
+  assert(rowids.statsText.includes('"tracked_key_bytes":14'), 'rowid stats should report serialized key bytes')
   assert(rowids.statsText.includes('"retained_state_bytes":'), 'rowid stats should report retained state bytes')
 
   const onehot = await pipeline([
@@ -4403,7 +4403,7 @@ await test('compileToSql pivot declared categories', async () => {
 await test('compileToSql rowid', async () => {
   const sql = await compileToSql('csv | rowid city,status result=within_key | csv')
   assert(sql.includes('ROW_NUMBER() OVER'), 'rowid should use row_number window function')
-  assert(sql.includes('PARTITION BY "city", "status"'), 'rowid should partition by selected columns')
+  assert(sql.includes('PARTITION BY __tf_row."city", __tf_row."status"'), 'rowid should partition by selected columns')
   assert(sql.includes('"within_key"'), 'rowid should name result column')
 })
 
@@ -4418,8 +4418,8 @@ await test('compileToSql lag and shift lead', async () => {
 
 await test('compileToSql rolling aliases', async () => {
   const sql = await compileToSql('csv | rolling-sum val 3 sum3 | rolling-mean val 3 mean3 | csv')
-  assert(sql.includes('SUM("val") OVER'), 'rolling-sum should lower to SUM window')
-  assert(sql.includes('AVG("val") OVER'), 'rolling-mean should lower to AVG window')
+  assert(sql.includes('SUM(__tf_row."val") OVER'), 'rolling-sum should lower to SUM window')
+  assert(sql.includes('AVG(__tf_row."val") OVER'), 'rolling-mean should lower to AVG window')
   assert(sql.includes('__tf_window_nn'), 'numeric rolling aliases should index non-null rows')
   assert(sql.includes('RANGE BETWEEN 2 PRECEDING AND CURRENT ROW'), 'numeric rolling aliases should use native non-null frame size')
   assert(sql.includes('"sum3"'), 'rolling-sum should name result')
@@ -4521,6 +4521,25 @@ if (hasDuckDB) {
     assert(all.outputText === input, all.outputText)
     const empty = await pipeline('csv | filter "qty > 5" | csv', { engine: 'duckdb' }).run({ input })
     assert(empty.outputText === '"item,code",qty\n', empty.outputText)
+  })
+
+  await test('duckdb ordered stages, CSV limits and temporal values', async () => {
+    const rows = 'x,id,_rn,_total,__tf_window_nn\n3,a,7,9,3\n1,b,8,7,1\n2,a,9,8,2\n'
+    for (const [dsl, input = rows] of [
+      ['csv | tail 2 | csv'], ['csv | sort x | rolling-sum x 2 total | csv'],
+      ['csv | sort x | rowid id result=n | csv'], ['csv | select x | rowid result=n | csv'],
+      ['csv | rowid result=n | select x,n | csv'], ['csv skip=1 | csv', 'metadata,here\nx,id\n3,a\n1,b\n'],
+      ['csv delimiter=; | csv header=false', 'a;b\n1;"hi,there"\n2;next\n'],
+      ['csv n_max=1 | csv'], ['csv header=false | csv', 'Alice,10\nBob,20\n'],
+      ['csv | csv', 'day,ts\n2026-03-16,1969-12-31T23:59:59.123456Z\n2026-03-17,2026-03-17T00:00:00.654321Z\n']
+    ]) {
+      const expected = await pipeline(dsl).run({ input, allowBlocking: true })
+      const actual = await pipeline(dsl, { engine: 'duckdb' }).run({ input })
+      assert(actual.outputText === expected.outputText, dsl + '\n' + actual.outputText)
+    }
+    for (const dsl of ['csv | jsonl', 'jsonl | csv', 'csv strict=true | csv']) {
+      await assertRejects(() => pipeline(dsl, { engine: 'duckdb' }).run({ inputFile: 'never-open.csv' }), /DuckDB.*CSV/)
+    }
   })
 
   await test('duckdb filter', async () => {
