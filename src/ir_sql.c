@@ -203,9 +203,12 @@ static const char *map_func_name(const char *name) {
 }
 
 /* Keep epoch seconds integral, including the second before time zero.
- * Dividing microseconds directly avoids rounding at day boundaries. */
-static const char epoch_begin[] = "list_transform([epoch_us(";
-static const char epoch_end[] = ")], us -> us // 1000000 - if(us % 1000000 < 0, 1, 0))[1]";
+ * Dividing microseconds directly avoids rounding at day boundaries.
+ * Use list comprehensions to bind operands once across DuckDB versions.
+ * DuckDB 2 disables arrow lambdas and versions before 1.3 lack the new lambda syntax. */
+static const char epoch_begin[] =
+    "[us // 1000000 - if(us % 1000000 < 0, 1, 0) FOR us IN [epoch_us(";
+static const char epoch_end[] = ")]][1]";
 
 static int expr_to_sql(const tf_expr *e, strbuf *sb);
 
@@ -434,11 +437,11 @@ static int expr_to_sql(const tf_expr *e, strbuf *sb) {
           sql_quote_ident(sb, value->col_name);
           sb_append(sb, ")");
         } else {
-          sb_append(sb, "list_transform([row(");
+          sb_append(sb, "[cast_to_type(date_trunc(v[2], v[1]), v[1]) FOR v IN [row(");
           if (expr_to_sql(value, sb) != 0) return -1;
           sb_append(sb, ", ");
           if (expr_to_sql(unit, sb) != 0) return -1;
-          sb_append(sb, ")], v -> cast_to_type(date_trunc(v[2], v[1]), v[1]))[1]");
+          sb_append(sb, ")]][1]");
         }
         return 0;
       }
@@ -454,9 +457,9 @@ static int expr_to_sql(const tf_expr *e, strbuf *sb) {
       }
 
       if (!strcmp(name, "sqrt")) {
-        sb_append(sb, "sqrt(list_transform([");
+        sb_append(sb, "sqrt([if(x >= 0, x, NULL) FOR x IN [");
         if (expr_to_sql(e->func.args[0], sb) != 0) return -1;
-        sb_append(sb, "], x -> if(x >= 0, x, NULL))[1])");
+        sb_append(sb, "]][1])");
         return 0;
       }
 
@@ -466,12 +469,16 @@ static int expr_to_sql(const tf_expr *e, strbuf *sb) {
         const char *lower = "abcdefghijklmnopqrstuvwxyz";
         const char *upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         int title = !strcmp(name, "initcap"), up = !strcmp(name, "upper");
-        sb_append(sb, title ? "array_to_string(list_transform(regexp_extract_all(CAST(" : "translate(CAST(");
+        if (title) {
+          sb_appendf(sb, "array_to_string([translate(left(w, 1), '%s', '%s') || "
+                     "translate(substr(w, 2), '%s', '%s') FOR w IN regexp_extract_all(CAST(",
+                     lower, upper, upper, lower);
+        } else {
+          sb_append(sb, "translate(CAST(");
+        }
         if (expr_to_sql(e->func.args[0], sb) != 0) return -1;
         if (title) {
-          sb_append(sb, " AS VARCHAR), '[^[:space:]_-]+|[[:space:]_-]+'), w -> ");
-          sb_appendf(sb, "translate(left(w, 1), '%s', '%s') || translate(substr(w, 2), '%s', '%s')), '')",
-                     lower, upper, upper, lower);
+          sb_append(sb, " AS VARCHAR), '[^[:space:]_-]+|[[:space:]_-]+')], '')");
         } else {
           sb_appendf(sb, " AS VARCHAR), '%s', '%s')", up ? lower : upper, up ? upper : lower);
         }
@@ -503,17 +510,7 @@ static int expr_to_sql(const tf_expr *e, strbuf *sb) {
       if (slice || take || lpad || !strcmp(name, "pad_right") || !strcmp(name, "rpad")) {
         /* Bind the operands once. Repeating child SQL for each length or
          * boundary check would grow exponentially for nested calls. */
-        sb_append(sb, "list_transform([row(CAST(");
-        if (expr_to_sql(e->func.args[0], sb) != 0) return -1;
-        sb_append(sb, " AS VARCHAR), TRY_CAST(trunc(");
-        if (expr_to_sql(e->func.args[1], sb) != 0) return -1;
-        sb_append(sb, ") AS BIGINT)");
-        if (n == 3) {
-          sb_append(sb, slice ? ", TRY_CAST(trunc(" : ", CAST(");
-          if (expr_to_sql(e->func.args[2], sb) != 0) return -1;
-          sb_append(sb, slice ? ") AS BIGINT)" : " AS VARCHAR)");
-        }
-        sb_append(sb, ")], v -> ");
+        sb_append(sb, "[");
         if (slice) {
           if (n == 3) sb_append(sb, "left(");
           sb_append(sb, "substr(v[1], if(v[2] < 0 OR v[2] IS NULL, v[2], least(v[2], length(v[1])) + 1))");
@@ -525,7 +522,17 @@ static int expr_to_sql(const tf_expr *e, strbuf *sb) {
                      lpad ? "lpad" : "rpad");
           sb_append(sb, n == 3 ? "coalesce(nullif(left(v[3], 1), ''), ' ')))" : "' '))");
         }
-        sb_append(sb, ")[1]");
+        sb_append(sb, " FOR v IN [row(CAST(");
+        if (expr_to_sql(e->func.args[0], sb) != 0) return -1;
+        sb_append(sb, " AS VARCHAR), TRY_CAST(trunc(");
+        if (expr_to_sql(e->func.args[1], sb) != 0) return -1;
+        sb_append(sb, ") AS BIGINT)");
+        if (n == 3) {
+          sb_append(sb, slice ? ", TRY_CAST(trunc(" : ", CAST(");
+          if (expr_to_sql(e->func.args[2], sb) != 0) return -1;
+          sb_append(sb, slice ? ") AS BIGINT)" : " AS VARCHAR)");
+        }
+        sb_append(sb, ")]][1]");
         return 0;
       }
 

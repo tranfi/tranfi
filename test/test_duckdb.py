@@ -938,6 +938,16 @@ def test_expr_dynamic_date_trunc_parity():
     assert_parity('csv | derive y=date_trunc(col(x),col(unit)) | csv', data, ordered=True)
 
 
+def test_nested_expression_bindings_match_input_column_names():
+    data = b'us,x,w,v\n1969-12-31,4,hELLo,2\n2024-02-29,-1,ab-CD,3\n'
+    dsl = (
+        "csv | derive seconds=epoch(col(us)) root=sqrt(col(x)) "
+        "part=substr(initcap(col(w)),0,col(v)) "
+        "start=date_trunc(date_trunc(col(us),'month'),'year') | csv"
+    )
+    assert_parity(dsl, data, ordered=True)
+
+
 def test_expr_timestamp_trunc_parity():
     data = b'id,x\n1,2024-02-29T23:59:59Z\n'
     assert_parity("csv | derive y=date_trunc(col(x),'month') | csv", data, ordered=True)
