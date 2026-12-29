@@ -10,34 +10,37 @@ const vectors = require('./vectors/prepared_transform_v1.json')
 
 const schema = [{ id: 'x0', dtype: 'float64' }]
 
-function largeCancellationFixture() {
-  const id = `x${'a'.repeat(4 * 1024 * 1024)}`
-  const recipe = structuredClone(vectors.recipes.numeric_none_none)
-  recipe.columns[0].sourceId = id
-  return {
-    recipe,
-    schema: [{ id, name: 'large feature', dtype: 'float64' }],
-    limits: {
-      maxRecipeBytes: 8 * 1024 * 1024,
-      maxStringBytes: 8 * 1024 * 1024
+// Hold the real Wasm poll until the parent has handled its notification.
+// The signal still travels through the client and the worker must return 109.
+async function checkCancellation(workerPath, phase, run) {
+  const gate = new Int32Array(new SharedArrayBuffer(4))
+  const worker = new Worker(`
+    const { parentPort, workerData: { workerPath, phase, gate } } = require('worker_threads')
+    const send = parentPort.postMessage.bind(parentPort)
+    parentPort.postMessage = (msg, transfers) => {
+      send(msg, transfers)
+      if (msg.type === 'transform-ready' && msg.phase === phase) {
+        if (Atomics.wait(gate, 0, 0, 10000) === 'timed-out') throw Error('missing abort acknowledgement')
+      }
     }
+    require(workerPath)
+  `, { eval: true, workerData: { workerPath, phase, gate } })
+  const client = createWorkerClient(worker, { terminateOnDispose: true })
+  const controller = new AbortController()
+  try {
+    await assert.rejects(run(client, {
+      signal: controller.signal,
+      onReady(current) {
+        if (current !== phase) return
+        controller.abort()
+        Atomics.store(gate, 0, 1)
+        Atomics.notify(gate, 0)
+      }
+    }), error => error instanceof native.TranfiTransformError && error.code === 109)
+    assert.equal(Atomics.load(gate, 0), 1)
+  } finally {
+    await client.dispose()
   }
-}
-
-function buildNativePlan(fixture) {
-  const recipe = native.TransformRecipe.fromJSON(fixture.recipe, {
-    limits: fixture.limits
-  })
-  const analyzer = recipe.analyzer(fixture.schema, {
-    limits: fixture.limits
-  })
-  analyzer.push({ rows: 1, columns: [new Float64Array([1])] })
-  const plan = analyzer.finalize()
-  const bytes = plan.toBytes({ limits: fixture.limits })
-  plan.close()
-  analyzer.close()
-  recipe.close()
-  return bytes
 }
 
 function doubleBits(value) {
@@ -388,103 +391,14 @@ async function main() {
     onehotRecipe.close()
 
     if (typeof SharedArrayBuffer !== 'undefined') {
-      const controller = new AbortController()
-      const rows = 8 * 1024 * 1024
-      const values = new Float64Array(rows)
-      values.fill(1)
-      let ready = false
-      await assert.rejects(
-        client.analyzeTransform(
-          vectors.recipes.numeric_none_none,
-          schema,
-          { rows, columns: [values] },
-          {
-            signal: controller.signal,
-            onReady(phase) {
-              if (phase === 'analyze' && !ready) {
-                ready = true
-                setTimeout(() => controller.abort(), 25)
-              }
-            }
-          }
-        ),
-        (error) => error instanceof native.TranfiTransformError
-          && error.code === 109
-      )
-      assert.equal(ready, true)
-
-      const large = largeCancellationFixture()
-      const largePlanBytes = buildNativePlan(large)
-
-      const finalizeController = new AbortController()
-      let finalizeReady = false
-      await assert.rejects(
-        client.analyzeTransform(
-          large.recipe,
-          large.schema,
-          { rows: 1, columns: [new Float64Array([1])] },
-          {
-            limits: large.limits,
-            signal: finalizeController.signal,
-            onReady(phase) {
-              if (phase === 'finalize' && !finalizeReady) {
-                finalizeReady = true
-                finalizeController.abort()
-              }
-            }
-          }
-        ),
-        (error) => error instanceof native.TranfiTransformError
-          && error.code === 109
-      )
-      assert.equal(finalizeReady, true)
-
-      const importController = new AbortController()
-      let importReady = false
-      await assert.rejects(
-        client.applyTransform(
-          largePlanBytes,
-          large.schema,
-          { rows: 1, columns: [new Float64Array([1])] },
-          {
-            limits: large.limits,
-            signal: importController.signal,
-            onReady(phase) {
-              if (phase === 'import' && !importReady) {
-                importReady = true
-                importController.abort()
-              }
-            }
-          }
-        ),
-        (error) => error instanceof native.TranfiTransformError
-          && error.code === 109
-      )
-      assert.equal(importReady, true)
-
-      const applyController = new AbortController()
-      const applyRows = 4 * 1024 * 1024
-      let applyReady = false
-      await assert.rejects(
-        client.applyTransform(
-          largePlanBytes,
-          large.schema,
-          { rows: applyRows, columns: [new Float64Array(applyRows)] },
-          {
-            limits: large.limits,
-            signal: applyController.signal,
-            onReady(phase) {
-              if (phase === 'apply' && !applyReady) {
-                applyReady = true
-                applyController.abort()
-              }
-            }
-          }
-        ),
-        (error) => error instanceof native.TranfiTransformError
-          && error.code === 109
-      )
-      assert.equal(applyReady, true)
+      for (const phase of ['analyze', 'finalize']) {
+        await checkCancellation(workerPath, phase, (target, options) =>
+          target.analyzeTransform(vectors.recipes.numeric_mean_standard, schema, analyzeTable, options))
+      }
+      for (const phase of ['import', 'apply']) {
+        await checkCancellation(workerPath, phase, (target, options) =>
+          target.applyTransform(planBytes, schema, analyzeTable, options))
+      }
     }
   } finally {
     await client.dispose()

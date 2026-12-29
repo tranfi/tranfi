@@ -31,14 +31,21 @@ static inline void tf_sum_add_integer(double *value, double *correction, int64_t
     if (residual) tf_sum_add(value, correction, (double)residual);
 }
 
+/* strtod can signal underflow for a representable nonzero subnormal.
+ * Callers check their own token boundaries and nonfinite literal policy. */
+static inline int tf_strtod_in_range(const char *s, char **end, double *out) {
+    errno = 0;
+    *out = strtod(s, end);
+    return !errno || (errno == ERANGE && isfinite(*out) && *out != 0.0);
+}
+
 static inline int tf_parse_aggregate_number(const char *s, double *out) {
     if (!s) return 0;
     while (*s && isspace((unsigned char)*s)) s++;
     if (!*s) return 0;
-    errno = 0;
-    char *end = NULL;
-    double v = strtod(s, &end);
-    if (end == s || errno == ERANGE || !isfinite(v)) return 0;
+    char *end;
+    double v;
+    if (!tf_strtod_in_range(s, &end, &v) || end == s || !isfinite(v)) return 0;
     while (*end && isspace((unsigned char)*end)) end++;
     if (*end != '\0') return 0;
     *out = v;

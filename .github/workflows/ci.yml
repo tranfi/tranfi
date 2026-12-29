@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'src/**'
+      - 'bench/**'
       - 'test/**'
       - 'scripts/**'
       - 'py/**'
@@ -18,6 +19,7 @@ on:
     branches: [main]
     paths:
       - 'src/**'
+      - 'bench/**'
       - 'test/**'
       - 'scripts/**'
       - 'py/**'
@@ -36,6 +38,29 @@ permissions:
   contents: read
 
 jobs:
+  csv-performance:
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !github.event.created)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          path: base
+      - name: Build both release CLIs
+        run: |
+          for tree in base .; do
+            cmake -S "$tree" -B "$tree/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+            cmake --build "$tree/build" --target tranfi_cli
+          done
+      - name: Check CSV output and median CPU time
+        run: python3 bench/check_csv.py base/build/tranfi build/tranfi > csv-performance.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csv-performance
+          path: csv-performance.json
+
   hardening:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest

@@ -2163,7 +2163,7 @@ tf_transform_code tf_transform_plan_export(
         goto done;
     }
     memcpy(result, "TFTR", 4);
-    write_u16_le(result + 4, 1);
+    write_u16_le(result + 4, TF_TRANSFORM_PLAN_FORMAT);
     write_u16_le(result + 6, 0);
     write_u32_le(result + 8, 52);
     write_u64_le(result + 12, (uint64_t)payload_len);
@@ -2208,10 +2208,10 @@ tf_transform_code tf_transform_plan_import(
     if (len < 52 || memcmp(bytes, "TFTR", 4) != 0)
         return tf_transform_set_error(
             error, TF_TRANSFORM_CORRUPT_PLAN, "invalid TFTR envelope");
-    if (read_u16_le(bytes + 4) != 1)
+    if (read_u16_le(bytes + 4) != TF_TRANSFORM_PLAN_FORMAT)
         return tf_transform_set_error(
             error, TF_TRANSFORM_UNSUPPORTED_VERSION,
-            "TFTR envelope version is unsupported");
+            "unsupported TFTR format version, refit the transform");
     if (read_u16_le(bytes + 6) != 0)
         return tf_transform_set_error(
             error, TF_TRANSFORM_UNSUPPORTED_VERSION,

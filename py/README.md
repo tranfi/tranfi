@@ -166,14 +166,15 @@ for chunk in p.iter_chunks(input_file='data.csv'):
 events = tf.pipeline('jsonl | jsonl')
 result = events.run(input_file='events.jsonl.gz')
 
-# Multiple files stream sequentially through one pipeline.
+# Each file starts with the same header.
+shards = tf.pipeline('csv skip_repeated_header=true | csv')
 parts = ['part-a.csv', 'part-b.csv']
-result = p.run(input_files=parts, source_column='src')
-for chunk in p.iter_chunks(input_files=parts, source_column='src'):
+result = shards.run(input_files=parts, source_column='src')
+for chunk in shards.iter_chunks(input_files=parts, source_column='src'):
     process(chunk)
 ```
 
-`source_column` appends the path for each input row without preloading file contents. Tranfi flushes decoder input at each file boundary so an unterminated final record belongs to the correct source file. Repeated headers are kept by default. Use `tf.codec.csv(skip_repeated_header=True)` to skip a later file's first non-comment record when it exactly matches the original header; matching rows inside a file remain data.
+`source_column` appends the path for each input row without preloading file contents. Tranfi flushes decoder input at each file boundary so an unterminated final record belongs to the correct source file. By default Tranfi treats a repeated header as data, which can cause a type conflict. Use `tf.codec.csv(skip_repeated_header=True)` to skip the first non-comment record of each later file when it matches the original header exactly. Matching rows inside a file remain data.
 
 ### Prepared reusable transforms
 
@@ -193,7 +194,6 @@ import tranfi as tf
 recipe_spec = {
     'format': 'tranfi.transform-recipe',
     'version': 1,
-    'policyVersion': 1,
     'outputDtype': 'float64',
     'semanticLimits': {
         'maxOutputColumns': 65536,
@@ -239,6 +239,14 @@ output buffer. NumPy and SciPy are optional consumers, not dependencies.
 
 <details markdown="1">
 <summary>Available methods, missing values and kind inference</summary>
+
+Mean imputation sums the observed values exactly before rounding the mean.
+For `[1e16, 1, -1e16]` the fill value is `1/3`. Standard scaling keeps the
+part of the center lost to rounding, so population scaling of
+`[1e16, 1e16 + 2]` gives `[-1, 1]`. The analyzer counts this extra storage
+against its limits only for columns that need a mean or standard scaling.
+
+Tranfi 0.3 writes TFTR format 2. Refit plans saved by earlier versions.
 
 Recipe fields use the same names in all bindings.
 
@@ -362,7 +370,10 @@ tf.pipeline([tf.codec.jsonl(), tf.ops.sort(['name']), tf.codec.csv_encode()])
 | Drop blank rows | `skip_empty_rows=True` | Otherwise blank physical rows after the header become all-null rows |
 | Read CSV shards | `skip_repeated_header=True` | Skips matching headers only at explicit file boundaries |
 
-To preserve identifiers like `001`, use `csv infer=false | cast price=float64 | csv`.
+Use `tf.codec.csv(string_columns=['id'])` or `csv string_columns=id` to preserve IDs like
+`001` while inferring prices. `setdiff`, `intersect` and their `-all` variants
+also read the matching lookup key as text. To specify the price type
+explicitly, use `csv infer=false | cast price=float64 | csv`.
 The corresponding Cast step is `tf.ops.cast(price='float64')`. Invalid targets such as
 `f64` fail plan validation under every error policy. A missing source column
 fails when the input schema becomes known.
@@ -478,9 +489,16 @@ Example: `tf.ops.across(['starts_with(score_)'], fn='round')` replaces selected 
 
 | Method | Description |
 |--------|-------------|
-| `ops.stats(stats_list)` | Column statistics. Stats: `count`, `min`, `max`, `sum`, `avg`, `stddev`, `variance`, `median`, `p25`, `p75`, `p90`, `p99`, `distinct`, `hist`, `sample` |
+| `ops.stats(stats_list=None, *, exact_limit=None)` | `count`, `missing`, `complete_rate`, `min`, `max`, `sum`, `avg`, `stddev`, `var`, `skewness`, `kurtosis`, `median`, `p25`, `p75`, `distinct`, `hist`, `sample` |
+| `ops.scan(stats_list=None, *, exact_limit=None)` | Same statistics with profiling defaults, including estimated distinct counts and a histogram. |
 | `ops.frequency(columns, max_values=None, max_state_bytes=None, overflow=None, other=None, audit=False, audit_limit=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Value counts; `overflow="other"` can emit bounded category-overflow audit records with privacy controls |
 | `ops.group_agg(group_by, aggs)` | Group by + aggregate. `count` on a column counts non-null values; `column='*'` counts rows. |
+
+By default `stats` and `scan` compute exact quartiles through 256 numeric
+values, then compact sorted groups into weighted samples. Estimates can
+depend on row order. Use `ops.stats(['median'], exact_limit=10000)`
+for exact binary64 ranks with linear interpolation. A column exceeding the
+limit fails the operation. Nulls do not count toward the limit.
 
 <!-- readme-test: python-api -->
 ```python
@@ -784,10 +802,24 @@ policy. Older readers that only support discovery for strings reject fixed
 UTF-8 plans. Transform limits bound category counts, string bytes, retained
 memory and output width.
 
-CSV decoding optionally accepts `infer_batches=True` for consumers that reconcile
-batch schemas. Ordinary pipelines still freeze inference at the first batch.
-`safe_integers=True` rejects integer tokens that would lose precision when inferred
-as float64; pure int64 columns remain exact. These options are accepted by both
-`codec.csv` and `codec.csv_decode`.
+`codec.csv` and `codec.csv_decode` infer initial types from the first batch.
+A decimal such as `12.5` after 1,500 integer prices widens the current and
+later batches to float64. Incompatible values such as late text in a numeric
+column raise an error with the data row and column by default.
+Use `type_errors='null'` to replace ordinary conflicts with nulls.
+Use `infer_batches=True` only for consumers that reconcile batch schemas.
+The precision check still covers earlier integer batches in this mode.
+
+Integer columns read `-0` as zero. CSV writes floating negative zero as `-0.0`.
+An initial sample of only integer tokens containing a value beyond int64
+defaults to text. A later decimal conflicts with that type.
+A decimal can widen earlier integers to float64 only if every one stays
+exact. For example, 9007199254740992 can widen and 9007199254740993
+cannot. If the integer prefix contains values outside ±9007199254740991,
+later integer tokens must also stay exact. In a decimal-first column
+later integers may round. Use `safe_integers=True`
+to reject all out-of-safe-range integers in floating columns.
+Use `infer=False` for literal identifiers or follow it with
+`ops.cast(x='float64', on_error='fail')` to read known measurements as floats.
 
 Group aggregation accepts `sum`, `avg` (`mean`), `count`, `min` and `max`. Unknown functions or column names are errors. In the DSL use `group-agg city amount:sum score:avg *:count`; a bare `count` is not an aggregation specification. Output names default to `column_function` in both execution and schema inspection.

@@ -3811,7 +3811,7 @@ static void test_pipeline_key_state_caps(void) {
 static void test_version(void) {
     const char *v = tf_version();
     assert(v != NULL);
-    assert(strcmp(v, "0.2.6") == 0);
+    assert(strcmp(v, "0.3.0") == 0);
 }
 
 static void test_pipeline_combined(void) {
@@ -11995,6 +11995,22 @@ static void test_pipeline_join_caps(void) {
     assert(tf_pipeline_finish(p) == TF_OK);
     tf_pipeline_free(p);
 
+    /* The limit is hit in the first of several decoded batches. Under ASan
+     * this also verifies cleanup of the remaining batches on early exit. */
+    f = fopen(lookup_path, "w");
+    assert(f != NULL);
+    fprintf(f, "id\n");
+    for (int i = 0; i < 4097; ++i) fprintf(f, "%d\n", i);
+    fclose(f);
+    const char *ops[] = {"join", "setdiff"};
+    for (size_t i = 0; i < 2; ++i) {
+        snprintf(plan, sizeof(plan),
+            "{\"steps\":[{\"op\":\"codec.csv.decode\",\"args\":{\"batch_size\":1}},"
+            "{\"op\":\"%s\",\"args\":{\"file\":\"%s\",%s,\"max_lookup_rows\":2}},"
+            "{\"op\":\"codec.csv.encode\",\"args\":{}}]}",
+            ops[i], lookup_path, i ? "\"columns\":[\"id\"]" : "\"on\":\"id\"");
+        assert_push_cap_error(plan, "id\n1\n", "max_lookup_rows=2");
+    }
     remove(lookup_path);
 }
 
@@ -12500,13 +12516,9 @@ static void test_pipeline_set_ops_spill_preserves_left_order(void) {
     assert(p != NULL);
     const char *mismatch_csv = "id,name\n,Empty\n1,A\n";
     assert(tf_pipeline_push(p, (const uint8_t *)mismatch_csv, strlen(mismatch_csv)) == TF_OK);
-    assert(tf_pipeline_finish(p) == TF_OK);
-    n = tf_pipeline_pull(p, TF_CHAN_MAIN, out, sizeof(out) - 1);
-    assert(n == 0);
-    stats_n = tf_pipeline_pull(p, TF_CHAN_STATS, stats, sizeof(stats) - 1);
-    assert(stats_n > 0);
-    stats[stats_n] = 0;
-    assert(strstr((char *)stats, "\"lookup_keys\":0") != NULL);
+    assert(tf_pipeline_finish(p) == TF_ERROR);
+    assert(tf_pipeline_error(p) && strstr(tf_pipeline_error(p), "input and lookup key types differ"));
+    assert(tf_pipeline_pull(p, TF_CHAN_MAIN, out, sizeof(out)) == 0);
     tf_pipeline_free(p);
 
     assert(rmdir(spill_dir) == 0);
@@ -14089,6 +14101,28 @@ static void test_pipeline_split_data(void) {
     assert(strcmp(out, out2) == 0);
 }
 
+static void test_csv_encoder_rejects_reordered_columns(void) {
+    tf_encoder *enc = tf_csv_encoder_create(NULL);
+    tf_buffer out;
+    tf_buffer_init(&out);
+    assert(enc);
+    for (int reversed = 0; reversed < 2; ++reversed) {
+        tf_batch *b = tf_batch_create(2, 1);
+        assert(b);
+        for (size_t c = 0; c < 2; ++c) {
+            assert(tf_batch_set_schema(b, c, c == (size_t)reversed ? "x" : "y", TF_TYPE_INT64) == TF_OK);
+            assert(tf_batch_set_int64(b, 0, c, (int64_t)c) == TF_OK);
+        }
+        assert(tf_batch_expose_row(b, 0) == TF_OK);
+        assert(enc->encode(enc, b, &out) == (reversed ? TF_ERROR : TF_OK));
+        tf_batch_free(b);
+        assert(tf_buffer_readable(&out) == strlen("x,y\n0,1\n"));
+    }
+    assert(tf_last_error() && strstr(tf_last_error(), "output columns changed"));
+    enc->destroy(enc);
+    tf_buffer_free(&out);
+}
+
 static void test_pipeline_onehot(void) {
     char out[2048];
     run_dsl("csv | onehot color | csv",
@@ -14718,6 +14752,7 @@ int main(int argc, char **argv) {
     TEST(test_pipeline_label_encode_category_policy);
     TEST(test_pipeline_anomaly);
     TEST(test_pipeline_split_data);
+    TEST(test_csv_encoder_rejects_reordered_columns);
     TEST(test_pipeline_onehot);
     TEST(test_pipeline_onehot_drop);
     TEST(test_pipeline_onehot_category_policy);

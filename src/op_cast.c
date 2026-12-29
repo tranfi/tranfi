@@ -5,6 +5,7 @@
  */
 
 #include "internal.h"
+#include "aggregate.h"
 #include "op_options.h"
 #include "date_utils.h"
 #include "cJSON.h"
@@ -115,24 +116,11 @@ static int only_ascii_ws(const char *s) {
     return 1;
 }
 
-static int strict_int_parse_ok(const char *s, const char **reason) {
-    char *end = NULL;
-    errno = 0;
-    (void)strtoll(s ? s : "", &end, 10);
-    if (!s || end == s) { if (reason) *reason = "invalid_integer"; return 0; }
-    if (errno == ERANGE) { if (reason) *reason = "integer_out_of_range"; return 0; }
-    if (!only_ascii_ws(end)) { if (reason) *reason = "trailing_characters"; return 0; }
-    return 1;
-}
-
-static int strict_float_parse_ok(const char *s, const char **reason) {
-    char *end = NULL;
-    errno = 0;
-    (void)strtod(s ? s : "", &end);
-    if (!s || end == s) { if (reason) *reason = "invalid_float"; return 0; }
-    if (errno == ERANGE) { if (reason) *reason = "float_out_of_range"; return 0; }
-    if (!only_ascii_ws(end)) { if (reason) *reason = "trailing_characters"; return 0; }
-    return 1;
+static const char *numeric_cast_error(const char *s, const char *end, int in_range,
+                                      const char *invalid, const char *outside) {
+    if (!s || end == s) return invalid;
+    if (!in_range) return outside;
+    return only_ascii_ws(end) ? NULL : "trailing_characters";
 }
 
 static size_t trim_date_input(const char **s) {
@@ -284,8 +272,11 @@ static int cast_process(tf_step *self, tf_batch *in, tf_batch **out,
                     else failure_reason = "integer_out_of_range";
                 } else if (src_t == TF_TYPE_STRING) {
                     const char *s = tf_batch_get_string(in, r, c);
-                    v = strtoll(s ? s : "", NULL, 10);
-                    strict_int_parse_ok(s, &failure_reason);
+                    char *end;
+                    errno = 0;
+                    v = strtoll(s ? s : "", &end, 10);
+                    failure_reason = numeric_cast_error(s, end, errno != ERANGE,
+                                                        "invalid_integer", "integer_out_of_range");
                 } else if (src_t == TF_TYPE_BOOL) v = tf_batch_get_bool(in, r, c) ? 1 : 0;
                 else if (src_t == TF_TYPE_TIMESTAMP) v = tf_batch_get_timestamp(in, r, c);
                 else failure_reason = "unsupported_conversion";
@@ -295,8 +286,10 @@ static int cast_process(tf_step *self, tf_batch *in, tf_batch **out,
                 if (src_t == TF_TYPE_INT64) v = (double)tf_batch_get_int64(in, r, c);
                 else if (src_t == TF_TYPE_STRING) {
                     const char *s = tf_batch_get_string(in, r, c);
-                    v = strtod(s ? s : "", NULL);
-                    strict_float_parse_ok(s, &failure_reason);
+                    char *end;
+                    int in_range = tf_strtod_in_range(s ? s : "", &end, &v);
+                    failure_reason = numeric_cast_error(s, end, in_range,
+                                                        "invalid_float", "float_out_of_range");
                 } else if (src_t == TF_TYPE_BOOL) v = tf_batch_get_bool(in, r, c) ? 1.0 : 0.0;
                 else failure_reason = "unsupported_conversion";
                 write_rc = tf_batch_set_float64(ob, r, c, v);

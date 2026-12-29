@@ -69,6 +69,7 @@ static int dsl_add_array_duplicate(cJSON *arr, cJSON *src);
 static int add_audit_csv_arg(cJSON *args, const char *key, const char *spec);
 static char *trimmed_token_copy(const char *start, size_t len);
 static int add_comma_columns(cJSON *cols, const char *spec, char **error, const char *op_label);
+static cJSON *ensure_array_item(cJSON *parent, const char *name);
 
 /* ---- Token type ---- */
 
@@ -402,6 +403,9 @@ static cJSON *build_codec_args(const token_list *tokens, char **error) {
             int rc = TF_OK;
             if (!strcmp(key, "delimiter") || !strcmp(key, "comment")) {
                 rc = tf_json_add_string(args, key, val);
+            } else if (!strcmp(key, "string_columns")) {
+                cJSON *cols = ensure_array_item(args, key);
+                rc = cols ? add_comma_columns(cols, val, error, key) : TF_ERROR;
             } else if (strcmp(val, "true") == 0 || strcmp(val, "false") == 0) {
                 rc = tf_json_add_bool(args, key, strcmp(val, "true") == 0);
             } else {
@@ -2054,26 +2058,29 @@ fail:
 }
 
 static cJSON *build_stats_args(const token_list *tokens, char **error) {
-    /* stats [count,sum,avg,min,max] */
     cJSON *args = cJSON_CreateObject();
-    if (!args) {
-        set_oom_error_if_unset(error);
-        return NULL;
-    }
-    if (tokens->count >= 2) {
-        /* Parse comma-separated stat names */
-        cJSON *stats = cJSON_CreateArray();
-        if (!stats) goto oom;
-        for (size_t i = 1; i < tokens->count; i++) {
-            if (add_list_arg(stats, tokens, i, error) != TF_OK) {
-                cJSON_Delete(stats);
-                goto oom;
+    cJSON *stats = NULL;
+    if (!args) goto fail;
+    for (size_t i = 1; i < tokens->count; i++) {
+        const char *tok = tokens->items[i];
+        if (!strncmp(tok, "exact_limit=", 12)) {
+            size_t limit;
+            if (cJSON_GetObjectItemCaseSensitive(args, "exact_limit")) {
+                set_errorf(error, "duplicate exact_limit");
+                goto fail;
             }
+            if (dsl_parse_positive_size(tok + 12, "exact_limit", &limit, error) != TF_OK ||
+                tf_json_add_number(args, "exact_limit", (double)limit) != TF_OK) goto fail;
+        } else {
+            if (!stats) {
+                stats = cJSON_CreateArray();
+                if (!stats || tf_json_add_item(args, "stats", stats) != TF_OK) goto fail;
+            }
+            if (add_list_arg(stats, tokens, i, error) != TF_OK) goto fail;
         }
-        if (tf_json_add_item(args, "stats", stats) != TF_OK) goto oom;
     }
     return args;
-oom:
+fail:
     cJSON_Delete(args);
     set_oom_error_if_unset(error);
     return NULL;
@@ -5588,7 +5595,7 @@ static int format_stage(tf_buffer *out, const tf_ir_node *node, size_t index, si
         {"filter", "expr"}, {"validate", "expr"}, {"head", "n"}, {"skip", "n"}, {"tail", "n"},
         {"sample", "n"}, {"top", "n column"}, {"bottom-k", "n column"},
         {"select", "columns"}, {"reorder", "columns"}, {"dedup", "columns"}, {"unique", "columns"},
-        {"trim", "columns"}, {"fill-down", "columns"}, {"hash", "columns algorithm"}, {"stats", "stats"},
+        {"trim", "columns"}, {"fill-down", "columns"}, {"hash", "columns algorithm"}, {"stats", "stats"}, {"scan", "stats"},
         {"frequency", "columns"}, {"unpivot", "columns"}, {"clip", "column min max"}, {"bin", "column boundaries"},
         {"replace", "column pattern replacement"}, {"datetime", "column extract"}, {"explode", "column delimiter"},
         {"split", "column delimiter names"}, {"flatten", "separator"}, {"window", "column size func result"},

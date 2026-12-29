@@ -49,19 +49,6 @@ typedef struct {
 } pivot_map;
 
 typedef struct {
-    uint64_t ordinal;
-    uint8_t *nulls;
-    tf_owned_cell_value *cells;
-} pivot_spill_row;
-
-typedef struct {
-    FILE *file;
-    pivot_spill_row row;
-    int has_row;
-    int done;
-} pivot_run_reader;
-
-typedef struct {
     char      *name_column;
     char      *value_column;
     pivot_agg  agg;
@@ -102,18 +89,10 @@ typedef struct {
     tf_batch  *out_buf;
     uint64_t  *out_ordinals;
     size_t     out_ordinal_cap;
-    char     **run_paths;
-    size_t     n_runs;
-    size_t     cap_runs;
-    char     **out_run_paths;
-    size_t     n_out_runs;
-    size_t     cap_out_runs;
+    tf_spill_runs key_runs;
+    tf_spill_runs out_runs;
     size_t     run_seq;
     size_t     out_run_seq;
-    pivot_run_reader *readers;
-    size_t     n_readers;
-    pivot_run_reader *out_readers;
-    size_t     n_out_readers;
     int        key_merge_done;
     int        output_merge_started;
     int        output_merge_done;
@@ -150,7 +129,7 @@ static void pivot_accum_free(pivot_accum *a) {
 
 /* In-memory and sorted modes read a batch. Spill reads a single owned row. */
 static int pivot_accum_add(const pivot_state *st, pivot_accum *a, size_t idx,
-                           const tf_batch *in, size_t row, const pivot_spill_row *spill) {
+                           const tf_batch *in, size_t row, const tf_spill_row *spill) {
     if (idx >= a->n) return TF_ERROR;
     pivot_cell *cell = &a->cells[idx];
     if (st->agg == PIVOT_FIRST && cell->seen) return TF_OK;
@@ -384,7 +363,6 @@ static int pivot_emit_row(const pivot_state *st, tf_batch *ob, size_t out_row,
     return TF_OK;
 }
 
-
 static int pivot_set_output_schema_from_arrays(const pivot_state *st, tf_batch *ob) {
     for (size_t k = 0; k < st->n_pt; k++) {
         int sc = st->pt_cols ? st->pt_cols[k] : (int)k;
@@ -410,75 +388,6 @@ static int pivot_ensure_ordinals(uint64_t **ord, size_t *cap, size_t need) {
     return TF_OK;
 }
 
-static int pivot_write_exact(FILE *f, const void *ptr, size_t len) {
-    return fwrite(ptr, 1, len, f) == len ? TF_OK : TF_ERROR;
-}
-
-static int pivot_read_exact(FILE *f, void *ptr, size_t len) {
-    return fread(ptr, 1, len, f) == len ? TF_OK : TF_ERROR;
-}
-
-static int pivot_write_cell(FILE *f, const tf_batch *b, size_t r, size_t c) {
-    uint8_t is_null = tf_batch_is_null(b, r, c) ? 1 : 0;
-    if (pivot_write_exact(f, &is_null, sizeof(is_null)) != TF_OK) return TF_ERROR;
-    if (is_null) return TF_OK;
-    switch (b->col_types[c]) {
-        case TF_TYPE_BOOL: { uint8_t v = tf_batch_get_bool(b, r, c) ? 1 : 0; return pivot_write_exact(f, &v, sizeof(v)); }
-        case TF_TYPE_INT64: { int64_t v = tf_batch_get_int64(b, r, c); return pivot_write_exact(f, &v, sizeof(v)); }
-        case TF_TYPE_FLOAT64: { double v = tf_batch_get_float64(b, r, c); return pivot_write_exact(f, &v, sizeof(v)); }
-        case TF_TYPE_STRING: {
-            const char *str = tf_batch_get_string(b, r, c);
-            uint64_t len = str ? (uint64_t)strlen(str) : 0;
-            if (pivot_write_exact(f, &len, sizeof(len)) != TF_OK) return TF_ERROR;
-            return len ? pivot_write_exact(f, str, (size_t)len) : TF_OK;
-        }
-        case TF_TYPE_DATE: { int32_t v = tf_batch_get_date(b, r, c); return pivot_write_exact(f, &v, sizeof(v)); }
-        case TF_TYPE_TIMESTAMP: { int64_t v = tf_batch_get_timestamp(b, r, c); return pivot_write_exact(f, &v, sizeof(v)); }
-        default: return TF_OK;
-    }
-}
-
-static int pivot_read_cell_value(FILE *f, pivot_spill_row *row, tf_type type, size_t c) {
-    switch (type) {
-        case TF_TYPE_BOOL: { uint8_t v = 0; if (pivot_read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR; row->cells[c].b = v; return TF_OK; }
-        case TF_TYPE_INT64: { int64_t v = 0; if (pivot_read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR; row->cells[c].i64 = v; return TF_OK; }
-        case TF_TYPE_FLOAT64: { double v = 0; if (pivot_read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR; row->cells[c].f64 = v; return TF_OK; }
-        case TF_TYPE_STRING: {
-            uint64_t len = 0;
-            if (pivot_read_exact(f, &len, sizeof(len)) != TF_OK) return TF_ERROR;
-            if (len > (uint64_t)SIZE_MAX - 1) return TF_ERROR;
-            char *str = malloc((size_t)len + 1);
-            if (!str) return TF_ERROR;
-            if (len && pivot_read_exact(f, str, (size_t)len) != TF_OK) { free(str); return TF_ERROR; }
-            str[len] = '\0';
-            row->cells[c].str = str;
-            return TF_OK;
-        }
-        case TF_TYPE_DATE: { int32_t v = 0; if (pivot_read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR; row->cells[c].date = v; return TF_OK; }
-        case TF_TYPE_TIMESTAMP: { int64_t v = 0; if (pivot_read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR; row->cells[c].i64 = v; return TF_OK; }
-        default: return TF_OK;
-    }
-}
-
-static int pivot_spill_row_init(pivot_spill_row *row, size_t n_cols) {
-    row->ordinal = 0;
-    row->nulls = tf_callocarray_checked(n_cols ? n_cols : 1, sizeof(uint8_t));
-    row->cells = tf_callocarray_checked(n_cols ? n_cols : 1, sizeof(*row->cells));
-    if (!row->nulls || !row->cells) {
-        free(row->nulls);
-        free(row->cells);
-        row->nulls = NULL;
-        row->cells = NULL;
-        return TF_ERROR;
-    }
-    for (size_t c = 0; c < n_cols; c++) row->nulls[c] = 1;
-    return TF_OK;
-}
-
-static size_t pivot_reader_cols(const pivot_state *st, int output_reader) {
-    return output_reader ? (st->n_pt + st->n_names) : st->n_schema_cols;
-}
-
 static tf_type pivot_output_col_type(const pivot_state *st, size_t c) {
     if (c < st->n_pt) {
         int sc = st->pt_cols ? st->pt_cols[c] : (int)c;
@@ -487,108 +396,7 @@ static tf_type pivot_output_col_type(const pivot_state *st, size_t c) {
     return st->agg == PIVOT_COUNT ? TF_TYPE_INT64 : TF_TYPE_FLOAT64;
 }
 
-static tf_type pivot_reader_col_type(const pivot_state *st, int output_reader, size_t c) {
-    return output_reader ? pivot_output_col_type(st, c) : st->schema_types[c];
-}
-
-static void pivot_spill_row_clear_reader(const pivot_state *st, pivot_spill_row *row,
-                                         int output_reader) {
-    if (!row || !row->cells || !row->nulls) return;
-    size_t n_cols = pivot_reader_cols(st, output_reader);
-    for (size_t c = 0; c < n_cols; c++) {
-        if (!row->nulls[c] && pivot_reader_col_type(st, output_reader, c) == TF_TYPE_STRING) {
-            free(row->cells[c].str);
-        }
-        row->cells[c].str = NULL;
-        row->nulls[c] = 1;
-    }
-}
-
-static void pivot_spill_row_free_reader(const pivot_state *st, pivot_spill_row *row,
-                                        int output_reader) {
-    if (!row) return;
-    pivot_spill_row_clear_reader(st, row, output_reader);
-    free(row->nulls);
-    free(row->cells);
-    row->nulls = NULL;
-    row->cells = NULL;
-}
-
-static int pivot_reader_advance(pivot_state *st, pivot_run_reader *reader, int output_reader) {
-    if (!reader || !reader->file || reader->done) return 0;
-    size_t n_cols = pivot_reader_cols(st, output_reader);
-    pivot_spill_row_clear_reader(st, &reader->row, output_reader);
-    if (fread(&reader->row.ordinal, sizeof(reader->row.ordinal), 1, reader->file) != 1) {
-        if (feof(reader->file)) {
-            reader->done = 1;
-            reader->has_row = 0;
-            return 0;
-        }
-        tf_set_last_error("pivot spill: failed reading run file");
-        return -1;
-    }
-    for (size_t c = 0; c < n_cols; c++) {
-        uint8_t is_null = 1;
-        if (pivot_read_exact(reader->file, &is_null, sizeof(is_null)) != TF_OK) {
-            tf_set_last_error("pivot spill: corrupt run file");
-            return -1;
-        }
-        reader->row.nulls[c] = is_null ? 1 : 0;
-        tf_type type = pivot_reader_col_type(st, output_reader, c);
-        if (!reader->row.nulls[c] && pivot_read_cell_value(reader->file, &reader->row, type, c) != TF_OK) {
-            tf_set_last_error("pivot spill: corrupt run file");
-            return -1;
-        }
-    }
-    reader->has_row = 1;
-    return 1;
-}
-
-static void pivot_close_readers(pivot_state *st, int output_readers) {
-    pivot_run_reader **readers = output_readers ? &st->out_readers : &st->readers;
-    size_t *n_readers = output_readers ? &st->n_out_readers : &st->n_readers;
-    if (!*readers) return;
-    for (size_t i = 0; i < *n_readers; i++) {
-        if ((*readers)[i].file) fclose((*readers)[i].file);
-        pivot_spill_row_free_reader(st, &(*readers)[i].row, output_readers);
-    }
-    free(*readers);
-    *readers = NULL;
-    *n_readers = 0;
-}
-
-static void pivot_remove_paths(char ***paths, size_t *n, size_t *cap) {
-    for (size_t i = 0; i < *n; i++) {
-        if ((*paths)[i]) {
-            remove((*paths)[i]);
-            free((*paths)[i]);
-            (*paths)[i] = NULL;
-        }
-    }
-    free(*paths);
-    *paths = NULL;
-    *n = 0;
-    *cap = 0;
-}
-
-static int pivot_append_path(char ***paths, size_t *n, size_t *cap, char *path) {
-    if (*n == *cap) {
-        size_t need = 0;
-        size_t new_cap = 0;
-        if (tf_size_add(*n, 1, &need) != TF_OK ||
-            tf_size_grow_pow2(*cap, need, 8, &new_cap) != TF_OK) {
-            return TF_ERROR;
-        }
-        char **tmp = tf_reallocarray_checked(*paths, new_cap, sizeof(char *));
-        if (!tmp) return TF_ERROR;
-        *paths = tmp;
-        *cap = new_cap;
-    }
-    (*paths)[(*n)++] = path;
-    return TF_OK;
-}
-
-static const char *pivot_spill_name_str(const pivot_state *st, const pivot_spill_row *row,
+static const char *pivot_spill_name_str(const pivot_state *st, const tf_spill_row *row,
                                         char *buf, size_t buf_sz) {
     if (st->name_ci < 0 || row->nulls[(size_t)st->name_ci]) return NULL;
     size_t c = (size_t)st->name_ci;
@@ -603,40 +411,11 @@ static const char *pivot_spill_name_str(const pivot_state *st, const pivot_spill
     }
 }
 
-static int pivot_compare_batch_cell(const tf_batch *b, size_t ra, size_t rb, size_t c) {
-    int null_a = tf_batch_is_null(b, ra, c);
-    int null_b = tf_batch_is_null(b, rb, c);
-    if (null_a && null_b) return 0;
-    if (null_a) return 1;
-    if (null_b) return -1;
-    switch (b->col_types[c]) {
-        case TF_TYPE_BOOL: return (int)tf_batch_get_bool(b, ra, c) - (int)tf_batch_get_bool(b, rb, c);
-        case TF_TYPE_INT64: {
-            int64_t a = tf_batch_get_int64(b, ra, c), v = tf_batch_get_int64(b, rb, c);
-            return (a > v) - (a < v);
-        }
-        case TF_TYPE_FLOAT64: {
-            double a = tf_batch_get_float64(b, ra, c), v = tf_batch_get_float64(b, rb, c);
-            return (a > v) - (a < v);
-        }
-        case TF_TYPE_STRING: return strcmp(tf_batch_get_string(b, ra, c), tf_batch_get_string(b, rb, c));
-        case TF_TYPE_DATE: {
-            int32_t a = tf_batch_get_date(b, ra, c), v = tf_batch_get_date(b, rb, c);
-            return (a > v) - (a < v);
-        }
-        case TF_TYPE_TIMESTAMP: {
-            int64_t a = tf_batch_get_timestamp(b, ra, c), v = tf_batch_get_timestamp(b, rb, c);
-            return (a > v) - (a < v);
-        }
-        default: return 0;
-    }
-}
-
 static int pivot_compare_batch_key_rows(const pivot_state *st, size_t ra, size_t rb) {
     for (size_t k = 0; k < st->n_pt; k++) {
         int ci = st->pt_cols[k];
         if (ci < 0) continue;
-        int cmp = pivot_compare_batch_cell(st->buf, ra, rb, (size_t)ci);
+        int cmp = tf_compare_batch_key(st->buf, ra, rb, (size_t)ci, false);
         if (cmp != 0) return cmp;
     }
     char abuf[64], bbuf[64];
@@ -653,30 +432,14 @@ static int pivot_compare_batch_key_rows(const pivot_state *st, size_t ra, size_t
     return (oa > ob) - (oa < ob);
 }
 
-static int pivot_compare_spill_cell(const pivot_state *st, const pivot_spill_row *a,
-                                    const pivot_spill_row *b, size_t c) {
-    int null_a = a->nulls[c] != 0;
-    int null_b = b->nulls[c] != 0;
-    if (null_a && null_b) return 0;
-    if (null_a) return 1;
-    if (null_b) return -1;
-    switch (st->schema_types[c]) {
-        case TF_TYPE_BOOL: return (int)a->cells[c].b - (int)b->cells[c].b;
-        case TF_TYPE_INT64:
-        case TF_TYPE_TIMESTAMP: return (a->cells[c].i64 > b->cells[c].i64) - (a->cells[c].i64 < b->cells[c].i64);
-        case TF_TYPE_FLOAT64: return (a->cells[c].f64 > b->cells[c].f64) - (a->cells[c].f64 < b->cells[c].f64);
-        case TF_TYPE_STRING: return strcmp(a->cells[c].str, b->cells[c].str);
-        case TF_TYPE_DATE: return (a->cells[c].date > b->cells[c].date) - (a->cells[c].date < b->cells[c].date);
-        default: return 0;
-    }
-}
-
-static int pivot_compare_spill_key_rows(const pivot_state *st, const pivot_spill_row *a,
-                                        const pivot_spill_row *b) {
+static int pivot_compare_spill_key_rows(const pivot_state *st, const tf_spill_row *a,
+                                        const tf_spill_row *b) {
     for (size_t k = 0; k < st->n_pt; k++) {
         int ci = st->pt_cols[k];
         if (ci < 0) continue;
-        int cmp = pivot_compare_spill_cell(st, a, b, (size_t)ci);
+        size_t c = (size_t)ci;
+        int cmp = tf_compare_key_cells(st->schema_types[c], a->nulls[c], &a->cells[c],
+                                       st->schema_types[c], b->nulls[c], &b->cells[c]);
         if (cmp != 0) return cmp;
     }
     char abuf[64], bbuf[64];
@@ -769,7 +532,7 @@ static size_t pivot_estimated_spill_row_bytes(const pivot_state *st) {
 
 static int pivot_init_spill_schema(pivot_state *st, const tf_batch *in) {
     if (st->has_schema) {
-        if (tf_batch_reconcile_schema(st->buf, in, st->n_runs != 0) != TF_OK) return TF_ERROR;
+        if (tf_batch_reconcile_schema(st->buf, in, st->key_runs.count != 0) != TF_OK) return TF_ERROR;
         memcpy(st->schema_types, in->col_types, in->n_cols * sizeof(tf_type));
         return TF_OK;
     }
@@ -798,52 +561,14 @@ static int pivot_init_spill_schema(pivot_state *st, const tf_batch *in) {
     return TF_OK;
 }
 
-static int pivot_write_batch_run(pivot_state *st, tf_batch *batch, const uint64_t *ordinals,
-                                 size_t *indices, size_t n, int output_run) {
-    char *path = NULL;
-    FILE *f = tf_spill_open_run_file(st->spill, output_run ? "pivot-out" : "pivot-key", &path);
-    if (!f) return TF_ERROR;
-    for (size_t i = 0; i < n; i++) {
-        size_t r = indices[i];
-        uint64_t ordinal = ordinals[r];
-        if (pivot_write_exact(f, &ordinal, sizeof(ordinal)) != TF_OK) goto write_fail;
-        for (size_t c = 0; c < batch->n_cols; c++) {
-            if (pivot_write_cell(f, batch, r, c) != TF_OK) goto write_fail;
-        }
-    }
-    long pos = ftell(f);
-    if (pos > 0) st->spilled_bytes += (size_t)pos;
-    if (fclose(f) != 0) {
-        tf_set_last_error("pivot spill: failed closing run file");
-        remove(path);
-        free(path);
-        return TF_ERROR;
-    }
-    if (output_run) {
-        if (pivot_append_path(&st->out_run_paths, &st->n_out_runs, &st->cap_out_runs, path) != TF_OK) {
-            remove(path); free(path); return TF_ERROR;
-        }
-    } else {
-        if (pivot_append_path(&st->run_paths, &st->n_runs, &st->cap_runs, path) != TF_OK) {
-            remove(path); free(path); return TF_ERROR;
-        }
-    }
-    st->spill_runs_created++;
-    return TF_OK;
-
-write_fail:
-    tf_set_last_error("pivot spill: failed writing run file");
-    fclose(f);
-    remove(path);
-    free(path);
-    return TF_ERROR;
-}
-
 static int pivot_write_key_run(pivot_state *st) {
     if (!st->buf || st->buf->n_rows == 0) return TF_OK;
     size_t *idx = pivot_sorted_indices(st->buf->n_rows, 0, st);
     if (!idx) return TF_ERROR;
-    int rc = pivot_write_batch_run(st, st->buf, st->buf_ordinals, idx, st->buf->n_rows, 0);
+    int rc = tf_spill_write_run(&st->key_runs, st->spill, "pivot-key",
+                                st->buf, st->buf_ordinals, idx,
+                                st->buf->n_rows, &st->spilled_bytes);
+    if (rc == TF_OK) st->spill_runs_created++;
     free(idx);
     if (rc != TF_OK) return TF_ERROR;
     tf_batch_free(st->buf);
@@ -858,7 +583,10 @@ static int pivot_write_output_run(pivot_state *st) {
     if (!st->out_buf || st->out_buf->n_rows == 0) return TF_OK;
     size_t *idx = pivot_sorted_indices(st->out_buf->n_rows, 1, st);
     if (!idx) return TF_ERROR;
-    int rc = pivot_write_batch_run(st, st->out_buf, st->out_ordinals, idx, st->out_buf->n_rows, 1);
+    int rc = tf_spill_write_run(&st->out_runs, st->spill, "pivot-out",
+                                st->out_buf, st->out_ordinals, idx,
+                                st->out_buf->n_rows, &st->spilled_bytes);
+    if (rc == TF_OK) st->spill_runs_created++;
     free(idx);
     if (rc != TF_OK) return TF_ERROR;
     tf_batch_free(st->out_buf);
@@ -869,43 +597,13 @@ static int pivot_write_output_run(pivot_state *st) {
     return st->out_buf ? TF_OK : TF_ERROR;
 }
 
-static int pivot_open_readers(pivot_state *st, int output_readers) {
-    char **paths = output_readers ? st->out_run_paths : st->run_paths;
-    size_t n_paths = output_readers ? st->n_out_runs : st->n_runs;
-    pivot_run_reader **readers = output_readers ? &st->out_readers : &st->readers;
-    size_t *n_readers = output_readers ? &st->n_out_readers : &st->n_readers;
-    if (n_paths == 0) return TF_OK;
-    *readers = tf_callocarray_checked(n_paths, sizeof(pivot_run_reader));
-    if (!*readers) return TF_ERROR;
-    *n_readers = n_paths;
-    size_t n_cols = pivot_reader_cols(st, output_readers);
-    for (size_t i = 0; i < n_paths; i++) {
-        (*readers)[i].file = fopen(paths[i], "rb");
-        if (!(*readers)[i].file) {
-            tf_set_last_error("pivot spill: cannot reopen run file");
-            pivot_close_readers(st, output_readers);
-            return TF_ERROR;
-        }
-        if (pivot_spill_row_init(&(*readers)[i].row, n_cols) != TF_OK) {
-            pivot_close_readers(st, output_readers);
-            return TF_ERROR;
-        }
-        int rc = pivot_reader_advance(st, &(*readers)[i], output_readers);
-        if (rc < 0) {
-            pivot_close_readers(st, output_readers);
-            return TF_ERROR;
-        }
-    }
-    return TF_OK;
-}
-
 static int pivot_best_key_reader(const pivot_state *st) {
     int best = -1;
-    for (size_t i = 0; i < st->n_readers; i++) {
-        const pivot_run_reader *r = &st->readers[i];
-        if (!r->has_row || r->done) continue;
+    for (size_t i = 0; i < st->key_runs.count; i++) {
+        const tf_spill_reader *r = &st->key_runs.readers[i];
+        if (!r->has_row) continue;
         if (best < 0) { best = (int)i; continue; }
-        int cmp = pivot_compare_spill_key_rows(st, &r->row, &st->readers[best].row);
+        int cmp = pivot_compare_spill_key_rows(st, &r->row, &st->key_runs.readers[best].row);
         if (cmp < 0 || (cmp == 0 && i < (size_t)best)) best = (int)i;
     }
     return best;
@@ -913,18 +611,18 @@ static int pivot_best_key_reader(const pivot_state *st) {
 
 static int pivot_best_ordinal_reader(const pivot_state *st) {
     int best = -1;
-    for (size_t i = 0; i < st->n_out_readers; i++) {
-        const pivot_run_reader *r = &st->out_readers[i];
-        if (!r->has_row || r->done) continue;
+    for (size_t i = 0; i < st->out_runs.count; i++) {
+        const tf_spill_reader *r = &st->out_runs.readers[i];
+        if (!r->has_row) continue;
         if (best < 0) { best = (int)i; continue; }
         uint64_t a = r->row.ordinal;
-        uint64_t b = st->out_readers[best].row.ordinal;
+        uint64_t b = st->out_runs.readers[best].row.ordinal;
         if (a < b || (a == b && i < (size_t)best)) best = (int)i;
     }
     return best;
 }
 
-static int pivot_copy_spill_pt_values(tf_batch *dst, const pivot_state *st, const pivot_spill_row *row) {
+static int pivot_copy_spill_pt_values(tf_batch *dst, const pivot_state *st, const tf_spill_row *row) {
     if (tf_batch_ensure_capacity(dst, 1) != TF_OK) return TF_ERROR;
     for (size_t k = 0; k < st->n_pt; k++) {
         int ci = st->pt_cols[k];
@@ -941,7 +639,7 @@ static int pivot_copy_spill_pt_values(tf_batch *dst, const pivot_state *st, cons
 }
 
 static int pivot_spill_row_to_batch(const pivot_state *st, tf_batch *out, size_t dst_row,
-                                    const pivot_spill_row *row) {
+                                    const tf_spill_row *row) {
     if (tf_batch_ensure_capacity(out, dst_row + 1) != TF_OK) return TF_ERROR;
     for (size_t c = 0; c < out->n_cols; c++) {
         if (tf_batch_set_owned_cell_value(out, dst_row, c, pivot_output_col_type(st, c),
@@ -983,7 +681,7 @@ static int pivot_finish_spill_group(pivot_state *st, char **current_key, tf_batc
     return rc;
 }
 
-static int pivot_start_spill_group(pivot_state *st, const char *key, const pivot_spill_row *row,
+static int pivot_start_spill_group(pivot_state *st, const char *key, const tf_spill_row *row,
                                    char **current_key, tf_batch **current_pt,
                                    pivot_accum *accum, uint64_t *first_ordinal) {
     *current_key = strdup(key);
@@ -1010,7 +708,7 @@ static int pivot_produce_output_runs(pivot_state *st) {
 
     st->out_buf = pivot_create_output_buffer(st, st->run_rows);
     if (!st->out_buf) return TF_ERROR;
-    if (pivot_open_readers(st, 0) != TF_OK) return TF_ERROR;
+    if (tf_spill_open_readers(&st->key_runs) != TF_OK) return TF_ERROR;
 
     char *current_key = NULL;
     tf_batch *current_pt = NULL;
@@ -1022,7 +720,7 @@ static int pivot_produce_output_runs(pivot_state *st) {
     for (;;) {
         int best = pivot_best_key_reader(st);
         if (best < 0) break;
-        pivot_run_reader *reader = &st->readers[best];
+        tf_spill_reader *reader = &st->key_runs.readers[best];
         char *key = build_spill_group_key(st->schema_types, reader->row.cells,
                                           reader->row.nulls, st->pt_cols, st->n_pt);
         if (!key) goto fail;
@@ -1049,14 +747,13 @@ static int pivot_produce_output_runs(pivot_state *st) {
             if (ni >= 0 && pivot_accum_add(st, &accum, (size_t)ni, NULL, 0, &reader->row) != TF_OK)
                 goto fail;
         }
-        int rc = pivot_reader_advance(st, reader, 0);
+        int rc = tf_spill_reader_advance(reader);
         if (rc < 0) goto fail;
     }
 
     if (have_group && pivot_finish_spill_group(st, &current_key, &current_pt, &accum, first_ordinal) != TF_OK) goto fail;
     if (st->out_buf && st->out_buf->n_rows > 0 && pivot_write_output_run(st) != TF_OK) goto fail;
-    pivot_close_readers(st, 0);
-    pivot_remove_paths(&st->run_paths, &st->n_runs, &st->cap_runs);
+    tf_spill_runs_free(&st->key_runs);
     st->key_merge_done = 1;
     return TF_OK;
 
@@ -1072,13 +769,13 @@ static int pivot_begin_output_merge(pivot_state *st) {
     st->output_merge_started = 1;
     if (st->out_buf) { tf_batch_free(st->out_buf); st->out_buf = NULL; }
     free(st->out_ordinals); st->out_ordinals = NULL; st->out_ordinal_cap = 0;
-    if (st->n_out_runs == 0) {
+    if (st->out_runs.count == 0) {
         tf_spill_cleanup(st->spill);
         st->spill = NULL;
         st->output_merge_done = 1;
         return TF_OK;
     }
-    return pivot_open_readers(st, 1);
+    return tf_spill_open_readers(&st->out_runs);
 }
 
 static int pivot_output_next_batch(pivot_state *st, tf_batch **out) {
@@ -1091,17 +788,16 @@ static int pivot_output_next_batch(pivot_state *st, tf_batch **out) {
     while (ob->n_rows < st->output_batch_rows) {
         int best = pivot_best_ordinal_reader(st);
         if (best < 0) break;
-        pivot_run_reader *reader = &st->out_readers[best];
+        tf_spill_reader *reader = &st->out_runs.readers[best];
         size_t out_row = ob->n_rows;
         if (pivot_spill_row_to_batch(st, ob, out_row, &reader->row) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
         if (tf_batch_expose_row(ob, out_row) != TF_OK) { tf_batch_free(ob); return TF_ERROR; }
-        int rc = pivot_reader_advance(st, reader, 1);
+        int rc = tf_spill_reader_advance(reader);
         if (rc < 0) { tf_batch_free(ob); return TF_ERROR; }
     }
     if (ob->n_rows == 0) {
         tf_batch_free(ob);
-        pivot_close_readers(st, 1);
-        pivot_remove_paths(&st->out_run_paths, &st->n_out_runs, &st->cap_out_runs);
+        tf_spill_runs_free(&st->out_runs);
         tf_spill_cleanup(st->spill);
         st->spill = NULL;
         st->output_merge_done = 1;
@@ -1392,10 +1088,6 @@ static int pivot_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
 
 static void pivot_state_free(pivot_state *st) {
     if (!st) return;
-    if (st->has_schema) {
-        pivot_close_readers(st, 0);
-        pivot_close_readers(st, 1);
-    }
     free(st->name_column);
     free(st->value_column);
     if (st->buf) tf_batch_free(st->buf);
@@ -1406,8 +1098,8 @@ static void pivot_state_free(pivot_state *st) {
     if (st->current_pt) tf_batch_free(st->current_pt);
     free(st->current_key);
     pivot_accum_free(&st->current_accum);
-    pivot_remove_paths(&st->run_paths, &st->n_runs, &st->cap_runs);
-    pivot_remove_paths(&st->out_run_paths, &st->n_out_runs, &st->cap_out_runs);
+    tf_spill_runs_free(&st->key_runs);
+    tf_spill_runs_free(&st->out_runs);
     for (size_t i = 0; i < st->n_schema_cols; i++) free(st->schema_names ? st->schema_names[i] : NULL);
     free(st->schema_names);
     free(st->schema_types);

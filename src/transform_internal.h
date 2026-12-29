@@ -6,6 +6,7 @@
 #include <fenv.h>
 #include <stdatomic.h>
 
+#define TF_TRANSFORM_PLAN_FORMAT 2
 #define TF_TRANSFORM_MAX_SAFE_INTEGER_V1 INT64_C(9007199254740991)
 
 typedef enum tf_transform_impute_op {
@@ -152,7 +153,10 @@ typedef struct tf_transform_numeric_state {
     int ddof;
     double impute_value;
     int has_impute_value;
+    /* Standardization uses (ldexp(x - location, -exponent) - residual) / scale. */
+    int scale_exponent;
     double location;
+    double residual;
     double scale;
 } tf_transform_numeric_state;
 
@@ -196,12 +200,9 @@ struct tf_transform_plan {
 typedef struct tf_transform_running_stats {
     uint64_t observed;
     uint64_t missing;
-    double mean;
-    double m2;
+    struct tf_numeric_fit *fit;
     double minimum;
     double maximum;
-    int has_value;
-    int numeric_domain_failed;
 } tf_transform_running_stats;
 
 typedef struct tf_transform_median_store {
@@ -240,7 +241,7 @@ struct tf_transform_analyzer {
     tf_transform_schema input_schema;
     tf_transform_runtime_copy runtime;
     tf_transform_running_stats *stats;
-    tf_transform_running_stats *scratch;
+    struct tf_numeric_fit *fits;
     tf_transform_median_store *median_stores;
     tf_transform_category_store *category_stores;
     size_t category_stores_initialized;
@@ -354,7 +355,7 @@ tf_transform_code tf_transform_category_lookup_text(
 tf_transform_code tf_transform_category_infer_observe(
     tf_transform_analyzer *analyzer, size_t column_index,
     double value, uint32_t dtype, int is_integer, uint64_t max_categories,
-    int *resolved_numeric, tf_transform_error **error);
+    tf_transform_error **error);
 tf_transform_code tf_transform_analyzer_resolve_kind(
     const tf_transform_analyzer *analyzer, size_t column_index,
     tf_transform_column_kind *out, tf_transform_error **error);

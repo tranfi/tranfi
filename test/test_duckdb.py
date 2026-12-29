@@ -505,7 +505,7 @@ class TestParityColumnOps:
 
     def test_shortest_float_notation(self):
         data = (b'x\n0.1\n5e-324\n0.0001\n1e-05\n1000000000000000\n'
-                b'1e+16\n1e+23\n1.7976931348623157e+308\n-0\n')
+                b'1e+16\n1e+23\n1.7976931348623157e+308\n-0.0\n')
         for engine in ('native', 'duckdb'):
             assert tf.pipeline('csv | csv', engine=engine).run(input=data).output == data
 

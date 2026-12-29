@@ -7,6 +7,7 @@
 
 #include "tranfi.h"
 #include "internal.h"
+#include "spill.h"
 
 #include <assert.h>
 #include <dirent.h>
@@ -1315,6 +1316,16 @@ static void test_blocking_sort_contract_and_flush_latency(void) {
     tf_pipeline_free(p);
 }
 
+static void test_spill_truncated_ordinal(void) {
+    tf_spill_runs runs = {.label = "test", .has_ordinal = true};
+    tf_spill_reader reader = {.file = tmpfile(), .runs = &runs};
+    assert(reader.file);
+    assert(fputc(1, reader.file) == 1);
+    rewind(reader.file);
+    assert(tf_spill_reader_advance(&reader) < 0);
+    fclose(reader.file);
+}
+
 static void test_spill_sort_streams_flush_chunks_and_cleans_up(void) {
     char spill_dir[512];
     make_test_tmp_path(spill_dir, sizeof(spill_dir), "tranfi_spill_sort", "");
@@ -2155,6 +2166,9 @@ int main(void) {
     test_blocking_sort_contract_and_flush_latency();
     printf("  blocking sort contract and flush latency     PASS\n");
 
+    test_spill_truncated_ordinal();
+    printf("  spill rejects truncated ordinal              PASS\n");
+
     test_spill_sort_streams_flush_chunks_and_cleans_up();
     printf("  spill sort streams flush chunks              PASS\n");
 
@@ -2191,6 +2205,6 @@ int main(void) {
     test_sorted_pivot_declared_categories_streams_current_group();
     printf("  sorted pivot declared categories stream      PASS\n");
 
-    printf("\n36/36 memory regression tests passed\n");
+    printf("\n37/37 memory regression tests passed\n");
     return 0;
 }

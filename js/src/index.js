@@ -36,12 +36,14 @@ function expr(text) {
 }
 
 const codec = {
-  csv({ delimiter = ',', header = true, infer = true, typeErrors = 'null', batchSize = 1024, repair = false, mode, strict = false, maxErrorBytes = 4096, maxRecordBytes = 64 * 1024 * 1024, maxColumns = 8192, audit = false, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes, nulls, na, quotedNulls = true, comment, trimWs = true, skipEmptyRows = false, skipRepeatedHeader = false, skip = 0, nMax, maxRows } = {}) {
+  csv({ delimiter = ',', header = true, infer = true, stringColumns, typeErrors = 'error', safeIntegers = false, batchSize = 1024, repair = false, mode, strict = false, maxErrorBytes = 4096, maxRecordBytes = 64 * 1024 * 1024, maxColumns = 8192, audit = false, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes, nulls, na, quotedNulls = true, comment, trimWs = true, skipEmptyRows = false, skipRepeatedHeader = false, skip = 0, nMax, maxRows } = {}) {
     const args = {}
     if (delimiter !== ',') args.delimiter = delimiter
     if (!header) args.header = false
     if (!infer) args.infer = false
-    if (typeErrors !== 'null') args.type_errors = typeErrors
+    if (stringColumns !== undefined) args.string_columns = stringColumns
+    if (safeIntegers) args.safe_integers = true
+    if (typeErrors !== 'error') args.type_errors = typeErrors
     if (batchSize !== 1024) args.batch_size = batchSize
     if (repair) args.repair = true
     if (mode !== undefined) args.mode = mode
@@ -186,15 +188,17 @@ const ops = {
     return { op: 'across', args }
   },
 
-  stats(statsList) {
+  stats(statsList, { exactLimit } = {}) {
     const args = {}
     if (statsList) args.stats = statsList
+    if (exactLimit !== undefined) args.exact_limit = exactLimit
     return { op: 'stats', args }
   },
 
-  scan(statsList) {
+  scan(statsList, { exactLimit } = {}) {
     const args = {}
     if (statsList) args.stats = statsList
+    if (exactLimit !== undefined) args.exact_limit = exactLimit
     return { op: 'scan', args }
   },
 

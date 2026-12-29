@@ -302,6 +302,22 @@ class CliFormats(unittest.TestCase):
         self.cases(['jsonl | jsonl safe_integers=true'], b'{"id":9007199254740993}\n',
                    b'{"id":"9007199254740993"}\n')
 
+    def test_csv_numeric_inference(self):
+        data = b'x\n' + b'1\n' * 2000
+        self.cases(['csv | stats count,sum | csv'], data + b'-0\n',
+                   b'column,count,sum\nx,2001,2000\n')
+        self.cases(['csv | stats count,sum | csv'], data + b'2.5\n',
+                   b'column,count,sum\nx,2001,2002.5\n')
+        self.cases(['csv | csv'], data + b'N/A\n', b'type conflict at data row 2001', fail=True)
+        self.cases(['csv type_errors=null | stats count | csv'], data + b'N/A\n',
+                   b'column,count\nx,2000\n')
+        data = b'x\n' + b''.join(f'{i}.5\n'.encode() for i in range(500))
+        data += b'123456789012345678901\n' + b''.join(f'{i}.5\n'.encode() for i in range(10))
+        self.cases(['csv | filter "col(x) > 495" | csv'], data,
+                   b'x\n495.5\n496.5\n497.5\n498.5\n499.5\n1.2345678901234568e+20\n')
+        self.cases(['csv | stats count,avg,max | csv'], data,
+                   b'column,count,avg,max\nx,511,2.4159841294001136e+17,1.2345678901234568e+20\n')
+
     def test_integer_roundtrip(self):
         data = (b'{"s":"a,}","id":9223372036854775807,"k":-9223372036854775808}\n'
                 b'{"k":9007199254740993,"id":9007199254740992,"s":"xyz"}\n')

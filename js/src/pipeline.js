@@ -11,7 +11,7 @@ const { createGunzip } = require('zlib')
 const { finished } = require('stream/promises')
 const { wasmNeedsPolicy } = require('./host_paths.js')
 const nativeBinding = require('./native.js')
-const { prepareNativePlan, validateNativeMemoryPolicy } = require('./memory_policy.js')
+const { prepareNativePlan } = require('./memory_policy.js')
 
 // Channel IDs (match tranfi.h)
 const CHAN_MAIN = 0

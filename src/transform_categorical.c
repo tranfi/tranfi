@@ -475,7 +475,7 @@ static tf_transform_code category_inference_resolve_numeric(
 tf_transform_code tf_transform_category_infer_observe(
     tf_transform_analyzer *analyzer, size_t column_index,
     double value, uint32_t dtype, int is_integer, uint64_t max_categories,
-    int *resolved_numeric, tf_transform_error **error) {
+    tf_transform_error **error) {
     tf_transform_category_store *store;
     uint64_t bits = 0;
     size_t slot_index = 0;
@@ -485,25 +485,17 @@ tf_transform_code tf_transform_category_infer_observe(
         || column_index >= analyzer->input_schema.field_count
         || analyzer->recipe->columns[column_index].kind
             != TF_TRANSFORM_KIND_INFER
-        || max_categories < 2 || !resolved_numeric)
+        || max_categories < 2)
         return tf_transform_set_error(
             error, TF_TRANSFORM_INTERNAL,
             "categorical inference arguments are invalid");
     store = &analyzer->category_stores[column_index];
-    *resolved_numeric = 0;
     if (store->dtype != dtype)
         return tf_transform_set_error(
             error, TF_TRANSFORM_INTERNAL,
             "categorical inference dtype drifted");
-    if (store->inference_numeric) {
-        *resolved_numeric = 1;
-        return TF_TRANSFORM_OK;
-    }
-    if (!is_integer) {
-        code = category_inference_resolve_numeric(analyzer, store, error);
-        if (code == TF_TRANSFORM_OK) *resolved_numeric = 1;
-        return code;
-    }
+    if (store->inference_numeric) return TF_TRANSFORM_OK;
+    if (!is_integer) return category_inference_resolve_numeric(analyzer, store, error);
     code = tf_transform_category_key(value, dtype, &bits, error);
     if (code != TF_TRANSFORM_OK) return code;
     if (store->slots) {
@@ -521,11 +513,8 @@ tf_transform_code tf_transform_category_infer_observe(
         ++store->observed;
         return TF_TRANSFORM_OK;
     }
-    if ((uint64_t)store->category_count >= max_categories) {
-        code = category_inference_resolve_numeric(analyzer, store, error);
-        if (code == TF_TRANSFORM_OK) *resolved_numeric = 1;
-        return code;
-    }
+    if ((uint64_t)store->category_count >= max_categories)
+        return category_inference_resolve_numeric(analyzer, store, error);
     return tf_transform_category_observe(
         analyzer, column_index, value, dtype, error);
 }

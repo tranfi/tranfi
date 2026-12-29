@@ -56,27 +56,6 @@ static void datetime_set_col_error(const char *column, const char *suffix) {
     tf_set_last_error(msg);
 }
 
-static int datetime_passthrough(tf_batch *in, tf_batch **out) {
-    tf_batch *ob = tf_batch_create(in->n_cols, in->n_rows);
-    if (!ob) return TF_ERROR;
-    if (tf_batch_clone_schema(ob, in) != TF_OK) {
-        tf_batch_free(ob);
-        return TF_ERROR;
-    }
-    for (size_t r = 0; r < in->n_rows; r++) {
-        if (tf_batch_copy_row(ob, r, in, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-        if (tf_batch_expose_row(ob, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-    }
-    *out = ob;
-    return TF_OK;
-}
-
 static void datetime_free_extra_names(char **owned_names, size_t n_extra) {
     for (size_t i = 0; i < n_extra; i++) free(owned_names[i]);
 }
@@ -143,7 +122,7 @@ static int datetime_process(tf_step *self, tf_batch *in, tf_batch **out,
             datetime_set_col_error(st->column, "not found");
             return TF_ERROR;
         }
-        if (st->options.missing == DATETIME_MISSING_IGNORE) return datetime_passthrough(in, out);
+        if (st->options.missing == DATETIME_MISSING_IGNORE) return tf_batch_clone(in, out);
         force_null = 1;
     } else if (!datetime_is_temporal_type(in->col_types[ci])) {
         if (st->options.on_type_error == DATETIME_TYPE_FAIL) {

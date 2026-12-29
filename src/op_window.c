@@ -6,6 +6,7 @@
  */
 
 #include "internal.h"
+#include "op_options.h"
 #include "aggregate.h"
 #include "cJSON.h"
 #include <stdlib.h>
@@ -18,17 +19,6 @@ typedef enum {
     WIN_AVG, WIN_SUM, WIN_MIN, WIN_MAX, WIN_COUNT,
 } win_func;
 
-typedef enum {
-    WIN_MISSING_ERROR,
-    WIN_MISSING_NULL,
-    WIN_MISSING_IGNORE,
-} window_missing_policy;
-
-typedef enum {
-    WIN_TYPE_FAIL,
-    WIN_TYPE_NULL,
-} window_type_policy;
-
 typedef struct {
     char    *column;
     char    *result;
@@ -39,8 +29,8 @@ typedef struct {
     int16_t *roundoff; /* only allocated if an integer loses precision */
     size_t   head;     /* next write position */
     size_t   count;    /* items in buffer */
-    window_missing_policy missing;
-    window_type_policy on_type_error;
+    tf_missing_policy missing;
+    tf_type_policy on_type_error;
 } window_state;
 
 static int parse_win_func(const char *s, win_func *out) {
@@ -83,70 +73,6 @@ static void window_set_col_error(const window_state *st, const char *suffix) {
     tf_set_last_error(msg);
 }
 
-static int window_parse_missing_policy(const cJSON *args, const char *label, window_missing_policy *out) {
-    *out = WIN_MISSING_ERROR;
-    const cJSON *j = cJSON_GetObjectItemCaseSensitive(args, "missing");
-    if (!j) return TF_OK;
-    if (!cJSON_IsString(j)) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "%s: missing must be error, null, or ignore", label);
-        tf_set_last_error(msg);
-        return TF_ERROR;
-    }
-    if (strcmp(j->valuestring, "error") == 0) *out = WIN_MISSING_ERROR;
-    else if (strcmp(j->valuestring, "null") == 0) *out = WIN_MISSING_NULL;
-    else if (strcmp(j->valuestring, "ignore") == 0) *out = WIN_MISSING_IGNORE;
-    else {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "%s: missing must be error, null, or ignore", label);
-        tf_set_last_error(msg);
-        return TF_ERROR;
-    }
-    return TF_OK;
-}
-
-static int window_parse_type_policy(const cJSON *args, const char *label, window_type_policy *out) {
-    *out = WIN_TYPE_FAIL;
-    const cJSON *j = cJSON_GetObjectItemCaseSensitive(args, "on_type_error");
-    if (!j) return TF_OK;
-    if (!cJSON_IsString(j)) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "%s: on_type_error must be fail or null", label);
-        tf_set_last_error(msg);
-        return TF_ERROR;
-    }
-    if (strcmp(j->valuestring, "fail") == 0) *out = WIN_TYPE_FAIL;
-    else if (strcmp(j->valuestring, "null") == 0) *out = WIN_TYPE_NULL;
-    else {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "%s: on_type_error must be fail or null", label);
-        tf_set_last_error(msg);
-        return TF_ERROR;
-    }
-    return TF_OK;
-}
-
-static int window_passthrough(tf_batch *in, tf_batch **out) {
-    tf_batch *ob = tf_batch_create(in->n_cols, in->n_rows);
-    if (!ob) return TF_ERROR;
-    if (tf_batch_clone_schema(ob, in) != TF_OK) {
-        tf_batch_free(ob);
-        return TF_ERROR;
-    }
-    for (size_t r = 0; r < in->n_rows; r++) {
-        if (tf_batch_copy_row(ob, r, in, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-        if (tf_batch_expose_row(ob, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-    }
-    *out = ob;
-    return TF_OK;
-}
-
 static int window_process(tf_step *self, tf_batch *in, tf_batch **out,
                           tf_side_channels *side) {
     (void)side;
@@ -156,14 +82,14 @@ static int window_process(tf_step *self, tf_batch *in, tf_batch **out,
     int ci = tf_batch_col_index(in, st->column);
     int force_null = 0;
     if (ci < 0) {
-        if (st->missing == WIN_MISSING_ERROR) {
+        if (st->missing == TF_NUM_MISSING_ERROR) {
             window_set_col_error(st, "not found");
             return TF_ERROR;
         }
-        if (st->missing == WIN_MISSING_IGNORE) return window_passthrough(in, out);
+        if (st->missing == TF_NUM_MISSING_IGNORE) return tf_batch_clone(in, out);
         force_null = 1;
     } else if (st->func != WIN_COUNT && !tf_type_numeric_or_null(in->col_types[ci])) {
-        if (st->on_type_error == WIN_TYPE_FAIL) {
+        if (st->on_type_error == TF_NUM_TYPE_FAIL) {
             window_set_col_error(st, "must be numeric");
             return TF_ERROR;
         }
@@ -587,8 +513,7 @@ tf_step *tf_window_create(const cJSON *args) {
     if (!st->column || !st->op_label || !st->ring) {
         free(st->column); free(st->op_label); free(st->ring); free(st); return NULL;
     }
-    if (window_parse_missing_policy(args, label, &st->missing) != TF_OK ||
-        window_parse_type_policy(args, label, &st->on_type_error) != TF_OK) {
+    if (tf_numeric_options(args, label, &st->missing, &st->on_type_error) != TF_OK) {
         free(st->column); free(st->op_label); free(st->ring); free(st); return NULL;
     }
 

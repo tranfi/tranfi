@@ -5,7 +5,9 @@ Run: cd tranfi-core && python -m pytest test/test_python.py -v
 (Requires libtranfi.so in build/)
 """
 
+import csv
 import gzip
+import math
 import json
 import os
 import sys
@@ -20,14 +22,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'py'))
 build_dir = os.path.join(os.path.dirname(__file__), '..', 'build')
 lib_path = os.path.join(build_dir, 'libtranfi.so')
 if os.path.exists(lib_path):
-    os.environ['TRANFI_LIB_PATH'] = lib_path
+    os.environ.setdefault('TRANFI_LIB_PATH', lib_path)
 
 import tranfi as tf
 
 
 def test_version():
     v = tf.version()
-    assert v == '0.2.6'
+    assert v == '0.3.0'
     assert tf.__version__ == v
 
 
@@ -574,6 +576,42 @@ def test_jsonl_filter():
     assert 'Bob' not in text
 
 
+def test_nested_json_numbers_survive_serialization_and_chunking():
+    # Compare tokens too. A second binary64 parse would hide lost digits.
+    nested = '[{"x":0.30000000000000004,"y":1.234567890123456789e-9},' \
+             '9007199254740991,9007199254740993,-9223372036854775809,-0,5e-324]'
+    data = ('{"j":' + nested + '}\n').encode()
+    for chunk in (1, 13, len(data)):
+        row = tf.pipeline('jsonl | jsonl').run(input=data, chunk_size=chunk)
+        assert json.loads(row.output)['j'] == nested
+
+
+@pytest.mark.parametrize('source', ['text', 'jsonl'])
+def test_json_exact_integer_fields_and_range(source):
+    values = [2**53, 2**53 + 1, -(2**63), 2**63 - 1, 2**63, 10**31]
+    data = ''.join('{"j":{"n":%d}}\n' % n for n in values).encode()
+    prefix, path = ('', '/j/n') if source == 'text' else ('j ', '/n')
+    def rows(op):
+        out = tf.pipeline(f'{source} | {op} | jsonl').run(input=data)
+        return [json.loads(line) for line in out.output.splitlines()]
+    plain = rows(f'json-extract {prefix}{path} v')
+    assert [r['v'] for r in plain] == list(map(str, values))
+    for op in [f'json-extract {prefix}{path} n type=int',
+               f'json-flatten {prefix}fields={path}:n:int']:
+        assert [r['n'] for r in rows(op)] == values[:4] + [None, None]
+    for kind in ('int', 'auto'):
+        selected = rows(f'json-filter {prefix}{path} == {2**53+1} type={kind}')
+        assert len(selected) == 1
+        assert str(2**53 + 1) in selected[0][prefix.strip() or '_line']
+
+
+@pytest.mark.parametrize("data", [b"x\n0\n", b"x\n0.1\n"])
+def test_pipeline_numeric_arguments_round_trip(data):
+    for value in (1.0000000000000002, 1.2345678901234567, 1.9999999999999998):
+        out = tf.pipeline(f'csv | clip x min={value!r} | csv').run(input=data)
+        assert float(out.output.splitlines()[1]) == value
+
+
 def test_json_extract_text_and_nested_jsonl():
     p = tf.pipeline([
         tf.codec.text(batch_size=1),
@@ -838,6 +876,93 @@ def test_gzip_file_input(tmp_path):
 
     with pytest.raises(ValueError, match="compression='gzip' requires input_file"):
         p.run(input=csv, compression='gzip')
+
+
+@pytest.mark.parametrize('start', [10**6, 2**52, 2**63 - 5, -(2**63)])
+def test_shifted_moments(start):
+    data = ('x\n' + ''.join(f'{start+i}\n' for i in range(5))).encode()
+    for batch in (1, 3, 1024):
+        result = tf.pipeline(
+            f'csv batch_size={batch} | stats var,stddev,skewness,kurtosis | csv'
+        ).run(input=data, chunk_size=7)
+        row = next(csv.DictReader(result.output_text.splitlines()))
+        assert [float(row[k]) for k in ('var', 'stddev', 'skewness', 'kurtosis')] == \
+            pytest.approx([2.5, math.sqrt(2.5), 0, -1.3], abs=1e-14)
+
+
+@pytest.mark.parametrize('magnitude', ['1e308', '1e-280', '5e-324'])
+def test_scaled_moments_and_normalization(magnitude):
+    data = f'x\n-{magnitude}\n0\n{magnitude}\n'.encode()
+    row = tf.pipeline('csv | stats stddev,skewness | csv').run(input=data)
+    stddev, skewness = map(float, row.output_text.splitlines()[1].split(',')[1:])
+    assert stddev == float(magnitude)
+    assert skewness == 0
+    for op, expected in [('minmax', [0, .5, 1]), ('zscore', [-1, 0, 1])]:
+        result = tf.pipeline(f'csv | normalize x {op} | csv').run(
+            input=data, allow_blocking=True)
+        assert list(map(float, result.output_text.splitlines()[1:])) == expected
+
+
+@pytest.mark.parametrize('method', ['minmax', 'zscore'])
+def test_normalize_audit_cancellation(method):
+    result = tf.pipeline(f'csv | normalize x {method} audit | csv').run(
+        input=b'x\n1e16\n1\n-1e16\n', allow_blocking=True)
+    records = [json.loads(line) for line in result.stats_text.splitlines()]
+    means = [record['mean'] for record in records if record.get('type') == 'audit']
+    assert means == [1/3] * 3
+    if method == 'zscore':
+        assert float(result.output_text.splitlines()[2]) == pytest.approx(
+            (2/3) / 1e16, rel=1e-14, abs=0)
+
+
+@pytest.mark.parametrize('pair', [('0', '5e-324'), ('1e16', '10000000000000002')])
+def test_normalize_sub_ulp_mean(pair):
+    result = tf.pipeline('csv | normalize x zscore | csv').run(
+        input=f'x\n{pair[0]}\n{pair[1]}\n'.encode(), allow_blocking=True)
+    assert list(map(float, result.output_text.splitlines()[1:])) == pytest.approx(
+        [-math.sqrt(.5), math.sqrt(.5)])
+
+
+def test_normalize_retained_rows():
+    # Keep integer differences below one double ULP and the global audit index
+    # after a block boundary and widening of an unrelated column.
+    data = ''.join(json.dumps(dict(x=2**63-3+i%3, k=1 if i < 1024 else 1.5)) + '\n'
+                   for i in range(1026))
+    result = tf.pipeline('jsonl batch_size=1 | normalize x zscore audit audit_limit=1026 | csv').run(
+        input=data.encode(), allow_blocking=True)
+    rows = list(csv.DictReader(result.output_text.splitlines()))
+    assert len(rows) == 1026
+    assert float(rows[-1]['x']) == pytest.approx(math.sqrt(1025 / 684))
+    assert [float(row['k']) for row in rows[-3:]] == [1, 1.5, 1.5]
+    events = [json.loads(line) for line in result.stats_text.splitlines()]
+    assert [e['row'] for e in events if e.get('type') == 'audit'] == list(range(1, 1027))
+
+
+@pytest.mark.parametrize('codec,data', [
+    ('csv', b'x\n-0.0\n0\n'), ('csv', b'x\n-0\n1.5\n'), ('jsonl', b'{"x":-0.0}\n{"x":1.5}\n')])
+def test_negative_zero_roundtrip(codec, data):
+    encoded = tf.pipeline(f'{codec} | {codec}').run(input=data).output
+    result = tf.pipeline(f'{codec} | csv').run(input=encoded)
+    assert math.copysign(1, float(result.output_text.splitlines()[1])) == -1
+
+
+@pytest.mark.parametrize('op', ['stats', 'scan'])
+def test_exact_quartile_limit(op):
+    values = ['0'] * 100 + ['1'] * 101
+    for ordered in (values, values[::-1]):
+        data = ('x,y\n' + ''.join(v + ',\n' for v in ordered)).encode()
+        result = tf.pipeline(f'csv batch_size=7 | {op} median,p25,p75 exact_limit=201 | csv').run(input=data)
+        rows = list(csv.DictReader(result.output_text.splitlines()))
+        assert [float(rows[0][q]) for q in ('p25', 'median', 'p75')] == [0, 1, 1]
+        assert rows[1]['median'] == ''
+        with pytest.raises(RuntimeError, match='exact_limit'):
+            tf.pipeline(f'csv | {op} exact_limit=200 | csv').run(input=data)
+    make_step = getattr(tf.ops, op)
+    assert make_step(['median'], exact_limit=72)['args']['exact_limit'] == 72
+    for invalid in [0, -1, 1.5, True, '16', 2**40]:
+        with pytest.raises(RuntimeError, match='exact_limit'):
+            tf.pipeline([tf.codec.csv(), make_step(exact_limit=invalid),
+                         tf.codec.csv_encode()]).run(input=b'x\n1\n')
 
 
 def test_stats_channel():
@@ -3346,6 +3471,233 @@ def test_join_output_caps(tmp_path):
     assert '"max_state_bytes":65536' in result.stats_text
 
 
+def _relation(tmp_path, mode, op, left, right, args='', batch=1024):
+    path = tmp_path / 'right.csv'
+    path.write_text(right)
+    opts = {'spill_dir': str(tmp_path)} if mode == 'spill' else {}
+    suffix = {'sorted': ' sorted=true', 'spill': ' spill_run_rows=256'}.get(mode, '')
+    if op == 'join':
+        args += ' max_matches_per_row=3'
+    plan = f'csv batch_size={batch} | {op} {path} {args}{suffix} | jsonl'
+    result = tf.pipeline(plan).run(input=left.encode(), allow_fs=True, chunk_size=53, **opts)
+    assert list(tmp_path.iterdir()) == [path]
+    return [json.loads(row) for row in result.output.splitlines()]
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+@pytest.mark.parametrize('op', ['intersect', 'setdiff', 'intersect-all', 'setdiff-all'])
+def test_set_key_types_checked_before_matching(tmp_path, mode, op):
+    cases = [
+        ('id\n101\n102\n', 'id\n101\n102\nA7\n', 'columns=id'),
+        # Disjoint leading keys never compare the second component in a merge.
+        ('g,id\n3,101\n4,102\n', 'id,g\n101,1\nA7,2\n', 'columns=g,id'),
+        ('id\nfalse\ntrue\n', 'id\n0\n1\n', ''),
+    ]
+    for left, right, args in cases:
+        with pytest.raises(RuntimeError, match=rf'{op}: .*key types differ.*id'):
+            _relation(tmp_path, mode, op, left, right, args)
+        assert list(tmp_path.iterdir()) == [tmp_path / 'right.csv']
+    # A header-only lookup has names but no type evidence.
+    expected = [dict(id='101'), dict(id='A7')] if op.startswith('setdiff') else []
+    assert _relation(tmp_path, mode, op, 'id\n101\nA7\n', 'id\n') == expected
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+@pytest.mark.parametrize('op', ['intersect', 'setdiff', 'intersect-all', 'setdiff-all'])
+def test_set_text_keys_keep_original_lookup_spelling(tmp_path, mode, op):
+    intersect = op.startswith('intersect')
+    left = 'id\n101\n102\nA7\n'
+    expected = ['101', '102'] if intersect else ['A7']
+    assert _relation(tmp_path, mode, op, left, 'id\n101\n102\n') == [
+        {'id': value} for value in expected]
+    # The right file contains only numeric tokens. Numeric conversion would
+    # consume the wrong row and the wrong multiplicity for '001' and '1'.
+    left = 'id,n\n001,1\n001,2\n1,3\n101,4\nA7,5\n'
+    right = 'n,id\n9,001\n8,101\n'
+    if intersect:
+        expected = [1, 4]
+    else:
+        expected = [2, 3, 5] if op.endswith('-all') else [3, 5]
+    assert [r['n'] for r in _relation(tmp_path, mode, op, left, right, 'columns=id')] == expected
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+@pytest.mark.parametrize('op', ['intersect', 'setdiff', 'intersect-all', 'setdiff-all'])
+def test_set_blank_column_compares_as_null(tmp_path, mode, op):
+    blank = 'id,deleted\n1,\n2,\n'
+    for value in ('7', 'true', '2026-01-02'):
+        typed = f'id,deleted\n1,{value}\n2,\n'
+        for left, right in ((blank, typed), (typed, blank)):
+            result = _relation(tmp_path, mode, op, left, right)
+            assert [r['id'] for r in result] == ([2] if op.startswith('intersect') else [1])
+    # A null-only input is no reason to reinterpret a numerically sorted lookup as text.
+    result = _relation(tmp_path, mode, op, 'k,n\n,1\n,2\n', 'k\n2\n10\n', 'columns=k', batch=1)
+    expected = [] if op.startswith('intersect') else ([1, 2] if op.endswith('-all') else [1])
+    assert [r['n'] for r in result] == expected
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+def test_set_null_lookup_prefix_does_not_freeze_numeric_key_as_text(tmp_path, mode):
+    left = 'id,d\n1,\n2049,10\n'
+    prefix = 'id,d\n' + ''.join(f'{i},\n' for i in range(1, 2049))
+    assert _relation(tmp_path, mode, 'setdiff', left, prefix + '2049,10\n') == []
+    with pytest.raises(RuntimeError, match='type conflict|key types differ'):
+        _relation(tmp_path, mode, 'setdiff', left, prefix + '2049,not-a-number\n')
+
+    # With a floating-point input key, the late integer still has to be exact.
+    left = 'id,d\n1,\n2049,9007199254740992.0\n'
+    result = _relation(tmp_path, mode, 'setdiff', left, prefix + '2049,9007199254740993\n')
+    assert [r['id'] for r in result] == [2049]
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+def test_set_blank_first_batch(tmp_path, mode):
+    path = tmp_path / 'right.csv'
+    opts = {'spill_dir': str(tmp_path)} if mode == 'spill' else {}
+    suffix = ' sorted=true' if mode == 'sorted' else ''
+    for key, value, right, expected in [
+        ('infer_batches=true', '10', '', '2,10'),
+        ('infer_batches=true', '10', '10', ''),
+        ('infer=false', '001', '1', '2,001'),
+        ('infer=false', '001', '001', ''),
+    ]:
+        path.write_text(f'id,d\n1,\n2,{right}\n')
+        plan = tf.pipeline(f'csv batch_size=1 {key} | setdiff {path}{suffix} | csv')
+        result = plan.run(input=f'id,d\n1,\n2,{value}\n'.encode(), allow_fs=True, **opts)
+        assert result.output.decode().splitlines() == (['id,d', expected] if expected else [])
+        assert list(tmp_path.iterdir()) == [path]
+
+
+def test_set_declared_text_keeps_only_selected_keys_lexical(tmp_path):
+    path = tmp_path / 'right.csv'
+    path.write_text('id,grp\n,1\n001,2.0\n')
+    data = b'id,grp,price\n,1,1.5\n001,2,2.5\n1,2,3.5\n'
+    for plan in [f'csv batch_size=1 string_columns=id | setdiff {path} columns=id,grp | jsonl',
+                 [tf.codec.csv_decode(batch_size=1, string_columns=['id']),
+                  tf.ops.setdiff(str(path), columns=['id', 'grp']), tf.codec.jsonl_encode()]]:
+        out = tf.pipeline(plan).run(input=data, allow_fs=True)
+        assert json.loads(out.output) == dict(id='1', grp=2, price=3.5)
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+def test_set_header_only_lookup_uses_csv_parser(tmp_path, mode):
+    # The selected field is quoted and beyond a 4096-byte header prefix.
+    prefix = ','.join(f'c{i}' for i in range(1200))
+    left = 'id\n1\n2\n'
+    assert _relation(tmp_path, mode, 'setdiff', left, prefix + ',"id"\n', 'columns=id') == [
+        {'id': 1}, {'id': 2}]
+    with pytest.raises(RuntimeError, match="missing lookup column 'id'"):
+        _relation(tmp_path, mode, 'setdiff', left, prefix + ',"other"\n', 'columns=id')
+
+
+def test_set_checks_key_types_after_resampling(tmp_path):
+    path = tmp_path / 'numbers.csv'
+    path.write_text('id\n101\n102\n')
+    plan = tf.pipeline(f'csv infer_batches=true batch_size=2 | setdiff {path} | csv')
+    with pytest.raises(RuntimeError, match='key types differ.*id'):
+        plan.run(input=b'id\n101\n102\n103\nA7\n', allow_fs=True)
+
+
+@pytest.mark.parametrize('op,mode', [
+    (op, mode) for op in ['join', 'semi-join', 'anti-join', 'union']
+    for mode in ['memory', 'sorted', 'spill']
+] + [('union-all', 'memory')])
+def test_lookup_price_widens_after_first_batch(tmp_path, op, mode):
+    prices = [10 + i % 80 for i in range(1500)] + [12.5, 20]
+    right = 'price,id\n' + ''.join(f'{v},{i}\n' for i, v in enumerate(prices))
+    if op.startswith('union'):
+        args = 'columns=id' if op == 'union' else ''
+        rows = _relation(tmp_path, mode, op, 'id,price\n-1,2\n', right, args)
+        assert rows == [dict(id=-1, price=2)] + [dict(id=i, price=v) for i, v in enumerate(prices)]
+    else:
+        ids = [-1, 1, 1499, 1500, 1501]
+        left = 'id\n' + ''.join(f'{i}\n' for i in ids)
+        rows = _relation(tmp_path, mode, op, left, right, 'on=id')
+        if op == 'join':
+            assert rows == [dict(id=i, price=prices[i]) for i in ids[1:]]
+        else:
+            assert rows == [dict(id=i) for i in (ids[:1] if op == 'anti-join' else ids[1:])]
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+@pytest.mark.parametrize('op,expected', [
+    ('intersect', [2, 7]), ('setdiff', [-1, 1.5, 8]), ('intersect-all', [2, 7, 7]),
+    ('setdiff-all', [-1, 1.5, 2, 8]), ('semi-join', [2, 2, 7, 7]),
+    ('anti-join', [-1, 1.5, 8]), ('join', [2, 2, 7, 7, 7, 7]),
+    ('union', [-1, 1.5, 2, 7, 8, 9]),
+])
+def test_numeric_relational_keys(tmp_path, mode, op, expected):
+    left = 'x\n-1\n1.5\n2\n2\n7\n7\n8\n'
+    right = 'x\n2\n7\n7\n9\n'
+    args = 'on=x' if 'join' in op else 'columns=x'
+    rows = _relation(tmp_path, mode, op, left, right, args, batch=1)
+    assert [r['x'] for r in rows] == expected
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+@pytest.mark.parametrize('op', ['join', 'intersect', 'setdiff'])
+def test_numeric_keys_compare_without_rounding_ids(tmp_path, mode, op):
+    left = 'x\n-9223372036854775808\n9007199254740992\n9007199254740993\n9223372036854775807\n'
+    right = 'x\n-9223372036854775808.0\n9007199254740992.0\n9223372036854775808.0\n'
+    args = 'on=x' if op == 'join' else 'columns=x'
+    rows = _relation(tmp_path, mode, op, left, right, args)
+    assert [r['x'] for r in rows] == ([2**53 + 1, 2**63 - 1] if op == 'setdiff' else [-2**63, 2**53])
+
+
+@pytest.mark.parametrize('mode', ['memory', 'spill'])
+def test_setdiff_preserves_first_row_across_decimal_transition(tmp_path, mode):
+    values = [i % 50 for i in range(1500)] + [12.5, 7, 99]
+    left = 'id,x\n' + ''.join(f'{i},{v}\n' for i, v in enumerate(values))
+    rows = _relation(tmp_path, mode, 'setdiff', left, 'x\n5\n7\n49\n12\n', 'columns=x')
+    assert rows == [dict(id=values.index(x), x=x) for x in dict.fromkeys(values)
+                    if x not in {5, 7, 49, 12}]
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+@pytest.mark.parametrize('op', ['join', 'intersect', 'setdiff', 'union'])
+def test_lookup_key_widens_after_runs(tmp_path, mode, op):
+    right = 'x\n' + ''.join(f'{i}\n' for i in range(1500)) + '1500.5\n1501\n'
+    left = 'x\n-1\n0\n1499\n1501\n'
+    args = 'on=x' if op == 'join' else 'columns=x'
+    rows = _relation(tmp_path, mode, op, left, right, args)
+    if op == 'union':
+        expected = [-1, *range(1500), 1500.5, 1501]
+        if mode != 'sorted':
+            expected = [-1, 0, 1499, 1501, *range(1, 1499), 1500.5]
+    else:
+        expected = [-1] if op == 'setdiff' else [0, 1499, 1501]
+    assert [row['x'] for row in rows] == expected
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+def test_lookup_duplicates_span_decimal_transition(tmp_path, mode):
+    right = 'k,v\n' + ''.join(f'{i},1\n' for i in range(1023)) + '1023,2\n1023.0,2.5\n'
+    rows = _relation(tmp_path, mode, 'join', 'k\n0\n1023\n', right, 'on=k')
+    assert rows == [dict(k=0, v=1), dict(k=1023, v=2), dict(k=1023, v=2.5)]
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+def test_composite_set_keys_widen_independently(tmp_path, mode):
+    left = 'a,b\n1,7\n1,7.5\n2,7\n2.5,8\n'
+    right = 'b,a\n7,1.0\n7,2.5\n8,2.5\n'
+    rows = _relation(tmp_path, mode, 'intersect', left, right, 'columns=a,b', batch=1)
+    assert rows == [dict(a=1, b=7), dict(a=2.5, b=8)]
+
+
+@pytest.mark.parametrize('op', ['union', 'union-all'])
+def test_union_protects_large_integers_from_float_output(tmp_path, op):
+    with pytest.raises(RuntimeError, match="column 'id'.*int to float"):
+        _relation(tmp_path, 'memory', op, 'id\n1.5\n', 'id\n9007199254740993\n')
+
+
+@pytest.mark.parametrize('op', ['join', 'setdiff', 'union-all'])
+def test_lookup_preserves_csv_diagnostics(tmp_path, op):
+    right = 'id,price\n' + '1,10\n' * 1024 + '2,N/A\n'
+    args = {'join': 'on=id', 'setdiff': 'columns=id', 'union-all': ''}[op]
+    with pytest.raises(RuntimeError, match=r'type conflict.*row 1025, column 2 \(price\)'):
+        _relation(tmp_path, 'memory', op, 'id,price\n2,1\n', right, args)
+
+
 def test_join_typed_keys(tmp_path):
     typed_lookup = tmp_path / 'typed_lookup.csv'
     typed_lookup.write_text('id,val\n1,string-one\nx,other\n')
@@ -4343,7 +4695,7 @@ def test_compact_float_roundtrip_text():
 
 def test_shortest_float_text_and_notation_boundaries():
     values = ['0.1', '5e-324', '0.0001', '1e-05', '1000000000000000',
-              '1e+16', '1e+23', '1.7976931348623157e+308', '-0']
+              '1e+16', '1e+23', '1.7976931348623157e+308', '-0.0']
     data = ('x\n' + '\n'.join(values) + '\n').encode()
     result = tf.pipeline('csv | csv').run(input=data)
     assert result.output == data
@@ -4412,9 +4764,17 @@ def test_spill_widening(op, tmp_path):
     data = b'{"x":10}\n{"x":1.5}\n{"x":10}\n'
     expected = tf.pipeline(dsl).run(input=data, allow_blocking=True).output
     assert tf.pipeline(dsl).run(input=data, spill_dir=str(tmp_path)).output == expected
-    # Spill runs use the schema from the first batch.
-    with pytest.raises(RuntimeError, match="column 'x'.*after spilling"):
-        tf.pipeline(dsl).run(input=b'{"x":10}\n' * 8200 + data, spill_dir=str(tmp_path))
+    data = b'{"x":10}\n' * 8200 + data
+    expected = tf.pipeline(dsl).run(input=data, allow_blocking=True).output
+    assert tf.pipeline(dsl).run(input=data, spill_dir=str(tmp_path)).output == expected
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('op', ['unique x', 'group-agg x *:count'])
+def test_spill_widening_rejects_unsafe_previous_run(op, tmp_path):
+    plan = tf.pipeline(f'jsonl batch_size=1 | {op} spill_run_rows=1 | jsonl')
+    with pytest.raises(RuntimeError, match='unsafe integer.*earlier run'):
+        plan.run(input=b'{"x":9007199254740993}\n{"x":1.5}\n', spill_dir=str(tmp_path))
     assert not list(tmp_path.iterdir())
 
 
@@ -4452,9 +4812,26 @@ def test_pivot_keys_and_widening(mode, tmp_path):
             dict(a=key, b='y', m=3), dict(a=other, b='y', m=1)]
     if mode == 'spill':
         op += ' spill_run_rows=2'
-        with pytest.raises(RuntimeError, match="column 'a'.*after spilling"):
-            pivot([(10, 'y')] * 2 + [(1.5, 'y')])
+        assert pivot([(10, 'y')] * 2 + [(1.5, 'y')]) == [
+            dict(a=10, b='y', m=2), dict(a=1.5, b='y', m=1)]
         assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('mode', ['memory', 'sorted', 'spill'])
+def test_unique_and_groups_keep_typed_key_boundaries(mode, tmp_path):
+    opts = {'spill_dir': str(tmp_path)} if mode == 'spill' else {}
+    suffix = {'sorted': ' sorted=true', 'spill': ' spill_run_rows=2'}.get(mode, '')
+    keys = [dict(a=a, b=b, id=n, active=flag) for a, b, n, flag in [
+        ('a', 'b|c', 2**53, False), ('a|b', 'c', 2**53, False),
+        ('a|b', 'c', 2**53 + 1, False), ('a|b', 'c', 2**53 + 1, True),
+        ('N', 'c', -2**63, True), (None, 'c', -2**63, True),
+        ('', 'c', -2**63, True), ('S3:文' * 100, 'c', 2**63 - 1, False)]]
+    rows = [key for key in keys for _ in range(3)]
+    fields = 'a,b,id,active'
+    assert _jsonl_rows(f'unique {fields}{suffix}', rows, **opts) == keys
+    assert _jsonl_rows(f'group-agg {fields} *:count:n{suffix}', rows, **opts) == [
+        dict(key, n=3) for key in keys]
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize('op', ['group-agg k *:count:n', 'pivot metric v sum categories=n'])
@@ -4714,3 +5091,16 @@ def test_expr_out_of_range_float_cast():
 def test_expr_oversized_cell_rejected(op):
     with pytest.raises(RuntimeError, match='maximum cell'):
         _jsonl_rows(op, [dict(x='a')])
+
+
+@pytest.mark.parametrize('method', ['linear', 'backward'])
+def test_interpolate_long_gap(method):
+    data = [{'x': 0, 'y': 0}] + [
+        {'x': None, 'y': i if i < 1024 else i + .5} for i in range(1, 2049)]
+    data.extend([{'x': 2049, 'y': 3}, {'x': None, 'y': 4}])
+    result = tf.pipeline(f'jsonl batch_size=17 | interpolate x {method} | csv').run(
+        input=('\n'.join(map(json.dumps, data)) + '\n').encode(), allow_blocking=True)
+    rows = list(csv.DictReader(result.output_text.splitlines()))
+    assert [float(row['y']) for row in rows] == [item['y'] for item in data]
+    expected = list(range(2050)) if method == 'linear' else [0] + [2049] * 2049
+    assert [int(row['x']) for row in rows] == expected + [2049]

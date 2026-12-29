@@ -113,6 +113,7 @@ size_t tf_buffer_read(tf_buffer *b, uint8_t *out, size_t len);
 size_t tf_buffer_readable(const tf_buffer *b);
 void tf_buffer_compact(tf_buffer *b);
 TF_WARN_UNUSED int tf_buffer_write_str(tf_buffer *b, const char *s);
+char *tf_decimal_integer(char *end, int64_t value);
 TF_WARN_UNUSED int tf_buffer_write_line(tf_buffer *b, const char *s);
 TF_WARN_UNUSED int tf_buffer_write_json_line(tf_buffer *b, const cJSON *obj);
 void tf_buffer_free(tf_buffer *b);
@@ -137,6 +138,7 @@ typedef struct tf_batch {
     tf_arena    *arena;
     bool         reusable;   /* overwritten string cells own individual allocations */
     size_t       schema_name_bytes;
+    bool        *declared_text; /* optional per-column override even on an empty sample */
 } tf_batch;
 
 typedef union tf_cell_value {
@@ -214,6 +216,13 @@ static inline int tf_int64_is_safe(int64_t v) {
     return v >= -INT64_C(9007199254740991) && v <= INT64_C(9007199254740991);
 }
 
+/* A value outside the contiguous safe range can still be exactly
+ * representable. INT64_MAX rounds up to 2^63, which cannot be cast back. */
+static inline int tf_int64_is_exact_float(int64_t v) {
+    double d = (double)v;
+    return d < 0x1p63 && (int64_t)d == v;
+}
+
 /* Numeric keys must agree across batch widening. Check the half-open range
  * before casting, since INT64_MAX rounds up to 2^63 as a double. */
 static inline int tf_float64_is_int64(double x) {
@@ -221,14 +230,19 @@ static inline int tf_float64_is_int64(double x) {
 }
 const char *tf_type_name(tf_type type);
 TF_WARN_UNUSED int tf_retained_type_error(const char *column, tf_type old, tf_type incoming, int frozen);
+/* Caller has established that float64 rounding is permitted. */
+void tf_batch_int64_to_float64(tf_batch *batch, size_t col);
 TF_WARN_UNUSED int tf_batch_reconcile_column(tf_batch *batch, size_t col, tf_type incoming, int frozen);
 TF_WARN_UNUSED int tf_batch_reconcile_schema(tf_batch *batch, const tf_batch *in, int frozen);
+TF_WARN_UNUSED int tf_batch_clone(const tf_batch *src, tf_batch **out);
 TF_WARN_UNUSED int tf_batch_clone_schema(tf_batch *dst, const tf_batch *src);
 TF_WARN_UNUSED int tf_batch_clone_with_extra_cols(tf_batch *dst, const tf_batch *src,
                                                   const char **names, const tf_type *types,
                                                   size_t n_extra);
 TF_WARN_UNUSED int tf_batch_copy_cell(tf_batch *dst, size_t dst_row, size_t dst_col,
                                       const tf_batch *src, size_t src_row, size_t src_col);
+TF_WARN_UNUSED int tf_batch_copy_compatible_cell(tf_batch *dst, size_t dr, size_t dc,
+                                                  const tf_batch *src, size_t sr, int sc);
 TF_WARN_UNUSED int tf_batch_copy_retained_cell(tf_batch *dst, size_t dst_row,
                                                const tf_batch *src, size_t src_row, size_t col);
 TF_WARN_UNUSED int tf_batch_copy_cell_index(tf_batch *dst, size_t dst_row, size_t dst_col,
@@ -242,6 +256,7 @@ TF_WARN_UNUSED int tf_batch_copy_cell_as_string(tf_batch *dst, size_t dst_row, s
 TF_WARN_UNUSED int tf_batch_copy_selected_row(tf_batch *dst, size_t dst_row,
                                               const tf_batch *src, size_t src_row,
                                               const size_t *cols, size_t n_cols);
+/* NULL columns selects the first n_cols source columns in order. */
 TF_WARN_UNUSED int tf_batch_copy_selected_columns(tf_batch *dst,
                                                   const tf_batch *src,
                                                   const size_t *cols,
@@ -268,6 +283,16 @@ TF_WARN_UNUSED int tf_batch_append_row_with_null_extra(tf_batch *dst,
                                                        size_t n_extra);
 
 void tf_batch_free(tf_batch *b);
+/* Owned rows for operators that replay data after the input batch expires. */
+typedef struct {
+    tf_batch **blocks;
+    size_t n_blocks, capacity, n_rows;
+} tf_retained_rows;
+
+TF_WARN_UNUSED int tf_retain_rows(tf_retained_rows *rows, const tf_batch *src,
+                                 size_t first, size_t count);
+void tf_retained_clear(tf_retained_rows *rows);
+
 void tf_batch_array_free_items(tf_batch **batches, size_t n_batches);
 void tf_batch_array_free(tf_batch **batches, size_t n_batches);
 
@@ -307,6 +332,9 @@ cJSON *tf_audit_row_to_json(const tf_batch *b, size_t row, const tf_audit_option
 /* ---- Column selector helpers ---- */
 
 int tf_json_path_validate(const char *path);
+int tf_json_to_int64(const cJSON *val, int64_t *out);
+int tf_json_to_double(const cJSON *val, double *out);
+int tf_json_to_bool(const cJSON *val, int *out);
 const cJSON *tf_json_path_resolve(const cJSON *root, const char *path);
 
 int tf_column_selector_has_syntax(const char *raw);
@@ -461,6 +489,9 @@ struct tf_pipeline {
 /* ---- Codec constructors (used by plan parser) ---- */
 
 tf_decoder *tf_csv_decoder_create(const cJSON *args);
+/* The caller owns the key schema until the lookup decoder is destroyed. */
+tf_decoder *tf_csv_lookup_decoder(char *const *names, const tf_type *types, size_t count);
+bool tf_csv_decoder_has_column(const tf_decoder *decoder, const char *name);
 tf_encoder *tf_csv_encoder_create(const cJSON *args);
 tf_decoder *tf_jsonl_decoder_create(const cJSON *args);
 tf_encoder *tf_jsonl_encoder_create(const cJSON *args);
@@ -496,6 +527,11 @@ typedef struct {
 
 static inline bool tf_stats_integral(tf_type type) {
     return type == TF_TYPE_INT64 || type == TF_TYPE_DATE || type == TF_TYPE_TIMESTAMP;
+}
+
+/* Same count bound on native and Wasm, leaving room for double storage. */
+static inline int tf_stats_exact_limit(const cJSON *args, size_t *out) {
+    return tf_json_get_size_arg(args, "exact_limit", 1, UINT32_MAX / sizeof(double), out, "quartile");
 }
 
 void tf_stats_select(tf_stats_layout *layout, const cJSON *args, int scan);

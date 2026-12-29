@@ -251,7 +251,7 @@ async function main() {
   const individuals = [
     [['count', 'sum', 'avg', 'min', 'max'], 'basic (count,sum,avg,min,max)'],
     [['var', 'stddev'], 'Welford (var,stddev)'],
-    [['median'], 'P2 quantile (median)'],
+    [['median'], 'median'],
     [['median', 'p25', 'p75'], 'quantiles (p25,median,p75)'],
     [['skewness', 'kurtosis'], 'moments (skewness,kurtosis)'],
     [['distinct'], 'HyperLogLog (distinct)'],

@@ -6,7 +6,7 @@
  * temporary files and merges them at flush in bounded output batches.
  */
 
-#include "internal.h"
+#include "group_key.h"
 #include "spill.h"
 #include "cJSON.h"
 
@@ -26,20 +26,6 @@ typedef struct {
     char *name;
     int   desc;
 } sort_col;
-
-typedef tf_owned_cell_value sort_cell;
-
-typedef struct {
-    uint8_t *nulls;
-    sort_cell *cells;
-} sort_spill_row;
-
-typedef struct {
-    FILE *file;
-    sort_spill_row row;
-    int has_row;
-    int done;
-} sort_run_reader;
 
 typedef struct {
     tf_batch *buf;
@@ -61,17 +47,13 @@ typedef struct {
     size_t    run_rows;
     size_t    output_batch_rows;
 
-    char    **run_paths;
-    size_t    n_runs;
-    size_t    cap_runs;
+    tf_spill_runs runs;
     size_t    run_seq;
     size_t    spilled_bytes;
     size_t    spill_runs_created;
     size_t    spill_output_batches;
     size_t    spill_output_rows;
 
-    sort_run_reader *readers;
-    size_t    n_readers;
     int       merge_started;
     int       merge_done;
 } sort_state;
@@ -128,7 +110,7 @@ static int resolve_sort_columns(sort_state *st) {
 
 static int init_schema(sort_state *st, const tf_batch *in) {
     if (st->has_schema) {
-        if (tf_batch_reconcile_schema(st->buf, in, st->n_runs != 0) != TF_OK) return TF_ERROR;
+        if (tf_batch_reconcile_schema(st->buf, in, st->runs.count != 0) != TF_OK) return TF_ERROR;
         memcpy(st->schema_types, in->col_types, in->n_cols * sizeof(tf_type));
         return TF_OK;
     }
@@ -174,55 +156,8 @@ static int sort_compare_rows(const sort_ctx *ctx, size_t ra, size_t rb) {
     const tf_batch *batch = ctx->batch;
 
     for (size_t k = 0; k < ctx->n_sort_cols; k++) {
-        int ci = ctx->col_indices[k];
-
-        int null_a = tf_batch_is_null(batch, ra, ci);
-        int null_b = tf_batch_is_null(batch, rb, ci);
-        if (null_a && null_b) continue;
-        if (null_a) return 1;
-        if (null_b) return -1;
-
-        int cmp = 0;
-        switch (batch->col_types[ci]) {
-            case TF_TYPE_INT64: {
-                int64_t va = tf_batch_get_int64(batch, ra, ci);
-                int64_t vb = tf_batch_get_int64(batch, rb, ci);
-                cmp = (va > vb) - (va < vb);
-                break;
-            }
-            case TF_TYPE_FLOAT64: {
-                double va = tf_batch_get_float64(batch, ra, ci);
-                double vb = tf_batch_get_float64(batch, rb, ci);
-                cmp = (va > vb) - (va < vb);
-                break;
-            }
-            case TF_TYPE_STRING:
-                cmp = strcmp(tf_batch_get_string(batch, ra, ci),
-                             tf_batch_get_string(batch, rb, ci));
-                break;
-            case TF_TYPE_BOOL: {
-                bool va = tf_batch_get_bool(batch, ra, ci);
-                bool vb = tf_batch_get_bool(batch, rb, ci);
-                cmp = (int)va - (int)vb;
-                break;
-            }
-            case TF_TYPE_DATE: {
-                int32_t va = tf_batch_get_date(batch, ra, ci);
-                int32_t vb = tf_batch_get_date(batch, rb, ci);
-                cmp = (va > vb) - (va < vb);
-                break;
-            }
-            case TF_TYPE_TIMESTAMP: {
-                int64_t va = tf_batch_get_timestamp(batch, ra, ci);
-                int64_t vb = tf_batch_get_timestamp(batch, rb, ci);
-                cmp = (va > vb) - (va < vb);
-                break;
-            }
-            default:
-                break;
-        }
-
-        if (cmp != 0) return ctx->col_desc[k] ? -cmp : cmp;
+        int cmp = tf_compare_batch_key(batch, ra, rb, ctx->col_indices[k], ctx->col_desc[k]);
+        if (cmp != 0) return cmp;
     }
     return 0;
 }
@@ -248,282 +183,42 @@ static size_t *sort_batch_indices(const sort_state *st, const tf_batch *batch) {
     return indices;
 }
 
-static int write_exact(FILE *f, const void *ptr, size_t len) {
-    return fwrite(ptr, 1, len, f) == len ? TF_OK : TF_ERROR;
-}
-
-static int read_exact(FILE *f, void *ptr, size_t len) {
-    return fread(ptr, 1, len, f) == len ? TF_OK : TF_ERROR;
-}
-
-static int write_cell(FILE *f, const tf_batch *b, size_t r, size_t c) {
-    uint8_t is_null = tf_batch_is_null(b, r, c) ? 1 : 0;
-    if (write_exact(f, &is_null, sizeof(is_null)) != TF_OK) return TF_ERROR;
-    if (is_null) return TF_OK;
-
-    switch (b->col_types[c]) {
-        case TF_TYPE_BOOL: {
-            uint8_t v = tf_batch_get_bool(b, r, c) ? 1 : 0;
-            return write_exact(f, &v, sizeof(v));
-        }
-        case TF_TYPE_INT64: {
-            int64_t v = tf_batch_get_int64(b, r, c);
-            return write_exact(f, &v, sizeof(v));
-        }
-        case TF_TYPE_FLOAT64: {
-            double v = tf_batch_get_float64(b, r, c);
-            return write_exact(f, &v, sizeof(v));
-        }
-        case TF_TYPE_STRING: {
-            const char *s = tf_batch_get_string(b, r, c);
-            uint64_t len = s ? (uint64_t)strlen(s) : 0;
-            if (write_exact(f, &len, sizeof(len)) != TF_OK) return TF_ERROR;
-            return len ? write_exact(f, s, (size_t)len) : TF_OK;
-        }
-        case TF_TYPE_DATE: {
-            int32_t v = tf_batch_get_date(b, r, c);
-            return write_exact(f, &v, sizeof(v));
-        }
-        case TF_TYPE_TIMESTAMP: {
-            int64_t v = tf_batch_get_timestamp(b, r, c);
-            return write_exact(f, &v, sizeof(v));
-        }
-        default:
-            return TF_OK;
-    }
-}
-
-static int append_run_path(sort_state *st, char *path) {
-    if (st->n_runs == st->cap_runs) {
-        size_t need = 0;
-        size_t new_cap = 0;
-        if (tf_size_add(st->n_runs, 1, &need) != TF_OK ||
-            tf_size_grow_pow2(st->cap_runs, need, 8, &new_cap) != TF_OK) {
-            return TF_ERROR;
-        }
-        char **tmp = tf_reallocarray_checked(st->run_paths, new_cap, sizeof(char *));
-        if (!tmp) return TF_ERROR;
-        st->run_paths = tmp;
-        st->cap_runs = new_cap;
-    }
-    st->run_paths[st->n_runs++] = path;
-    st->spill_runs_created++;
-    return TF_OK;
-}
-
 static int write_spill_run(sort_state *st) {
     if (!st->buf || st->buf->n_rows == 0) return TF_OK;
 
     size_t *indices = sort_batch_indices(st, st->buf);
     if (!indices) return TF_ERROR;
 
-    char *path = NULL;
-    FILE *f = tf_spill_open_run_file(st->spill, "sort", &path);
-    if (!f) {
-        free(indices);
-        return TF_ERROR;
-    }
-
-    for (size_t i = 0; i < st->buf->n_rows; i++) {
-        size_t r = indices[i];
-        for (size_t c = 0; c < st->buf->n_cols; c++) {
-            if (write_cell(f, st->buf, r, c) != TF_OK) {
-                tf_set_last_error("sort spill: failed writing run file");
-                fclose(f);
-                remove(path);
-                free(path);
-                free(indices);
-                return TF_ERROR;
-            }
-        }
-    }
-    long pos = ftell(f);
-    if (pos > 0) st->spilled_bytes += (size_t)pos;
-    if (fclose(f) != 0) {
-        tf_set_last_error("sort spill: failed closing run file");
-        remove(path);
-        free(path);
-        free(indices);
-        return TF_ERROR;
-    }
-
+    int rc = tf_spill_write_run(&st->runs, st->spill, "sort", st->buf, NULL,
+                                indices, st->buf->n_rows, &st->spilled_bytes);
     free(indices);
-    if (append_run_path(st, path) != TF_OK) {
-        remove(path);
-        free(path);
-        return TF_ERROR;
-    }
+    if (rc != TF_OK) return TF_ERROR;
+    st->spill_runs_created++;
 
     tf_batch_free(st->buf);
     st->buf = create_buffer_from_schema(st, st->run_rows);
     return st->buf ? TF_OK : TF_ERROR;
 }
 
-static void spill_row_clear(sort_spill_row *row, const tf_type *types, size_t n_cols) {
-    if (!row || !row->cells || !row->nulls) return;
-    for (size_t c = 0; c < n_cols; c++) {
-        if (!row->nulls[c] && types[c] == TF_TYPE_STRING) {
-            free(row->cells[c].str);
-            row->cells[c].str = NULL;
-        }
-        row->nulls[c] = 1;
-    }
-}
-
-static int spill_row_init(sort_spill_row *row, size_t n_cols) {
-    row->nulls = tf_callocarray_checked(n_cols ? n_cols : 1, sizeof(uint8_t));
-    row->cells = tf_callocarray_checked(n_cols ? n_cols : 1, sizeof(sort_cell));
-    if (!row->nulls || !row->cells) {
-        free(row->nulls);
-        free(row->cells);
-        row->nulls = NULL;
-        row->cells = NULL;
-        return TF_ERROR;
-    }
-    for (size_t c = 0; c < n_cols; c++) row->nulls[c] = 1;
-    return TF_OK;
-}
-
-static void spill_row_free(sort_spill_row *row, const tf_type *types, size_t n_cols) {
-    if (!row) return;
-    spill_row_clear(row, types, n_cols);
-    free(row->nulls);
-    free(row->cells);
-    row->nulls = NULL;
-    row->cells = NULL;
-}
-
-static int read_cell_value(FILE *f, sort_spill_row *row, const tf_type *types, size_t c) {
-    switch (types[c]) {
-        case TF_TYPE_BOOL: {
-            uint8_t v = 0;
-            if (read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR;
-            row->cells[c].b = v;
-            return TF_OK;
-        }
-        case TF_TYPE_INT64: {
-            int64_t v = 0;
-            if (read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR;
-            row->cells[c].i64 = v;
-            return TF_OK;
-        }
-        case TF_TYPE_FLOAT64: {
-            double v = 0.0;
-            if (read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR;
-            row->cells[c].f64 = v;
-            return TF_OK;
-        }
-        case TF_TYPE_STRING: {
-            uint64_t len = 0;
-            if (read_exact(f, &len, sizeof(len)) != TF_OK) return TF_ERROR;
-            if (len > (uint64_t)SIZE_MAX - 1) return TF_ERROR;
-            char *s = malloc((size_t)len + 1);
-            if (!s) return TF_ERROR;
-            if (len && read_exact(f, s, (size_t)len) != TF_OK) {
-                free(s);
-                return TF_ERROR;
-            }
-            s[len] = '\0';
-            row->cells[c].str = s;
-            return TF_OK;
-        }
-        case TF_TYPE_DATE: {
-            int32_t v = 0;
-            if (read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR;
-            row->cells[c].date = v;
-            return TF_OK;
-        }
-        case TF_TYPE_TIMESTAMP: {
-            int64_t v = 0;
-            if (read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR;
-            row->cells[c].i64 = v;
-            return TF_OK;
-        }
-        default:
-            return TF_OK;
-    }
-}
-
-static int reader_advance(sort_state *st, sort_run_reader *reader) {
-    if (!reader || !reader->file || reader->done) return 0;
-    spill_row_clear(&reader->row, st->schema_types, st->n_schema_cols);
-
-    int first = fgetc(reader->file);
-    if (first == EOF) {
-        if (ferror(reader->file)) {
-            tf_set_last_error("sort spill: failed reading run file");
-            return -1;
-        }
-        reader->done = 1;
-        reader->has_row = 0;
-        return 0;
-    }
-
-    reader->row.nulls[0] = first ? 1 : 0;
-    if (!reader->row.nulls[0] && read_cell_value(reader->file, &reader->row, st->schema_types, 0) != TF_OK) {
-        tf_set_last_error("sort spill: corrupt run file");
-        return -1;
-    }
-    for (size_t c = 1; c < st->n_schema_cols; c++) {
-        uint8_t is_null = 1;
-        if (read_exact(reader->file, &is_null, sizeof(is_null)) != TF_OK) {
-            tf_set_last_error("sort spill: corrupt run file");
-            return -1;
-        }
-        reader->row.nulls[c] = is_null ? 1 : 0;
-        if (!reader->row.nulls[c] && read_cell_value(reader->file, &reader->row, st->schema_types, c) != TF_OK) {
-            tf_set_last_error("sort spill: corrupt run file");
-            return -1;
-        }
-    }
-    reader->has_row = 1;
-    return 1;
-}
-
 static int compare_spill_rows(const sort_state *st,
-                              const sort_spill_row *a,
-                              const sort_spill_row *b) {
+                              const tf_spill_row *a,
+                              const tf_spill_row *b) {
     for (size_t k = 0; k < st->n_cols; k++) {
         int ci = st->col_indices[k];
         if (ci < 0) continue;
         size_t c = (size_t)ci;
-        int null_a = a->nulls[c] != 0;
-        int null_b = b->nulls[c] != 0;
-        if (null_a && null_b) continue;
-        if (null_a) return 1;
-        if (null_b) return -1;
-
-        int cmp = 0;
-        switch (st->schema_types[c]) {
-            case TF_TYPE_BOOL:
-                cmp = (int)a->cells[c].b - (int)b->cells[c].b;
-                break;
-            case TF_TYPE_INT64:
-            case TF_TYPE_TIMESTAMP:
-                cmp = (a->cells[c].i64 > b->cells[c].i64) -
-                      (a->cells[c].i64 < b->cells[c].i64);
-                break;
-            case TF_TYPE_FLOAT64:
-                cmp = (a->cells[c].f64 > b->cells[c].f64) -
-                      (a->cells[c].f64 < b->cells[c].f64);
-                break;
-            case TF_TYPE_STRING:
-                cmp = strcmp(a->cells[c].str, b->cells[c].str);
-                break;
-            case TF_TYPE_DATE:
-                cmp = (a->cells[c].date > b->cells[c].date) -
-                      (a->cells[c].date < b->cells[c].date);
-                break;
-            default:
-                break;
+        int cmp = tf_compare_key_cells(st->schema_types[c], a->nulls[c], &a->cells[c],
+                                       st->schema_types[c], b->nulls[c], &b->cells[c]);
+        if (cmp != 0) {
+            if (st->col_desc[k] && !a->nulls[c] && !b->nulls[c]) return cmp < 0 ? 1 : -1;
+            return cmp;
         }
-        if (cmp != 0) return st->col_desc[k] ? -cmp : cmp;
     }
     return 0;
 }
 
 static int spill_row_to_batch(const sort_state *st, tf_batch *out,
-                              size_t dst_row, const sort_spill_row *row) {
+                              size_t dst_row, const tf_spill_row *row) {
     if (tf_batch_ensure_capacity(out, dst_row + 1) != TF_OK) return TF_ERROR;
     for (size_t c = 0; c < st->n_schema_cols; c++) {
         if (tf_batch_set_owned_cell_value(out, dst_row, c, st->schema_types[c],
@@ -532,31 +227,6 @@ static int spill_row_to_batch(const sort_state *st, tf_batch *out,
         }
     }
     return TF_OK;
-}
-
-static void close_readers(sort_state *st) {
-    if (!st->readers) return;
-    for (size_t i = 0; i < st->n_readers; i++) {
-        if (st->readers[i].file) fclose(st->readers[i].file);
-        spill_row_free(&st->readers[i].row, st->schema_types, st->n_schema_cols);
-    }
-    free(st->readers);
-    st->readers = NULL;
-    st->n_readers = 0;
-}
-
-static void remove_run_files(sort_state *st) {
-    for (size_t i = 0; i < st->n_runs; i++) {
-        if (st->run_paths[i]) {
-            remove(st->run_paths[i]);
-            free(st->run_paths[i]);
-            st->run_paths[i] = NULL;
-        }
-    }
-    free(st->run_paths);
-    st->run_paths = NULL;
-    st->n_runs = 0;
-    st->cap_runs = 0;
 }
 
 static int begin_merge(sort_state *st) {
@@ -568,37 +238,24 @@ static int begin_merge(sort_state *st) {
     }
 
     st->merge_started = 1;
-    if (st->n_runs == 0) {
+    if (st->runs.count == 0) {
         st->merge_done = 1;
         return TF_OK;
     }
 
-    st->readers = tf_callocarray_checked(st->n_runs, sizeof(sort_run_reader));
-    if (!st->readers) return TF_ERROR;
-    st->n_readers = st->n_runs;
-    for (size_t i = 0; i < st->n_runs; i++) {
-        st->readers[i].file = fopen(st->run_paths[i], "rb");
-        if (!st->readers[i].file) {
-            tf_set_last_error("sort spill: cannot reopen run file");
-            return TF_ERROR;
-        }
-        if (spill_row_init(&st->readers[i].row, st->n_schema_cols) != TF_OK) return TF_ERROR;
-        int rc = reader_advance(st, &st->readers[i]);
-        if (rc < 0) return TF_ERROR;
-    }
-    return TF_OK;
+    return tf_spill_open_readers(&st->runs);
 }
 
 static int next_best_reader(const sort_state *st) {
     int best = -1;
-    for (size_t i = 0; i < st->n_readers; i++) {
-        const sort_run_reader *r = &st->readers[i];
-        if (!r->has_row || r->done) continue;
+    for (size_t i = 0; i < st->runs.count; i++) {
+        const tf_spill_reader *r = &st->runs.readers[i];
+        if (!r->has_row) continue;
         if (best < 0) {
             best = (int)i;
             continue;
         }
-        int cmp = compare_spill_rows(st, &r->row, &st->readers[best].row);
+        int cmp = compare_spill_rows(st, &r->row, &st->runs.readers[best].row);
         if (cmp < 0 || (cmp == 0 && i < (size_t)best)) best = (int)i;
     }
     return best;
@@ -616,7 +273,7 @@ static int spill_next_batch(sort_state *st, tf_batch **out) {
         int best = next_best_reader(st);
         if (best < 0) break;
         size_t out_row = ob->n_rows;
-        if (spill_row_to_batch(st, ob, out_row, &st->readers[best].row) != TF_OK) {
+        if (spill_row_to_batch(st, ob, out_row, &st->runs.readers[best].row) != TF_OK) {
             tf_batch_free(ob);
             return TF_ERROR;
         }
@@ -624,7 +281,7 @@ static int spill_next_batch(sort_state *st, tf_batch **out) {
             tf_batch_free(ob);
             return TF_ERROR;
         }
-        int rc = reader_advance(st, &st->readers[best]);
+        int rc = tf_spill_reader_advance(&st->runs.readers[best]);
         if (rc < 0) {
             tf_batch_free(ob);
             return TF_ERROR;
@@ -633,8 +290,7 @@ static int spill_next_batch(sort_state *st, tf_batch **out) {
 
     if (ob->n_rows == 0) {
         tf_batch_free(ob);
-        close_readers(st);
-        remove_run_files(st);
+        tf_spill_runs_free(&st->runs);
         tf_spill_cleanup(st->spill);
         st->spill = NULL;
         st->merge_done = 1;
@@ -727,8 +383,7 @@ static int sort_append_stats(tf_step *self, tf_buffer *out) {
 static void sort_state_free(sort_state *st) {
     if (!st) return;
     if (st->buf) tf_batch_free(st->buf);
-    close_readers(st);
-    remove_run_files(st);
+    tf_spill_runs_free(&st->runs);
     for (size_t i = 0; i < st->n_cols; i++) free(st->cols[i].name);
     for (size_t i = 0; i < st->n_schema_cols; i++) free(st->schema_names ? st->schema_names[i] : NULL);
     free(st->schema_names);

@@ -183,17 +183,18 @@ const events = pipeline('jsonl | jsonl')
 const gz = await events.run({ inputFile: "events.jsonl.gz" })
 const streamGz = await events.run({ inputStream: createReadStream("events.jsonl.gz"), compression: "gzip" })
 
-// Multiple files stream sequentially through one pipeline.
+// Each file starts with the same header.
+const shards = pipeline('csv skip_repeated_header=true | csv')
 const inputFiles = ["part-a.csv", "part-b.csv"]
-const combined = await p.run({ inputFiles, sourceColumn: "src" })
+const combined = await shards.run({ inputFiles, sourceColumn: "src" })
 
 // Low-level async iteration is still available.
-for await (const chunk of p.iterChunks({ inputFiles, sourceColumn: "src" })) {
+for await (const chunk of shards.iterChunks({ inputFiles, sourceColumn: "src" })) {
   // process each output chunk
 }
 ```
 
-`sourceColumn` appends the path for each input row without preloading file contents. Tranfi flushes decoder input at each file boundary so an unterminated final record belongs to the correct source file. Repeated headers are kept by default. Use `codec.csv({ skipRepeatedHeader: true })` to skip a later file's first non-comment record when it exactly matches the original header; matching rows inside a file remain data.
+`sourceColumn` appends the path for each input row without preloading file contents. Tranfi flushes decoder input at each file boundary so an unterminated final record belongs to the correct source file. By default Tranfi treats a repeated header as data, which can cause a type conflict. Use `codec.csv({ skipRepeatedHeader: true })` to skip the first non-comment record of each later file when it matches the original header exactly. Matching rows inside a file remain data.
 
 Standalone WASM exposes the same non-collecting shape for in-memory data: `tf.run(dsl, data, { onOutput, collectOutput: false })` and `tf.iterChunks(dsl, data)`.
 
@@ -262,7 +263,6 @@ import tf from 'tranfi'
 const recipeSpec = {
   format: 'tranfi.transform-recipe',
   version: 1,
-  policyVersion: 1,
   outputDtype: 'float64',
   semanticLimits: {
     maxOutputColumns: 65536,
@@ -309,6 +309,14 @@ limits. The Worker client's `applyTransform` accepts `{ output: 'csr' }`.
 
 <details markdown="1">
 <summary>Available methods, missing values and kind inference</summary>
+
+Mean imputation sums the observed values exactly before rounding the mean.
+For `[1e16, 1, -1e16]` the fill value is `1/3`. Standard scaling keeps the
+part of the center lost to rounding, so population scaling of
+`[1e16, 1e16 + 2]` gives `[-1, 1]`. The analyzer counts this extra storage
+against its limits only for columns that need a mean or standard scaling.
+
+Tranfi 0.3 writes TFTR format 2. Refit plans saved by earlier versions.
 
 Recipe fields use the same names in all bindings.
 
@@ -565,9 +573,16 @@ Example: `ops.across(['starts_with(score_)'], { fn: 'round' })` replaces selecte
 
 | Method | Description |
 |--------|-------------|
-| `ops.stats(statsList?)` | Column statistics. Stats: `count`, `min`, `max`, `sum`, `avg`, `stddev`, `variance`, `median`, `p25`, `p75`, `p90`, `p99`, `distinct`, `hist`, `sample` |
+| `ops.stats(statsList?, { exactLimit }?)` | `count`, `missing`, `complete_rate`, `min`, `max`, `sum`, `avg`, `stddev`, `var`, `skewness`, `kurtosis`, `median`, `p25`, `p75`, `distinct`, `hist`, `sample` |
+| `ops.scan(statsList?, { exactLimit }?)` | Same statistics with profiling defaults, including estimated distinct counts and a histogram. |
 | `ops.frequency(columns?, { maxValues, maxStateBytes, overflow, other, audit, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes }?)` | Value counts; `overflow: "other"` can emit bounded category-overflow audit records with privacy controls |
 | `ops.groupAgg(groupBy, aggs)` | Group by + aggregate. `count` on a column counts non-null values; `column: '*'` counts rows. |
+
+By default `stats` and `scan` compute exact quartiles through 256 numeric
+values, then compact sorted groups into weighted samples. Estimates can
+depend on row order. Use `ops.stats(['median'], { exactLimit: 10000 })`
+for exact binary64 ranks with linear interpolation. A column exceeding the
+limit fails the operation. Nulls do not count toward the limit.
 
 <!-- readme-test: js-api -->
 ```js
@@ -947,13 +962,27 @@ memory and output width.
 
 ### CSV identity and JavaScript integer boundaries
 
-For literal CSV fields (including headers), use `codec.csv({ infer: false })`
-or `csv infer=false`. For typed input that rejects values incompatible with the
-inferred column type, use `codec.csv({ typeErrors: 'error' })` or
-`csv type_errors=error`. The default remains inference with incompatible values
-converted to null. Missing fields follow the existing null policy.
+Use `codec.csv({ infer: false })` or `csv infer=false` to keep literal fields.
+From 0.3.0, a decimal such as `12.5` after 1,500 integer prices widens the
+price column to float64. Other conflicts, such as late text in that column,
+report the data row and column by default. Use `codec.csv({ typeErrors: 'null' })`
+or `csv type_errors=null` to replace ordinary conflicts with nulls.
 
-To preserve identifiers like `001`, use `csv infer=false | cast price=float64 | csv`.
+Integer columns read `-0` as zero. CSV writes floating negative zero as `-0.0`.
+An initial sample of only integer tokens containing a value beyond int64
+defaults to text. A later decimal conflicts with that type.
+A decimal can widen earlier integers to float64 only if every one stays
+exact. For example, 9007199254740992 can widen and 9007199254740993
+cannot. If the integer prefix contains values outside ±9007199254740991,
+later integer tokens must also stay exact. In a decimal-first column
+later integers may round. Use `codec.csv({ safeIntegers: true })`
+to reject all out-of-safe-range integers in floating columns.
+The JSON encoder option below cannot recover digits lost in CSV decoding.
+
+Use `codec.csv({ stringColumns: ['id'] })` or `csv string_columns=id` to preserve IDs like
+`001` while inferring prices. `setdiff`, `intersect` and their `-all` variants
+also read the matching lookup key as text. To specify the price type
+explicitly, use `csv infer=false | cast price=float64 | csv`.
 The corresponding Cast step is `ops.cast({ price: 'float64' })`. Invalid targets such as
 `f64` fail plan validation under every error policy. A missing source column
 fails when the input schema becomes known.
@@ -1006,13 +1035,14 @@ Defaults: 64 MiB estimated retained-column memory
 (including the final concatenation), and 1 MiB per record. These are collection
 budgets, not file-size limits or a guarantee about the caller's total heap.
 The decoder emits at 1,024 rows or a 1 MiB input-byte target, whichever comes
-first. One complete record can cross the byte target. By default native inference
-freezes at that first batch. With `inferBatches: true`, C infers each bounded batch;
-`readColumns` reconciles null → observed type and int64 → float64, rejecting other
-type changes. `scan` callers opting in must reconcile batch schemas themselves.
-`safeIntegers: true` rejects integer tokens or int64 columns that would lose
-precision during float64 conversion. Pure int64 columns remain exact BigInt arrays.
-It does not promise exact representation of arbitrary decimal fractions.
+first. One complete record can cross the byte target. By default an integer
+column can widen to float64 once. `scan` callbacks must use each batch's schema.
+With `inferBatches: true`, C infers each batch independently. `readColumns`
+reconciles null with an observed type and integers with floats, rejecting
+incompatible types. Pure int64 columns remain exact BigInt arrays. A mixed
+column uses Float64Array. A decimal that would round a preceding integer raises an
+error even with independent inference. Set `safeIntegers: true` to check
+integer tokens in floating columns as well.
 Entirely missing samples remain unknown, not evidence of categorical values.
 String storage counts two arrays of references and one set of UTF-16 payloads,
 plus per-string overhead. Up to 4,096 distinct strings per column are shared,

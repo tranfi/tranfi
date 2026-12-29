@@ -523,6 +523,11 @@ int tf_ir_check_options(const char *op, const cJSON *args, char *error, size_t s
         }
     }
     if (!strcmp(op, "stats") || !strcmp(op, "scan")) {
+        size_t limit;
+        if (tf_stats_exact_limit(args, &limit) < 0) {
+            snprintf(error, size, "%s: %s", op, tf_last_error());
+            return TF_ERROR;
+        }
         const cJSON *stats = cJSON_GetObjectItemCaseSensitive(args, "stats");
         if (stats && (!cJSON_IsArray(stats) || !stats->child)) {
             snprintf(error, size, "%s requires a nonempty statistics list", op);

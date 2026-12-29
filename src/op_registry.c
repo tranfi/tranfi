@@ -14,6 +14,33 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* The same option names and defaults apply to each numeric constructor.
+ * The operator owns the action: append, replace, ignore or fail. */
+int tf_numeric_options(const cJSON *args, const char *label,
+                       tf_missing_policy *missing, tf_type_policy *on_type_error) {
+    char msg[128];
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(args, "missing");
+    const char *value = item ? cJSON_GetStringValue(item) : "error";
+    if (value && !strcmp(value, "error")) *missing = TF_NUM_MISSING_ERROR;
+    else if (value && !strcmp(value, "null")) *missing = TF_NUM_MISSING_NULL;
+    else if (value && !strcmp(value, "ignore")) *missing = TF_NUM_MISSING_IGNORE;
+    else {
+        snprintf(msg, sizeof(msg), "%s: missing must be error, null, or ignore", label);
+        tf_set_last_error(msg);
+        return TF_ERROR;
+    }
+    item = cJSON_GetObjectItemCaseSensitive(args, "on_type_error");
+    value = item ? cJSON_GetStringValue(item) : "fail";
+    if (value && !strcmp(value, "fail")) *on_type_error = TF_NUM_TYPE_FAIL;
+    else if (value && !strcmp(value, "null")) *on_type_error = TF_NUM_TYPE_NULL;
+    else {
+        snprintf(msg, sizeof(msg), "%s: on_type_error must be fail or null", label);
+        tf_set_last_error(msg);
+        return TF_ERROR;
+    }
+    return TF_OK;
+}
+
 /* ---- Schema inference callbacks ---- */
 
 static void registry_schema_unknown(tf_schema *out) {
@@ -1198,10 +1225,7 @@ static tf_arg_desc across_args[] = {
 
 static tf_arg_desc stats_args[] = {
     {"stats", "string[]", false, NULL},
-};
-
-static tf_arg_desc scan_args[] = {
-    {"stats", "string[]", false, NULL},
+    {"exact_limit", "int", false, NULL},
 };
 
 static tf_arg_desc unique_args[] = {
@@ -1998,9 +2022,9 @@ static tf_op_entry builtin_ops[] = {
         .memory_class = TF_MEM_BOUNDED_STATE,
         .emit_class = TF_EMIT_ON_FLUSH,
         .schema_class = TF_SCHEMA_PARAMETRIC,
-        .state_estimate = "O(columns * requested_stats)",
+        .state_estimate = "O(columns * (requested_stats + log(rows) + exact_limit))",
         .args = stats_args,
-        .n_args = 1,
+        .n_args = 2,
         .infer_schema = infer_schema_stats,
         .create_step = tf_stats_create,
     },
@@ -2012,9 +2036,9 @@ static tf_op_entry builtin_ops[] = {
         .memory_class = TF_MEM_BOUNDED_STATE,
         .emit_class = TF_EMIT_ON_FLUSH,
         .schema_class = TF_SCHEMA_PARAMETRIC,
-        .state_estimate = "O(columns * profile_stats)",
-        .args = scan_args,
-        .n_args = 1,
+        .state_estimate = "O(columns * (profile_stats + log(rows) + exact_limit))",
+        .args = stats_args,
+        .n_args = 2,
         .infer_schema = infer_schema_stats,
         .create_step = tf_scan_create,
     },

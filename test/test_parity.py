@@ -563,7 +563,7 @@ class TestAggregation:
         assert abs(float(row['var']) - df['x'].var(ddof=1)) < 1e-4
 
     def test_stats_median(self):
-        """Verify median is approximately correct (P2 quantile)."""
+        """The median of a short column is exact."""
         data = b'x\n10\n20\n30\n40\n50\n'
         result = run_tf([
             tf.codec.csv(),
@@ -572,8 +572,7 @@ class TestAggregation:
         ], data=data)
         df = pd.read_csv(io.BytesIO(data))
         row = result[result['column'] == 'x'].iloc[0]
-        # P2 quantile can deviate on small datasets
-        assert abs(float(row['median']) - df['x'].median()) < 10.0
+        assert float(row['median']) == df['x'].median()
 
     def test_frequency(self):
         """Verify frequency counts match pandas value_counts."""

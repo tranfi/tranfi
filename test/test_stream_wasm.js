@@ -155,3 +155,35 @@ test('DuckDB-WASM binds zoned CSV columns to UTC before calendar operations', as
   assert.match(view, /REPLACE \(make_timestamp\(epoch_us\("a""b"\)\) AS "a""b"\)/)
   assert.equal(statements.filter(s => s.startsWith('DESCRIBE SELECT * FROM read_csv')).length, 1)
 })
+
+test('Wasm validates byte limits and bounds retained normalization storage', async () => {
+  const tf = await createTranfi()
+  assert.throws(() => tf.run('csv | csv', 'x\n1\n', { memory: '0B' }), /positive/)
+  assert.throws(() => tf.run('csv | sort x | csv', 'x\n1\n', { spillDir: '/tmp' }), /not supported/)
+  const before = tf._wasm.HEAPU8.buffer.byteLength
+  const input = 'x\n' + '1\n2\n3\n'.repeat(1024)
+  const result = tf.run('csv batch_size=1 | normalize x minmax | csv', input, { allowBlocking: true })
+  assert.equal(result.outputText, 'x\n' + '0\n0.5\n1\n'.repeat(1024))
+  assert.ok(tf._wasm.HEAPU8.buffer.byteLength - before < 16 * 1024 * 1024)
+})
+
+test('Wasm statistics preserve small differences and honor exact_limit', async () => {
+  const tf = await createTranfi()
+  const data = 'x\n1000000\n1000001\n1000002\n1000003\n1000004\n'
+  const result = tf.run('csv | stats skewness,kurtosis | csv', data)
+  const [, skew, kurt] = result.outputText.split('\n')[1].split(',')
+  assert.ok(Math.abs(+skew) < 1e-14 && Math.abs(+kurt + 1.3) < 1e-14)
+  const ordered = 'x\n' + '0\n'.repeat(50) + '1\n'.repeat(51)
+  assert.equal(tf.run('csv | stats median exact_limit=101 | csv', ordered).outputText, 'column,median\nx,1\n')
+  assert.throws(() => tf.run('csv | stats median exact_limit=100 | csv', ordered), /exact_limit/)
+})
+
+test('nested JSON keeps integer digits, fractional tokens and the sign of zero', async () => {
+  const tf = await createTranfi()
+  const nested = '{"n":9007199254740993,"d":[0.30000000000000004,-0]}'
+  const input = '{"j":' + nested + '}\n'
+  const { outputText } = tf.run('jsonl | json-extract j /n id type=int | jsonl safe_integers=true', input)
+  assert.deepEqual(JSON.parse(outputText), { j: nested, id: '9007199254740993' })
+  assert.equal(tf.run('csv | clip x min=1.0000000000000002 | csv', 'x\n0\n').outputText,
+    'x\n1.0000000000000002\n')
+})

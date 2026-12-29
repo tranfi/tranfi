@@ -229,9 +229,12 @@ async function readColumns(tf, input, options = {}) {
       if (piece.schema[c].dtype !== 'null') {
         if (field.dtype === 'float64' && column.data instanceof BigInt64Array) {
           for (let i = 0; i < piece.rows; i++) {
-            const value = column.data[i]
-            if (options.safeIntegers && (value > 9007199254740991n || value < -9007199254740991n)) throw new Error(`Column "${field.name}", data row ${offset + i + 1}: integer cannot be represented exactly as float64`)
-            data[offset + i] = Number(value)
+            if (!(column.validity[i >> 3] & (1 << (i & 7)))) continue
+            const number = Number(column.data[i])
+            if (options.safeIntegers && !Number.isSafeInteger(number)) {
+              throw new Error(`Column "${field.name}", data row ${offset + i + 1}: unsafe integer for float64`)
+            }
+            data[offset + i] = number
           }
         } else if (Constructor) data.set(column.data, offset)
         else for (let i = 0; i < piece.rows; i++) data[offset + i] = column.data[i]

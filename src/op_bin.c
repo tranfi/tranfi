@@ -6,29 +6,19 @@
  */
 
 #include "internal.h"
+#include "op_options.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
 
-typedef enum {
-    BIN_MISSING_ERROR,
-    BIN_MISSING_NULL,
-    BIN_MISSING_IGNORE,
-} bin_missing_policy;
-
-typedef enum {
-    BIN_TYPE_FAIL,
-    BIN_TYPE_NULL,
-} bin_type_policy;
-
 typedef struct {
     char   *column;
     double *boundaries;
     size_t  n_boundaries;
-    bin_missing_policy missing;
-    bin_type_policy on_type_error;
+    tf_missing_policy missing;
+    tf_type_policy on_type_error;
 } bin_state;
 
 static double bin_get_numeric(const tf_batch *b, size_t r, int ci) {
@@ -42,62 +32,6 @@ static void bin_set_col_error(const char *column, const char *suffix) {
     tf_set_last_error(msg);
 }
 
-static int bin_parse_missing_policy(const cJSON *args, bin_missing_policy *out) {
-    *out = BIN_MISSING_ERROR;
-    const cJSON *j = cJSON_GetObjectItemCaseSensitive(args, "missing");
-    if (!j) return TF_OK;
-    if (!cJSON_IsString(j)) {
-        tf_set_last_error("bin: missing must be error, null, or ignore");
-        return TF_ERROR;
-    }
-    if (strcmp(j->valuestring, "error") == 0) *out = BIN_MISSING_ERROR;
-    else if (strcmp(j->valuestring, "null") == 0) *out = BIN_MISSING_NULL;
-    else if (strcmp(j->valuestring, "ignore") == 0) *out = BIN_MISSING_IGNORE;
-    else {
-        tf_set_last_error("bin: missing must be error, null, or ignore");
-        return TF_ERROR;
-    }
-    return TF_OK;
-}
-
-static int bin_parse_type_policy(const cJSON *args, bin_type_policy *out) {
-    *out = BIN_TYPE_FAIL;
-    const cJSON *j = cJSON_GetObjectItemCaseSensitive(args, "on_type_error");
-    if (!j) return TF_OK;
-    if (!cJSON_IsString(j)) {
-        tf_set_last_error("bin: on_type_error must be fail or null");
-        return TF_ERROR;
-    }
-    if (strcmp(j->valuestring, "fail") == 0) *out = BIN_TYPE_FAIL;
-    else if (strcmp(j->valuestring, "null") == 0) *out = BIN_TYPE_NULL;
-    else {
-        tf_set_last_error("bin: on_type_error must be fail or null");
-        return TF_ERROR;
-    }
-    return TF_OK;
-}
-
-static int bin_passthrough(tf_batch *in, tf_batch **out) {
-    tf_batch *ob = tf_batch_create(in->n_cols, in->n_rows);
-    if (!ob) return TF_ERROR;
-    if (tf_batch_clone_schema(ob, in) != TF_OK) {
-        tf_batch_free(ob);
-        return TF_ERROR;
-    }
-    for (size_t r = 0; r < in->n_rows; r++) {
-        if (tf_batch_copy_row(ob, r, in, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-        if (tf_batch_expose_row(ob, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-    }
-    *out = ob;
-    return TF_OK;
-}
-
 static int bin_process(tf_step *self, tf_batch *in, tf_batch **out,
                        tf_side_channels *side) {
     (void)side;
@@ -107,14 +41,14 @@ static int bin_process(tf_step *self, tf_batch *in, tf_batch **out,
     int ci = tf_batch_col_index(in, st->column);
     int force_null = 0;
     if (ci < 0) {
-        if (st->missing == BIN_MISSING_ERROR) {
+        if (st->missing == TF_NUM_MISSING_ERROR) {
             bin_set_col_error(st->column, "not found");
             return TF_ERROR;
         }
-        if (st->missing == BIN_MISSING_IGNORE) return bin_passthrough(in, out);
+        if (st->missing == TF_NUM_MISSING_IGNORE) return tf_batch_clone(in, out);
         force_null = 1;
     } else if (!tf_type_numeric_or_null(in->col_types[ci])) {
-        if (st->on_type_error == BIN_TYPE_FAIL) {
+        if (st->on_type_error == TF_NUM_TYPE_FAIL) {
             bin_set_col_error(st->column, "must be numeric");
             return TF_ERROR;
         }
@@ -209,8 +143,7 @@ tf_step *tf_bin_create(const cJSON *args) {
     if (!st) return NULL;
     st->column = tf_strdup_checked(col_j->valuestring);
     if (!st->column) { free(st); return NULL; }
-    if (bin_parse_missing_policy(args, &st->missing) != TF_OK ||
-        bin_parse_type_policy(args, &st->on_type_error) != TF_OK) {
+    if (tf_numeric_options(args, "bin", &st->missing, &st->on_type_error) != TF_OK) {
         free(st->column);
         free(st);
         return NULL;

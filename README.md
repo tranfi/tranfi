@@ -258,10 +258,17 @@ a reader supporting this field.
 <details markdown="1">
 <summary>Memory limits, errors and cancellation</summary>
 
+Mean imputation sums the observed values exactly before rounding the mean.
+For `[1e16, 1, -1e16]` the fill value is `1/3`. Standard scaling keeps the
+part of the center lost to rounding, so population scaling of
+`[1e16, 1e16 + 2]` gives `[-1, 1]`. The analyzer counts this extra storage
+against its limits only for columns that need a mean or standard scaling.
+
+Tranfi 0.3 writes TFTR format 2. Refit plans saved by earlier versions.
+
 Exact median and robust scaling retain observed values during fitting and
-respect allocation and resident-state limits. For even sample sizes, V1
-median imputation computes `lower / 2 + upper / 2` in that order. This avoids
-overflow for large inputs. Each half can underflow to zero for subnormal values.
+respect allocation and resident-state limits. For an even sample size,
+median imputation uses the same midpoint calculation as the 50th percentile.
 Finalization selects the required ranks in place. If partitioning reaches
 32 levels it falls back to heap sort. Robust scaling uses linearly interpolated
 quartiles after imputation and writes a zero center as positive zero. Inference, category
@@ -498,7 +505,7 @@ The DSL compiler rewrites a single-column `sort -col | head N` to bounded
 input order, including at the cutoff. The heap retains up to N rows, one
 index and one 64-bit input ordinal per slot. Multi-column sorts stay blocking.
 
-When a JSONL column starts with nulls or widens from integers to floats,
+When a numeric CSV or JSONL column widens, or a JSONL column starts with nulls,
 ranking, sorting, sampling, tail, lead, lag, fill-down and pivot update
 retained values. In `unique`, `rowid`, `rleid`, `group-agg` and pivot
 group keys, nulls stay equal across batches and an integer matches the same
@@ -557,7 +564,13 @@ Capped key-state plans get a conservative CLI `state_bytes_estimate` and are rej
 
 Exact mutating `join` uses an in-memory lookup hash table when caps permit it, with `max_state_bytes=N` enforcing measured retained lookup hash plus retained lookup-batch bytes and separate output guards for duplicate-match explosions; with `--spill-dir` / `spill_dir` and `max_matches_per_row=N`, unsorted inner/left joins use external sorted runs and retain only one bounded lookup-key run in memory.
 
-Unsorted hash joins compare typed keys instead of text-rendered values, so string `1` does not match numeric `1`, null keys do not collide with literal sentinel strings such as `\N`, and known left/lookup join-key schemas must have the same type. `join sorted=true`, `semi-join sorted=true`, and `anti-join sorted=true` are explicit sorted-input modes: Tranfi streams the lookup CSV forward, validates both sides are nondecreasing by the join key, and retains only the current lookup-key run.
+Join and set keys compare integers and floats by numeric value. Integer `7` matches `7.0`, while `9007199254740993` remains distinct from `9007199254740992.0`. Null matches null in set membership and stays distinct from a literal such as `\N`.
+
+`setdiff`, `intersect` and their `-all` variants use the main input's text keys to read the corresponding lookup columns as text. For example, subtracting `101, 102` from the IDs `101, 102, A7` leaves `A7`. The spelling matters. A lookup ID of `001` never matches the text ID `1`. For digit-only IDs, declare the column before inference with `csv string_columns=id | setdiff old.csv columns=id | csv`. This also works when the first input batch is blank. With `sorted=true` sort text keys lexically (`10` before `2`) and put nulls last.
+
+An all-null column on either side can be compared with a populated column. Other incompatible types still raise an error, even in a later component of a composite key. For example, a numeric main key and a lookup containing `A7` require a text declaration on the main input. Declare the key up front if its first nonblank text value may arrive after the initial sample. A streaming operator cannot recover the spelling of a lookup ID it already read as a number.
+
+`join sorted=true`, `semi-join sorted=true`, and `anti-join sorted=true` are explicit sorted-input modes: Tranfi streams the lookup CSV forward, validates both sides are nondecreasing by the join key, and retains only the current lookup-key run.
 
 Mutating sorted `inner`/`left` joins require `max_matches_per_row` so duplicate lookup runs stay bounded; filtering sorted joins preserve the main schema and never multiply rows. Unsorted filtering joins can also use `--spill-dir` for exact external membership when the lookup key set is too large for memory; mutating `inner`/`left` spill uses the same external path but requires `max_matches_per_row` because matches multiply output rows.
 
@@ -714,7 +727,7 @@ Node `writeTo()` waits for stream `drain` before more output is pulled.
 
 Multi-file host input stays a source-adapter concern. Python `run(input_files=[...], source_column="src")` and Node `run({ inputFiles: [...], sourceColumn: "src" })` stream paths sequentially through one pipeline, set the current source name before each file, call an input-boundary flush between files, and append the path through the row-local `source-name` op.
 
-The boundary flush is decoder-only: it drains a final buffered CSV/JSONL/text record for that file without finishing transforms or encoders, so a row split at EOF is tagged with the file that produced it. CSV repeated header stripping is explicit codec policy: pass `csv skip_repeated_header=true`, `tf.codec.csv(skip_repeated_header=True)`, or `codec.csv({ skipRepeatedHeader: true })` to drop a later file's first parsed record only when it exactly matches the discovered header. Same-file repeated header-like rows are preserved as data.
+The decoder flushes the final record of each file without finishing transforms or encoders. Even a short first file can establish column types. A repeated header counts as data by default and can conflict with a numeric column. Use `csv skip_repeated_header=true`, `tf.codec.csv(skip_repeated_header=True)` or `codec.csv({ skipRepeatedHeader: true })` to skip the first parsed record of a later file when it exactly matches the original header. Matching rows inside a file remain data.
 
 Browser Web Workers are a host placement detail, not an IR target. The core contract is `target=wasm`; `tranfi/wasm/worker` provides an optional client/server wrapper around the generic WASM `create/push/pull/finish/free` API. The wrapper supports `run()`, streamed `runChunks()`, browser `runFile()` over `File`/`Blob` chunks, transferable input/output buffers, progress snapshots (`bytesIn`, `bytesOut`, `chunksIn`, `chunksOut`, `phase`, `finished`), propagated stats/error side channels, and `AbortSignal` cancellation between chunk/flush boundaries. Prepared-transform worker calls additionally use a SharedArrayBuffer atomic cell for true in-call cancellation; without SharedArrayBuffer, an owned worker is terminated and recreated so its complete WASM heap is reclaimed rather than reused.
 
@@ -765,9 +778,10 @@ combining marks may occupy a different number of terminal cells.
 | JSONL | `on_error=warn` | Keeps valid rows and writes diagnostics to `errors` |
 | JSONL | `on_error=quarantine` | Routes bad records to `errors` as error-severity diagnostics |
 
-**Two CSV behaviors to account for:** after type discovery, values that do not
-parse as the frozen type become null. Decode as strings or use explicit
-`cast ... on_error=...` when invalid tokens must be preserved or audited.
+Integer CSV columns accept later decimals. Incompatible values such as
+unconfigured `N/A` in an established numeric column cause a type error.
+Use `nulls=N/A` for known missing codes, or `infer=false` and an explicit
+`cast ... on_error=...` to audit conversions.
 
 An empty result may have **no header**: a filter/join that removes all rows, or a
 header-only input, can produce zero bytes. `csv n_max=0 | csv` explicitly
@@ -843,12 +857,22 @@ native/SQL bin labels follow this rule too. SQL numeric literals retain
 17-digit formatting.
 Markdown tables use human-readable formatting.
 
-CSV freezes the schema after its initial output batch. Later non-null cells that
-cannot parse as the selected `bool`, `int64`, `float64`, `date` or `timestamp` type
-become null. A column with only empty cells in the first batch defaults to text.
-For example, if the first 120 rows of a price column are empty, use
-`csv infer=false | cast price=float on_error=fail | rolling-mean price 5 mean5 | csv`
-to keep the result independent of the inference batch size.
+Native and Wasm CSV infer initial types from the first batch (up to 1,024
+rows by default). A price of `12.5` after 1,500 integer prices widens that
+column to float64 in the current and subsequent batches. Earlier batches
+are already available to downstream steps. Other columns keep their types.
+This works with `type_errors=error` and `type_errors=null`. The same rule
+applies to CSV lookup files. Native spill operators read earlier integer runs
+in their original type and check the values before converting to float64.
+
+An all-missing initial sample defaults to text, as does a sample of only
+integer tokens containing values outside int64. Use
+`csv infer=false | cast price=float64 on_error=fail | csv` when you know
+the price column must be numeric regardless of the initial sample.
+`infer_batches=true` infers each batch independently. It still remembers
+unsafe integer rows when checking a later decimal. Reserve it for consumers
+that reconcile types across batches, since a new sample may select text or
+return from float to integer.
 
 </details>
 
@@ -880,7 +904,7 @@ to keep the result independent of the inference batch size.
 | `source-name` | `source-name src` / `source-file result=src default=unknown` | native/WASM host metadata column |
 | `sort` | `sort age` / `sort -age` | `ORDER BY age` / `ORDER BY age DESC` |
 | `unique` | `unique name,city` | `SELECT DISTINCT`; `sorted=true` and `mode=approx` are native/WASM-only |
-| `stats` | `stats` / `stats count,sum` / `stats count,distinct` / `stats count,missing,complete_rate` | native/WASM bounded online profile; SQL rejects until report shape is equivalent |
+| `stats` | `stats` / `stats count,sum` / `stats median exact_limit=10000` / `stats count,distinct` / `stats count,missing,complete_rate` | native/WASM bounded online profile; SQL rejects until report shape is equivalent |
 | `scan` | `scan` / `scan count,missing,complete_rate` | native/WASM bounded profile |
 | `validate` | `validate "col(age) > 0" [audit audit_limit=1000] [audit_include_row=false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N] [max_failures=N] [warn_failure_rate=R] [max_failure_rate=R]`; rule sets: `validate rule=age_ok:col(age)>0 rule=adult:col(age)>=18` or `validate rules_file=quality.json` | single-expression form lowers to `SELECT *, (...) AS _valid` |
 | `assert` | `assert "col(age) > 0" action=filter name=age_positive audit audit_limit=1000 [audit_columns=a,b] [audit_redact=a,b]`; aggregate checks: `assert aggregate=count op=>= value=1` / `assert aggregate=sum:amount op=>= value=1000 tolerance=1e-12 rel=true` / `assert aggregate=missing_rate:score op=<= value=0.05` | native/WASM only |
@@ -1146,7 +1170,9 @@ If any counted column is redacted or hash-protected, the composite source value 
 
 - `min` and `max` keep int64 values exact when the numeric inputs are integral. For mixed integer and float inputs, each metric uses float64 unless one of its integer endpoints falls outside the safe range from -(2^53 - 1) to 2^53 - 1. In that case the entire metric column uses round-trip decimal strings, including in JSONL. Non-numeric rows have null endpoints.
 - `sum` and `avg` accumulate finite inputs exactly in fixed-size integer storage and round each result once to binary64. A final total outside binary64 range can overflow while the average remains finite. A partial overflow followed by cancellation no longer loses the result.
-- For one to 64 numeric observations, `p25`, `median` and `p75` use linear interpolation at zero-based rank `(n - 1) * q`. At observation 65, the online P² estimator processes the buffered values in arrival order and continues streaming. Its result can depend on input order.
+- By default, `p25`, `median` and `p75` use linear interpolation at zero-based rank `(n - 1) * q` through 256 numeric observations. For longer streams Tranfi sorts groups of 256, keeps alternating values with twice the weight and repeats at each level. Estimates depend on row order. Each level holds up to 2 KiB of values per column. The number of levels grows logarithmically with row count.
+- For order-independent quartiles, use `stats p25,median,p75 exact_limit=100000` or `scan exact_limit=100000`. Each column can retain up to that many numeric observations. Tranfi fails if another numeric value arrives. Nulls do not count. The limit is a positive integer up to 536870911. Storage grows as needed, up to 8 bytes per retained value, plus temporary sorting and allocation space. Values are converted to binary64 before ranking.
+- `var` and `stddev` use the sample divisor `n - 1`. Standard deviation can be finite even when the variance overflows. `skewness` and `kurtosis` use population central moments and report excess kurtosis. They return null below three and four values respectively, and zero for constant columns with enough values.
 - `distinct` uses a bounded HyperLogLog estimate. For exact counts, use exact `frequency`, `unique` or `dedup` with bounded or spilled key state.
 
 </details>
@@ -1313,7 +1339,9 @@ Boolean rolling accepts `nulls=ignore|false|true|propagate`; `ignore` skips null
 <details markdown="1">
 <summary>Category encoding</summary>
 
-Category encoders keep state proportional to distinct categories unless bounded. Use `categories=a,b,c` when the allowed category set is known, `max_categories=N` to cap learned categories, `max_state_bytes=N` to cap measured retained category-state bytes, and `unknown=error|other|null` to choose how values outside the declared set or cap are handled. With declared categories, `onehot` emits stable columns from the first batch; without them, legacy dynamic discovery remains available but the schema can grow as new categories arrive.
+Category encoders keep state proportional to distinct categories unless bounded. Use `categories=a,b,c` when the allowed category set is known, `max_categories=N` to cap learned categories, `max_state_bytes=N` to cap measured retained category-state bytes, and `unknown=error|other|null` to choose how values outside the declared set or cap are handled. With declared categories, `onehot` emits stable columns from the first batch.
+
+CSV fixes column names and order at the first output batch, even with `header=false`. A later change stops encoding before that batch. A streaming sink may already have received earlier rows. For example, `onehot city categories=NY,LA unknown=other` handles new cities without adding columns. For dynamic discovery, use JSONL or select a fixed set of fields before CSV encoding.
 
 Generated `onehot` column names and default `label-encode` result names are built without fixed-buffer truncation and fail if they exceed the global column-name cap. Declared-category `onehot` and `label-encode` paths are covered by generated-input RSS/output-buffer regressions.
 
@@ -1324,7 +1352,7 @@ Generated `onehot` column names and default `label-encode` result names are buil
 
 Join caps are `max_lookup_rows=N`, `max_lookup_keys=N`, `max_lookup_bytes=N`, `max_state_bytes=N`, `max_matches_per_row=N`, and `max_output_rows=N`. Lookup caps bound the unsorted hash-join build side; `max_lookup_bytes` guards the capped hash loader, while `max_state_bytes` enforces measured retained lookup hash state plus retained lookup batch for mutating joins or lookup-key hash state for filtering joins.
 
-Hash-join key equality is typed: known left/lookup join-key schemas must match, string values do not match numeric values with the same printed form, and nulls do not match literal sentinel strings such as `\N`. `max_matches_per_row` rejects duplicate lookup matches that would multiply any main row; `max_output_rows` caps emitted joined rows across the pipeline step. `semi-join` keeps main rows whose key appears in the lookup; `anti-join` keeps main rows whose key is absent.
+Joins infer the input and lookup types independently. An integer key can match a float key exactly. Other known join key types must agree. A late decimal can widen a lookup column even when that column only supplies output values. `max_matches_per_row` rejects duplicate lookup matches that would multiply any main row; `max_output_rows` caps emitted joined rows across the pipeline step. `semi-join` keeps main rows whose key appears in the lookup; `anti-join` keeps main rows whose key is absent.
 
 Filtering joins preserve the main schema, emit at most one output row per input row, and accept header-only empty lookup files. Add `sorted=true` when the lookup CSV and main input are both sorted ascending by the join key: the native engine streams the lookup file forward, validates sorted order on both sides, and retains only the current lookup-key run.
 
@@ -1532,7 +1560,14 @@ cd build && cmake .. -DBUILD_TESTING=ON && make && ./test_core
 
 The standalone C CLI provides the complete reference below. Build it with
 `make build-c` and run `./build/tranfi`. The pip and npm packages provide their
-own `tranfi` commands; they are not copies of the standalone executable.
+own `tranfi` commands.
+
+Native CMake Release builds use link-time optimization when the toolchain
+supports it. To disable it, configure with
+`-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF`. On Linux,
+`python3 bench/check_csv.py BASE_CLI CANDIDATE_CLI` verifies output bytes
+and compares six alternating CPU-time samples per build and job.
+CI flags a median increase above 25% on any of the six jobs.
 
 | Option | C | pip | npm |
 |--------|---|-----|-----|
@@ -1822,18 +1857,51 @@ and license texts are in `src/ryu/`, with provenance in `third_party/ryu.json`.
 
 ### Literal CSV and JavaScript integer boundaries
 
+Use `csv string_columns=id,code` to preserve the spelling of selected fields
+while inferring other columns. The Python and Node equivalents are
+`tf.codec.csv(string_columns=['id', 'code'])` and
+`codec.csv({ stringColumns: ['id', 'code'] })`.
+
 `csv infer=false` keeps decoded nonmissing fields as strings, including when
 `header=false` is used to inspect literal header names. Null/whitespace policies
 remain explicit (`nulls`, `quoted_nulls`, `trim_ws`). This uses the same C decoder.
 
-`csv type_errors=error` rejects nonmissing values that do not fit a frozen column
-type, with the data row and column in the error. The default `type_errors=null`
-retains legacy behavior. `strict=true` separately governs CSV record structure.
+`csv type_errors=error` is the default from 0.3.0. Use `type_errors=null`
+to opt into the previous handling of ordinary conversion failures.
+The `strict` option governs CSV record structure.
+
+- Integer columns store `-0` as `0`. The two IDs in `9007199254740992`,
+  `9007199254740993`, `-0` stay distinct int64 values in every row order.
+  A floating column keeps the sign of zero. The CSV encoder writes a
+  negative floating zero as `-0.0` so decoding it again preserves that sign.
+- A batch of integer tokens with at least one value outside int64 defaults
+  to text to preserve every digit. A later decimal conflicts with that
+  frozen choice. Use `infer=false` for literal identifiers.
+- A nonzero decimal or exponent can widen an integer column if all earlier
+  integers remain exact in float64. For example, `5`, `100000000000000000000`,
+  `2.5` in the same sample succeeds. Adding one to the large integer would
+  round it back to the original value, so decoding reports row 2 instead.
+  This check also applies with `type_errors=null`. If an integer prefix
+  contains values outside ±9007199254740991, later integer tokens must
+  also stay exact to prevent collisions.
+- In a decimal-first column later integers can round to float64. For
+  example, after `1.5`, the value `1152921504606847000` becomes
+  `1152921504606846976`. Use `csv safe_integers=true` to reject all integer
+  tokens outside the safe range in floating columns. Integer-only columns
+  retain the full int64 range. To accept floating-point rounding for known
+  measurements in any row order, use `csv infer=false | cast x=float64 on_error=fail`.
 
 JSONL preserves top-level integer literals through signed 64-bit limits.
 Larger finite integer literals become decimal strings. If a batch mixes an
 integer outside the JavaScript safe range with a float in the same column,
 the column becomes strings. Quote IDs to preserve their spelling.
+
+Nested objects and arrays are compact JSON strings. Their numeric tokens
+keep the input digits, including integers above 2^53 and signed zero.
+For an identifier use string extraction or `type=int` for signed 64-bit
+integer literals. A literal outside that range yields null with `type=int`.
+Use `type=float` only when binary64 rounding is acceptable.
+
 By default, keys absent from the first record are ignored in later rows.
 Use `jsonl strict_schema=true` to reject unexpected keys.
 

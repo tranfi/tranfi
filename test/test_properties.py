@@ -34,10 +34,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'py'))
 build_dir = os.path.join(os.path.dirname(__file__), '..', 'build')
 lib_path = os.path.join(build_dir, 'libtranfi.so')
 if os.path.exists(lib_path):
-    os.environ['TRANFI_LIB_PATH'] = lib_path
+    os.environ.setdefault('TRANFI_LIB_PATH', lib_path)
 
 import tranfi as tf
-from hypothesis import given, settings, assume, HealthCheck
+from hypothesis import given, settings, assume, example, HealthCheck
 from hypothesis import strategies as st
 
 
@@ -146,14 +146,36 @@ def test_stats_sum_and_average_round_once(values):
         assert float(rows[0][2]) == float(total / len(values))
 
 
-def test_stats_quartile_sketch_replays_prefix_in_order():
-    # The 65th observation switches to P². These are the streaming results
-    # for the original order, including all 64 observations in the prefix.
-    data = make_csv(['x'], [[i * 37 % 99] for i in range(1, 66)])
-    for batch in (1, 3, 64, 65):
-        _, rows = parse_csv_output(run_pipeline(
-            f'csv batch_size={batch} | stats median,p25,p75 | csv', data))
-        assert list(map(float, rows[0][1:])) == pytest.approx([49, 28.621769076554234, 73.70833333333333])
+@pytest.mark.parametrize('count', [65, 256, 257, 513, 10001])
+def test_stats_quartiles_across_batch_and_compaction_boundaries(count):
+    from bisect import bisect_left, bisect_right
+    from random import Random
+
+    rng = Random(20261229)
+    for values in ([i * 37 % 99 for i in range(count)],
+                   list(range(count)), list(range(count))[::-1],
+                   [i + rng.gauss(0, count / 10) for i in range(count)],
+                   [0] * (count // 2) + [1] * (count - count // 2)):
+        data = make_csv(['x'], [[v] for v in values])
+        ordered = sorted(values)
+        previous = None
+        for batch in (1, 64, 257, count):
+            out = run_pipeline(f'csv batch_size={batch} | stats median,p25,p75 | csv', data)
+            assert previous is None or out == previous
+            previous = out
+            _, rows = parse_csv_output(out)
+            median, q1, q3 = map(float, rows[0][1:])
+            assert q1 <= median <= q3
+            for estimate, k in zip((q1, median, q3), (1, 2, 3)):
+                if count <= 256:
+                    rank, rem = divmod((count - 1) * k, 4)
+                    assert estimate == (ordered[rank] * (4 - rem) + ordered[rank + 1] * rem) / 4
+                else:
+                    # Any rank occupied by a tie is valid. Check these distributions
+                    # against observed ranks, independently of the estimator.
+                    target = count * k / 4
+                    assert bisect_left(ordered, estimate) - target <= .01 * count
+                    assert target - bisect_right(ordered, estimate) <= .01 * count
 
 
 def test_stats_subsets_match_full_profile():
@@ -674,7 +696,8 @@ def expr_string_case(draw):
     value=st.floats(width=64, allow_nan=False, allow_infinity=False),
     chunk_size=st.sampled_from([1, 2, 3, 7, 64]),
 )
-@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
+@example(value=3.842599905498194e+80, chunk_size=1)
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_float_roundtrip_bits_csv_and_jsonl(value, chunk_size):
     data = f"x\n{repr(value)}\n".encode('ascii')
     expected = float_bits(value)
@@ -726,7 +749,9 @@ def test_csv_typed_post_inference_materialization_chunk_boundaries():
         '4,4.5,2024-01-04,2024-01-04T05:06:07Z,true,Diana',
     ]
     for chunk_size in chunk_parity_sizes(data):
-        out = run_pipeline('csv batch_size=2 | csv', data, chunk_size=chunk_size)
+        with pytest.raises(RuntimeError, match=r'type conflict.*row 3, column 1 \(id\)'):
+            run_pipeline('csv batch_size=2 | csv', data, chunk_size=chunk_size)
+        out = run_pipeline('csv batch_size=2 type_errors=null | csv', data, chunk_size=chunk_size)
         assert out.strip().splitlines() == expected
 
 
@@ -1372,7 +1397,7 @@ def test_expr_parser_date_functions_chunk_boundaries_match_oracle():
         ],
     )
     dsl = (
-        "csv batch_size=2 | derive "
+        "csv batch_size=2 type_errors=null | derive "
         "dy=year(col(d)) "
         "dm=month(col(d)) "
         "dd=day(col(d)) "
@@ -1396,6 +1421,8 @@ def test_expr_parser_date_functions_chunk_boundaries_match_oracle():
     ).decode('utf-8')
     baseline_stats = None
     for chunk_size in chunk_parity_sizes(data):
+        with pytest.raises(RuntimeError, match=r'type conflict.*row 4, column 1 \(d\)'):
+            run_pipeline('csv batch_size=2 | csv', data, chunk_size=chunk_size)
         result = tf.pipeline(dsl).run(input=data, chunk_size=chunk_size)
         assert result.output_text == expected
         stats = normalized_step_stats(result.stats_text)
@@ -1407,7 +1434,7 @@ def test_expr_parser_date_functions_chunk_boundaries_match_oracle():
     assert all(step['memory_class'] == 'row_local' for step in baseline_stats)
 
     filter_dsl = (
-        "csv batch_size=2 | filter \"year(col(d))==2024 or epoch(col(ts))<0\" "
+        "csv batch_size=2 type_errors=null | filter \"year(col(d))==2024 or epoch(col(ts))<0\" "
         "| select d,ts | csv"
     )
     filter_expected = make_csv(
@@ -2838,6 +2865,67 @@ def test_spill_set_ops_chunk_boundaries_match_oracles(left_rows, lookup_rows):
                                     expected_union_rows(left_rows, lookup_rows))
 
 
+@settings(max_examples=32, deadline=None)
+@given(ids=st.lists(st.sampled_from(['', '01', '1', '1.0', '1e0', '2', '10', '9007199254740993']),
+                    min_size=1, max_size=14),
+       blank_left=st.booleans(), chunk=st.integers(1, 64))
+def test_set_membership_preserves_text_and_nulls(ids, blank_left, chunk):
+    # The lookup looks numeric. The main sample establishes lexical order.
+    def rows(values, blank):
+        keys = [(v, '' if blank or i % 3 else '1') for i, v in enumerate(values)]
+        keys.sort(key=lambda k: (not k[0], k[0], not k[1]))
+        return [(key, i) for i, key in enumerate(keys)]
+
+    left = rows(ids + ['A7'], blank_left)
+    right = rows(ids[::2], not blank_left)
+    data = make_csv(['id', 'deleted', 'n'], [(*key, i) for key, i in left])
+    path = write_temp_csv(['deleted', 'id', 'm'], [(d, v, i) for (v, d), i in right])
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for op in ('intersect', 'setdiff', 'intersect-all', 'setdiff-all'):
+                expected = [i for _, i in expected_sorted_set_rows(left, right, op)]
+                for suffix, opts in [('', {}), (' sorted=true', {}),
+                                     (' spill_run_rows=3', {'spill_dir': tmp})]:
+                    plan = tf.pipeline(f'csv | {op} {path} columns=id,deleted{suffix} | jsonl')
+                    result = plan.run(input=data, allow_fs=True, chunk_size=chunk, **opts)
+                    assert [row['n'] for row in parse_jsonl_output(result.output_text)] == expected
+            assert not os.listdir(tmp)
+    finally:
+        os.unlink(path)
+
+
+@settings(max_examples=80, deadline=None)
+@given(anchor=st.sampled_from([0, 2**53, -(2**53), 2**60, -(2**60), 2**63 - 8, -(2**63) + 8]),
+       delta=st.lists(st.integers(-7, 7), min_size=1, max_size=16),
+       reverse=st.booleans(), batch=st.integers(1, 8), chunk=st.integers(1, 64),
+       mode=st.sampled_from(['memory', 'sorted', 'spill']))
+def test_relational_numeric_equality(anchor, delta, reverse, batch, chunk, mode):
+    # Python compares an integer and a float by numeric value even past 2**53.
+    ints = [anchor + d for d in delta]
+    floats = [float(i) for i in ints[::2]] + [0.5]
+    left, right = (floats, ints) if reverse else (ints, floats)
+    if mode == 'sorted':
+        left.sort()
+        right.sort()
+    suffix = {'sorted': ' sorted=true', 'spill': ' spill_run_rows=3'}.get(mode, '')
+    data = make_csv(['x'], [[v] for v in left])
+    path = write_temp_csv(['x'], [[v] for v in right])
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            opts = {'spill_dir': tmp} if mode == 'spill' else {}
+            for op, args, expected in [
+                ('semi-join', 'on=x', [x for x in left if x in right]),
+                ('intersect', 'columns=x', [x for x in dict.fromkeys(left) if x in right]),
+                ('setdiff', 'columns=x', [x for x in dict.fromkeys(left) if x not in right]),
+            ]:
+                plan = tf.pipeline(f'csv batch_size={batch} | {op} {path} {args}{suffix} | jsonl')
+                result = plan.run(input=data, allow_fs=True, chunk_size=chunk, **opts)
+                assert [row['x'] for row in parse_jsonl_output(result.output_text)] == expected
+            assert not os.listdir(tmp)
+    finally:
+        os.unlink(path)
+
+
 def test_jsonl_crlf_line_numbers_across_chunks():
     data = b'{"x":1}\r\nnot-json\r\n{"x":2}\r\n'
     for size in chunk_parity_sizes(data):
@@ -2846,3 +2934,64 @@ def test_jsonl_crlf_line_numbers_across_chunks():
         assert parse_jsonl_output(result.output_text) == [{'x': 1}, {'x': 2}]
         errors = parse_jsonl_output(result.errors.decode())
         assert [error['line'] for error in errors] == [2]
+
+
+@settings(max_examples=60, deadline=None)
+@given(large=st.integers(2**53, 2**63 - 2), negative=st.booleans(),
+       order=st.permutations([0, 1, 2]), batch=st.integers(1, 5),
+       chunk=st.integers(1, 96), token=st.sampled_from(['-0', '-0.0', '1.5']))
+def test_csv_exact_integer_columns_and_strict_promotion(large, negative, order, batch, chunk, token):
+    sign = -1 if negative else 1
+    cells = [str(sign * large), str(sign * (large + 1)), token]
+    data = make_csv(['id'], [[cells[i]] for i in order])
+    plan = tf.pipeline(f'csv batch_size={batch} safe_integers=true | jsonl safe_integers=true')
+    if token == '1.5' or (token == '-0.0' and order[0] == 2):
+        with pytest.raises(RuntimeError, match='unsafe integer'):
+            plan.run(input=data, chunk_size=chunk)
+    else:
+        rows = parse_jsonl_output(plan.run(input=data, chunk_size=chunk).output_text)
+        assert [row['id'] for row in rows] == [cells[i] if i < 2 else 0 for i in order]
+
+
+@settings(max_examples=80, deadline=None)
+@given(batch=st.integers(1, 32), position=st.integers(1, 96), chunk=st.integers(1, 96),
+       token=st.sampled_from(['.25', '-1.5', '1e1', '5e-324', '3.141592653589793']))
+def test_csv_numeric_promotion_preserves_values(batch, position, chunk, token):
+    cells = [str(i - 50) if i % 7 else '' for i in range(100)]
+    cells[0] = '3'
+    cells[position] = token
+    data = make_csv(['price'], [[x] for x in cells])
+    result = tf.pipeline(f'csv batch_size={batch} | jsonl').run(input=data, chunk_size=chunk)
+    assert [row['price'] for row in parse_jsonl_output(result.output_text)] == [
+        float(x) if x else None for x in cells]
+
+
+@settings(max_examples=80, deadline=None)
+@given(wide=st.integers(2**53, 10**100), negative=st.booleans(),
+       batch=st.integers(1, 10), position=st.integers(1, 12), chunk=st.integers(1, 96))
+def test_csv_float_operations_across_inference_boundary(wide, negative, batch, position, chunk):
+    token = str(-wide if negative else wide)
+    # The first measurement explicitly establishes float64 for every batch size.
+    values = [str(i + 0.5) for i in range(12)]
+    values.insert(position, token)
+    data = make_csv(['x'], [[v] for v in values])
+    result = tf.pipeline(f'csv batch_size={batch} | filter "col(x) > 5" | jsonl').run(
+        input=data, chunk_size=chunk)
+    assert [row['x'] for row in parse_jsonl_output(result.output_text)] == [
+        float(v) for v in values if float(v) > 5]
+
+
+@settings(max_examples=100, deadline=None)
+@given(mantissa=st.integers(2**52, 2**53 - 1), shift=st.integers(1, 971),
+       delta=st.integers(-1, 1), negative=st.booleans(), chunk=st.integers(1, 128))
+def test_csv_integer_prefix_widens_only_if_exact(mantissa, shift, delta, negative, chunk):
+    # Python compares the integer with the float without first rounding the integer.
+    value = ((mantissa << shift) + delta) * (-1 if negative else 1)
+    data = f"x\n5\n{value:+d}\n2.5\n".encode()
+    plan = tf.pipeline("csv | jsonl")
+    if value == float(value):
+        out = plan.run(input=data, chunk_size=chunk)
+        assert [row["x"] for row in parse_jsonl_output(out.output_text)] == [5, value, 2.5]
+    else:
+        with pytest.raises(RuntimeError, match="unsafe integer.*row 2"):
+            plan.run(input=data, chunk_size=chunk)

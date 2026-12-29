@@ -27,7 +27,7 @@ static int set_derived_value(derive_col *col, tf_batch *ob, size_t r, size_t c,
                              const tf_eval_result *val) {
     if (val->type == TF_TYPE_NULL) return tf_batch_set_null(ob, r, c);
     if (col->type == TF_TYPE_FLOAT64 && val->type == TF_TYPE_INT64) {
-        if (!tf_int64_is_safe(val->i))
+        if (!tf_int64_is_exact_float(val->i))
             return tf_retained_type_error(col->name, val->type, col->type, 0);
         return tf_batch_set_float64(ob, r, c, (double)val->i);
     }

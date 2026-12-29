@@ -4,6 +4,13 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+if(NOT EMSCRIPTEN AND NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION
+   AND NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT tranfi_has_ipo LANGUAGES C)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ${tranfi_has_ipo})
+endif()
+
 function(tranfi_apply_c_common target)
     target_compile_definitions(${target} PRIVATE _POSIX_C_SOURCE=200809L _XOPEN_SOURCE=700)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
@@ -105,7 +112,6 @@ set(CORE_SOURCES
     src/op_frequency.c
     src/op_datetime.c
     src/op_grep.c
-    src/op_json_extract.c
     src/op_json_filter.c
     src/op_json_schema.c
     src/op_json_flatten.c

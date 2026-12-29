@@ -18,6 +18,7 @@ for (const name of ['native', 'wasm']) test(name + ': formatting keeps arguments
   const shape = value => JSON.parse(value).steps.map(({ op, args }) => ({ op, args }))
   for (const source of [
     'csv | head 0 | csv', 'csv | sort -x | head 2 | csv',
+    'csv | scan p25,p75 exact_limit=128 | csv', 'csv | stats exact_limit=256 | csv',
     'csv delimiter=";" header=false | rename col1=x | filter "x > 0" | csv',
     'csv | grep "a|b" name | csv', 'csv | sample 5 seed=0 | csv',
     'csv | derive y="x * 2" | select x,y | csv',

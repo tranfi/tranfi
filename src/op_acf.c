@@ -7,23 +7,13 @@
  */
 
 #include "internal.h"
+#include "op_options.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
 #include <limits.h>
-
-typedef enum {
-    ACF_MISSING_ERROR,
-    ACF_MISSING_NULL,
-    ACF_MISSING_IGNORE
-} acf_missing_policy;
-
-typedef enum {
-    ACF_TYPE_FAIL,
-    ACF_TYPE_NULL
-} acf_type_policy;
 
 typedef struct {
     char   *column;
@@ -34,49 +24,14 @@ typedef struct {
     int     col_idx;
     int     ignore;
     int     force_null;
-    acf_missing_policy missing;
-    acf_type_policy on_type_error;
+    tf_missing_policy missing;
+    tf_type_policy on_type_error;
 } acf_state;
 
 static double get_numeric(const tf_batch *b, size_t r, int ci) {
     if (b->col_types[ci] == TF_TYPE_INT64) return (double)tf_batch_get_int64(b, r, ci);
     if (b->col_types[ci] == TF_TYPE_FLOAT64) return tf_batch_get_float64(b, r, ci);
     return 0;
-}
-
-static int acf_parse_missing_policy(const cJSON *args, acf_missing_policy *out) {
-    *out = ACF_MISSING_ERROR;
-    const cJSON *j = cJSON_GetObjectItemCaseSensitive(args, "missing");
-    if (!j) return TF_OK;
-    if (!cJSON_IsString(j)) {
-        tf_set_last_error("acf: missing must be error, null, or ignore");
-        return TF_ERROR;
-    }
-    if (strcmp(j->valuestring, "error") == 0) *out = ACF_MISSING_ERROR;
-    else if (strcmp(j->valuestring, "null") == 0) *out = ACF_MISSING_NULL;
-    else if (strcmp(j->valuestring, "ignore") == 0) *out = ACF_MISSING_IGNORE;
-    else {
-        tf_set_last_error("acf: missing must be error, null, or ignore");
-        return TF_ERROR;
-    }
-    return TF_OK;
-}
-
-static int acf_parse_type_policy(const cJSON *args, acf_type_policy *out) {
-    *out = ACF_TYPE_FAIL;
-    const cJSON *j = cJSON_GetObjectItemCaseSensitive(args, "on_type_error");
-    if (!j) return TF_OK;
-    if (!cJSON_IsString(j)) {
-        tf_set_last_error("acf: on_type_error must be fail or null");
-        return TF_ERROR;
-    }
-    if (strcmp(j->valuestring, "fail") == 0) *out = ACF_TYPE_FAIL;
-    else if (strcmp(j->valuestring, "null") == 0) *out = ACF_TYPE_NULL;
-    else {
-        tf_set_last_error("acf: on_type_error must be fail or null");
-        return TF_ERROR;
-    }
-    return TF_OK;
 }
 
 static int acf_set_col_error(acf_state *st, const tf_batch *in) {
@@ -98,13 +53,13 @@ static int acf_set_col_error(acf_state *st, const tf_batch *in) {
 static int acf_check_schema(acf_state *st, const tf_batch *in) {
     st->col_idx = tf_batch_col_index(in, st->column);
     if (st->col_idx < 0) {
-        if (st->missing == ACF_MISSING_ERROR) return acf_set_col_error(st, in);
-        if (st->missing == ACF_MISSING_IGNORE) st->ignore = 1;
+        if (st->missing == TF_NUM_MISSING_ERROR) return acf_set_col_error(st, in);
+        if (st->missing == TF_NUM_MISSING_IGNORE) st->ignore = 1;
         else st->force_null = 1;
         return TF_OK;
     }
     if (!tf_type_numeric_or_null(in->col_types[st->col_idx])) {
-        if (st->on_type_error == ACF_TYPE_FAIL) return acf_set_col_error(st, in);
+        if (st->on_type_error == TF_NUM_TYPE_FAIL) return acf_set_col_error(st, in);
         st->force_null = 1;
     }
     return TF_OK;
@@ -259,8 +214,7 @@ tf_step *tf_acf_create(const cJSON *args) {
 
     cJSON *lags_j = cJSON_GetObjectItemCaseSensitive(args, "lags");
     if (parse_lags(lags_j, &st->lags) != TF_OK ||
-        acf_parse_missing_policy(args, &st->missing) != TF_OK ||
-        acf_parse_type_policy(args, &st->on_type_error) != TF_OK) {
+        tf_numeric_options(args, "acf", &st->missing, &st->on_type_error) != TF_OK) {
         free(st->column);
         free(st);
         return NULL;

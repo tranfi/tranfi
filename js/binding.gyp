@@ -65,7 +65,6 @@
         "csrc/op_frequency.c",
         "csrc/op_datetime.c",
         "csrc/op_grep.c",
-        "csrc/op_json_extract.c",
         "csrc/op_json_filter.c",
         "csrc/op_json_schema.c",
         "csrc/op_json_flatten.c",

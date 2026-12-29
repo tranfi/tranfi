@@ -157,6 +157,9 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseWithLength(const char *value, size_t buffer_len
 /* ParseWithOpts allows you to require (and check) that the JSON is null terminated, and to retrieve the pointer to the final byte parsed. */
 /* If you supply a ptr in return_parse_end and parsing fails, then return_parse_end will contain a pointer to the error so will match cJSON_GetErrorPtr(). */
 CJSON_PUBLIC(cJSON *) cJSON_ParseWithOpts(const char *value, const char **return_parse_end, cJSON_bool require_null_terminated);
+/* Tranfi data records only. The returned tree is read-only. For numbers,
+ * valuestring owns the original JSON token and valuedouble is its approximation. */
+CJSON_PUBLIC(cJSON *) cJSON_ParseData(const char *text, size_t length);
 CJSON_PUBLIC(cJSON *) cJSON_ParseWithLengthOpts(const char *value, size_t buffer_length, const char **return_parse_end, cJSON_bool require_null_terminated);
 /* Tranfi local extension: bounded embedders may poll cooperatively while parsing.
  * The callback runs before parsing and after at most byte_interval bytes of parser

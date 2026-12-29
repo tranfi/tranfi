@@ -23,43 +23,34 @@ static int clip_process(tf_step *self, tf_batch *in, tf_batch **out,
     clip_state *st = self->state;
     *out = NULL;
 
-    tf_batch *ob = tf_batch_create(in->n_cols, in->n_rows);
-    if (!ob) return TF_ERROR;
-    if (tf_batch_clone_schema(ob, in) != TF_OK) {
-        tf_batch_free(ob);
-        return TF_ERROR;
-    }
-    int ci = tf_batch_col_index(in, st->column);
-    for (size_t r = 0; r < in->n_rows; r++) {
-        if (tf_batch_copy_row(ob, r, in, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-        if (ci >= 0 && !tf_batch_is_null(in, r, (size_t)ci)) {
-            if (in->col_types[ci] == TF_TYPE_INT64) {
-                int64_t v = tf_batch_get_int64(in, r, (size_t)ci);
-                if (st->has_min && v < (int64_t)st->min_val) v = (int64_t)st->min_val;
-                if (st->has_max && v > (int64_t)st->max_val) v = (int64_t)st->max_val;
-                if (tf_batch_set_int64(ob, r, (size_t)ci, v) != TF_OK) {
-                    tf_batch_free(ob);
-                    return TF_ERROR;
-                }
-            } else if (in->col_types[ci] == TF_TYPE_FLOAT64) {
-                double v = tf_batch_get_float64(in, r, (size_t)ci);
-                if (st->has_min && v < st->min_val) v = st->min_val;
-                if (st->has_max && v > st->max_val) v = st->max_val;
-                if (tf_batch_set_float64(ob, r, (size_t)ci, v) != TF_OK) {
-                    tf_batch_free(ob);
-                    return TF_ERROR;
-                }
-            }
-        }
-        if (tf_batch_expose_row(ob, r) != TF_OK) {
+    tf_batch *ob;
+    if (tf_batch_clone(in, &ob) != TF_OK) return TF_ERROR;
+    int ci = tf_batch_col_index(ob, st->column);
+    if (ci >= 0 && ob->col_types[ci] == TF_TYPE_INT64 &&
+        ((st->has_min && !tf_float64_is_int64(st->min_val)) ||
+         (st->has_max && !tf_float64_is_int64(st->max_val)))) {
+        /* A fractional limit cannot be applied in integer storage. Use the
+         * same checked widening as other operators, before any int cast. */
+        if (tf_batch_reconcile_column(ob, ci, TF_TYPE_FLOAT64, 0) != TF_OK) {
             tf_batch_free(ob);
             return TF_ERROR;
         }
     }
-
+    if (ci >= 0 && ob->col_types[ci] == TF_TYPE_INT64) {
+        int64_t *v = ob->columns[ci];
+        for (size_t r = 0; r < ob->n_rows; r++) {
+            if (tf_batch_is_null(ob, r, ci)) continue;
+            if (st->has_min && v[r] < (int64_t)st->min_val) v[r] = (int64_t)st->min_val;
+            if (st->has_max && v[r] > (int64_t)st->max_val) v[r] = (int64_t)st->max_val;
+        }
+    } else if (ci >= 0 && ob->col_types[ci] == TF_TYPE_FLOAT64) {
+        double *v = ob->columns[ci];
+        for (size_t r = 0; r < ob->n_rows; r++) {
+            if (tf_batch_is_null(ob, r, ci)) continue;
+            if (st->has_min && v[r] < st->min_val) v[r] = st->min_val;
+            if (st->has_max && v[r] > st->max_val) v[r] = st->max_val;
+        }
+    }
     *out = ob;
     return TF_OK;
 }

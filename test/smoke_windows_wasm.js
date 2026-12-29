@@ -20,7 +20,7 @@ async function main() {
 
   const createTranfi = consumerRequire('tranfi/wasm')
   const tf = await createTranfi()
-  assert.equal(tf.version(), '0.2.6')
+  assert.equal(tf.version(), '0.3.0')
 
   const streamed = tf.run(
     'csv | filter "col(age) > 25" | csv',
@@ -32,7 +32,6 @@ async function main() {
   const recipeSpec = {
     format: 'tranfi.transform-recipe',
     version: 1,
-    policyVersion: 1,
     outputDtype: 'float64',
     semanticLimits: {
       maxOutputColumns: 65536,

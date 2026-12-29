@@ -11,9 +11,6 @@
  * hist, and sample.
  *
  * Algorithms ported from OnlineStats.jl (MIT):
- *   - Welford's online variance (var, stddev)
- *   - Moments via non-central moment tracking (skewness, kurtosis)
- *   - P2 quantile — Jain-Chlamtac (median, p25, p75)
  *   - HyperLogLog cardinality estimation (distinct)
  *   - Streaming histogram with adaptive bins (hist)
  *   - Reservoir sampling — Algorithm R (sample)
@@ -23,6 +20,8 @@
 
 #include "internal.h"
 #include "quantile.h"
+#include "moments.h"
+#include "exact_sum.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
@@ -30,130 +29,111 @@
 #include <float.h>
 #include <math.h>
 
-/* ---- P2 Quantile (Jain-Chlamtac) ---- */
-
-typedef struct {
-    double q[5];       /* marker heights */
-    int64_t n[5];      /* marker positions */
-    double np[5];      /* desired positions */
-    double dn[5];      /* increment for desired positions */
-    double tau;        /* target quantile */
-    int64_t nobs;
-} p2_quantile;
-
-static void p2_init(p2_quantile *p, double tau) {
-    memset(p, 0, sizeof(*p));
-    p->tau = tau;
-    p->dn[0] = 0;
-    p->dn[1] = tau / 2.0;
-    p->dn[2] = tau;
-    p->dn[3] = (1.0 + tau) / 2.0;
-    p->dn[4] = 1.0;
-}
+/* Each level stores observations of equal weight. On overflow sort the
+ * level and promote alternate observations, each with twice the weight.
+ * Flip the starting parity at each compaction to avoid a persistent bias
+ * on ordered input. A nonzero exact_limit disables compaction. */
+#define QUARTILE_BLOCK 256
+typedef struct quartiles {
+    double *values;
+    size_t count, capacity, cursor;
+    unsigned parity;
+    struct quartiles *next;
+} quartiles;
 
 static int dbl_cmp(const void *a, const void *b) {
     double da = *(const double *)a, db = *(const double *)b;
     return (da > db) - (da < db);
 }
 
-static void p2_interpolate(double *q, int64_t *n, int i, int d) {
-    double df = (double)d;
-    double qi = q[i-1], qm = q[i], qp = q[i+1];
-    int64_t ni = n[i-1], nm = n[i], np = n[i+1];
-
-    double v1 = (double)(nm - ni + d) * (qp - qm) / (double)(np - nm);
-    double v2 = (double)(np - nm - d) * (qm - qi) / (double)(nm - ni);
-    double qnew = qm + df / (double)(np - ni) * (v1 + v2);
-
-    if (qi < qnew && qnew < qp) {
-        q[i] = qnew;
-    } else {
-        /* Opposite signs can overflow the difference of two finite values. */
-        double delta = q[i + d] - qm;
-        double weight = df / (double)(n[i + d] - nm);
-        q[i] = isfinite(delta) ? qm + df * delta / (double)(n[i + d] - nm)
-                               : qm * (1.0 - weight) + q[i + d] * weight;
-    }
-    n[i] += d;
-}
-
-static void p2_update(p2_quantile *p, double y) {
-    p->nobs++;
-    if (p->nobs <= 5) {
-        p->q[p->nobs - 1] = y;
-        if (p->nobs == 5) {
-            qsort(p->q, 5, sizeof(double), dbl_cmp);
-            for (int i = 0; i < 5; i++) {
-                p->n[i] = i + 1;
+/* The hot path always sorts a power-of-two block. Merge adjacent runs
+ * using one shared half-block. Once the left run is empty the remaining
+ * right-hand values are already in place. */
+static void sort_block(double *a, double *tmp, size_t n) {
+    if (n <= 16) {
+        for (size_t i = 1; i < n; ++i) {
+            double x = a[i];
+            size_t j = i;
+            while (j && a[j - 1] > x) {
+                a[j] = a[j - 1];
+                --j;
             }
-            p->np[0] = 1;
-            p->np[1] = 1 + 2 * p->tau;
-            p->np[2] = 1 + 4 * p->tau;
-            p->np[3] = 3 + 2 * p->tau;
-            p->np[4] = 5;
+            a[j] = x;
         }
         return;
     }
+    size_t m = n / 2;
+    sort_block(a, tmp, m);
+    sort_block(a + m, tmp, m);
+    if (a[m - 1] <= a[m]) return;
+    memcpy(tmp, a, m * sizeof(double));
+    size_t i = 0, j = m, k = 0;
+    while (i < m)
+        a[k++] = j == n || tmp[i] <= a[j] ? tmp[i++] : a[j++];
+}
 
-    /* Find cell k */
-    int k;
-    if (y < p->q[0]) {
-        p->q[0] = y;
-        k = 0;
-    } else if (y >= p->q[4]) {
-        p->q[4] = y > p->q[4] ? y : p->q[4];
-        k = 3;
-    } else {
-        k = 0;
-        for (int i = 1; i < 5; i++) {
-            if (y < p->q[i]) { k = i - 1; break; }
-        }
+static int retain_quartile(quartiles *q, size_t limit, double value, const char *name) {
+    if (limit && q->count == limit) {
+        char error[256];
+        snprintf(error, sizeof(error), "column '%.128s' exceeds quartile exact_limit=%zu", name, limit);
+        tf_set_last_error(error);
+        return TF_ERROR;
     }
-
-    /* Increment positions */
-    for (int i = k + 1; i < 5; i++) p->n[i]++;
-    for (int i = 0; i < 5; i++) p->np[i] += p->dn[i];
-
-    /* Adjust markers 1-3 */
-    for (int i = 1; i <= 3; i++) {
-        double di = p->np[i] - (double)p->n[i];
-        if ((di >= 1.0 && p->n[i+1] - p->n[i] > 1) ||
-            (di <= -1.0 && p->n[i-1] - p->n[i] < -1)) {
-            int d = di >= 0 ? 1 : -1;
-            p2_interpolate(p->q, p->n, i, d);
+    if (!limit && q->count == QUARTILE_BLOCK) {
+        if (!q->next) {
+            q->next = tf_callocarray_checked(1, sizeof(*q));
+            if (!q->next) return TF_ERROR;
         }
+        double tmp[QUARTILE_BLOCK / 2];
+        sort_block(q->values, tmp, QUARTILE_BLOCK);
+        for (size_t i = q->parity; i < q->count; i += 2)
+            if (retain_quartile(q->next, 0, q->values[i], name) != TF_OK) return TF_ERROR;
+        q->parity ^= 1;
+        q->count = 0;
+    }
+    if (q->count == q->capacity) {
+        size_t cap = q->capacity ? q->capacity * 2 : 64;
+        if (limit && cap > limit) cap = limit;
+        double *values = tf_reallocarray_checked(q->values, cap, sizeof(double));
+        if (!values) return TF_ERROR;
+        q->values = values;
+        q->capacity = cap;
+    }
+    q->values[q->count++] = value;
+    return TF_OK;
+}
+
+/* Merge only the retained values. A level k entry occupies 2^k ranks. */
+static double quartile_at(quartiles *q, size_t rank) {
+    if (!q->next) return q->values[rank];
+    for (quartiles *p = q; p; p = p->next) p->cursor = 0;
+    for (;;) {
+        quartiles *first = NULL;
+        size_t weight = 1, step = 1;
+        for (quartiles *p = q; p; p = p->next, step *= 2) {
+            if (p->cursor == p->count) continue;
+            if (!first || p->values[p->cursor] < first->values[first->cursor]) {
+                first = p;
+                weight = step;
+            }
+        }
+        if (rank < weight) return first->values[first->cursor];
+        rank -= weight;
+        first->cursor++;
     }
 }
 
-/* The exact prefix reuses the space needed by the three streaming sketches.
- * Replay it in arrival order only when the stream outgrows the buffer. */
-#define EXACT_QUARTILES 64
-typedef union {
-    double values[EXACT_QUARTILES];
-    p2_quantile markers[3];
-} quartiles;
-
-static void update_markers(quartiles *q, const size_t *index, double value) {
-    if (index[TF_STAT_MEDIAN]) p2_update(&q->markers[0], value);
-    if (index[TF_STAT_P25]) p2_update(&q->markers[1], value);
-    if (index[TF_STAT_P75]) p2_update(&q->markers[2], value);
+static double quartile_value(quartiles *q, size_t count, tf_stat_id id) {
+    unsigned fraction;
+    size_t rank = tf_quarter_rank(count, id == TF_STAT_MEDIAN ? 2 : id == TF_STAT_P25 ? 1 : 3, &fraction);
+    double lower = quartile_at(q, rank);
+    return fraction ? tf_interpolate_quarters(lower, quartile_at(q, rank + 1), fraction) : lower;
 }
 
-static void start_markers(quartiles *q, const size_t *index) {
-    double prefix[EXACT_QUARTILES];
-    memcpy(prefix, q->values, sizeof(prefix));
-    p2_init(&q->markers[0], 0.5);
-    p2_init(&q->markers[1], 0.25);
-    p2_init(&q->markers[2], 0.75);
-    for (size_t i = 0; i < EXACT_QUARTILES; ++i) update_markers(q, index, prefix[i]);
-}
-
-static double quartile_value(const quartiles *q, size_t count, tf_stat_id id) {
-    if (count > EXACT_QUARTILES) return q->markers[id - TF_STAT_MEDIAN].q[2];
-    unsigned rank = (unsigned)(count - 1) * (id == TF_STAT_MEDIAN ? 2 : id == TF_STAT_P25 ? 1 : 3);
-    unsigned i = rank / 4;
-    if (rank % 4 == 0) return q->values[i];
-    return tf_interpolate_quarters(q->values[i], q->values[i + 1], rank % 4);
+static void quartiles_free(quartiles *q) {
+    if (q->next) quartiles_free(q->next);
+    free(q->next);
+    free(q->values);
 }
 
 /* ---- HyperLogLog ---- */
@@ -369,96 +349,6 @@ static bool endpoint_less(endpoint a, endpoint b) {
     return a.integral ? a.integer < (int64_t)b.value : (int64_t)a.value < b.integer;
 }
 
-/* Every finite binary64 is an integer multiple of 2^-1074. The largest uses
- * 2098 bits in those units. Another 64 cover a size_t count of such values.
- * Split signs so ordinary additions touch just one or two adjacent words. */
-#define SUM_WORDS 34
-typedef struct {
-    uint64_t positive[SUM_WORDS], negative[SUM_WORDS];
-    double nonfinite;
-} exact_sum;
-
-static void sum_add(exact_sum *sum, double value, int64_t integer, bool integral) {
-    uint64_t magnitude, *words;
-    unsigned shift;
-    if (integral) {
-        words = integer < 0 ? sum->negative : sum->positive;
-        magnitude = integer < 0 ? 0 - (uint64_t)integer : (uint64_t)integer;
-        shift = 1074;
-    } else {
-        uint64_t bits;
-        memcpy(&bits, &value, sizeof(bits));
-        unsigned exponent = (unsigned)(bits >> 52) & 2047;
-        if (exponent == 2047) {
-            sum->nonfinite += value;
-            return;
-        }
-        words = bits >> 63 ? sum->negative : sum->positive;
-        magnitude = bits & ((UINT64_C(1) << 52) - 1);
-        if (exponent) magnitude |= UINT64_C(1) << 52;
-        shift = exponent ? exponent - 1 : 0;
-    }
-    unsigned offset = shift % 64;
-    words += shift / 64;
-    uint64_t low = magnitude << offset;
-    words[0] += low;
-    uint64_t high = (offset ? magnitude >> (64 - offset) : 0) + (words[0] < low);
-    words[1] += high;
-    if (words[1] < high) {
-        /* SUM_WORDS includes carry space even for SIZE_MAX copies of DBL_MAX. */
-        words += 2;
-        while (++(*words) == 0) ++words;
-    }
-}
-
-/* Subtract once at flush, leaving the absolute difference in the larger side. */
-static const uint64_t *sum_magnitude(exact_sum *sum) {
-    uint64_t *big = sum->positive, *small = sum->negative;
-    for (int i = SUM_WORDS - 1; i >= 0; --i) {
-        if (big[i] == small[i]) continue;
-        if (big[i] < small[i]) {
-            big = sum->negative;
-            small = sum->positive;
-        }
-        break;
-    }
-    uint64_t borrow = 0;
-    for (int i = 0; i < SUM_WORDS; ++i) {
-        uint64_t old = big[i];
-        big[i] -= small[i] + borrow;
-        borrow = old < small[i] || (old == small[i] && borrow);
-    }
-    return big;
-}
-
-/* Divide before rounding so a finite mean survives an overflowing total.
- * Stop at 53 significant bits (earlier for subnormals). One guard bit plus
- * the remainder and unconsumed input give round-to-nearest, ties-to-even. */
-static double sum_rounded(const uint64_t *words, uint64_t divisor, bool negative) {
-    uint64_t mantissa = 0, remainder = 0;
-    int used = SUM_WORDS;
-    while (used && !words[used - 1]) --used;
-    if (!used) return 0;
-    for (int bit = used * 64 - 1; bit >= -1; --bit) {
-        uint64_t carry = remainder >> 63;
-        remainder <<= 1;
-        if (bit >= 0) remainder |= (words[bit / 64] >> (bit % 64)) & 1;
-        bool digit = carry || remainder >= divisor;
-        if (digit) remainder -= divisor;
-        if (bit < 0 || mantissa >= (UINT64_C(1) << 52)) {
-            if (digit) {
-                for (int i = bit - 1; i >= 0 && !remainder; --i)
-                    remainder |= (words[i / 64] >> (i % 64)) & 1;
-                if (remainder || (mantissa & 1)) ++mantissa;
-            }
-            double result = scalbn((double)mantissa, bit + 1 - 1074);
-            return negative ? -result : result;
-        }
-        mantissa = (mantissa << 1) | digit;
-    }
-    return 0;
-}
-
 typedef struct {
     /* Basic stats */
     size_t total;
@@ -466,12 +356,7 @@ typedef struct {
     endpoint min, max;
     size_t numeric_count;
 
-    /* Welford's variance */
-    double wf_mean;
-    double wf_m2;      /* sum of (x - mean)^2 */
-
-    /* Moments (non-central) for skewness/kurtosis */
-    double mom[4];      /* E[X], E[X^2], E[X^3], E[X^4] */
+    tf_moments moments;
 } col_accum;
 
 typedef struct {
@@ -481,8 +366,9 @@ typedef struct {
     size_t n_cols;
     bool integer_input, float_input;
     /* Each requested sketch owns a contiguous array indexed by input column. */
-    exact_sum *sums;
+    tf_exact_sum *sums;
     quartiles *quantiles;
+    size_t exact_limit;
     hll_state *hll;
     hist_state *hist;
     reservoir_state *reservoir;
@@ -523,55 +409,30 @@ static int stats_init(stats_state *st, const tf_batch *in) {
     return TF_OK;
 }
 
-static void accum_numeric(stats_state *st, size_t c, double val, int64_t integer, bool integral) {
+static int accum_numeric(stats_state *st, size_t c, double val, int64_t integer, bool integral) {
     col_accum *a = &st->accums[c];
-    if (st->sums) sum_add(&st->sums[c], val, integer, integral);
+    if (st->sums) tf_exact_sum_add(&st->sums[c], val, integer, integral, 0);
     endpoint point = {val, integer, integral};
     if (st->layout.index[TF_STAT_MIN] && (!a->numeric_count || endpoint_less(point, a->min)))
         a->min = point;
     if (st->layout.index[TF_STAT_MAX] && (!a->numeric_count || endpoint_less(a->max, point)))
         a->max = point;
+    if (st->quantiles &&
+        retain_quartile(&st->quantiles[c], st->exact_limit, val, st->col_names[c]) != TF_OK)
+        return TF_ERROR;
     ++a->numeric_count;
 
-    if (st->layout.index[TF_STAT_VAR] || st->layout.index[TF_STAT_STDDEV]) {
-        double old_mean = a->wf_mean;
-        a->wf_mean += (val - a->wf_mean) / (double)a->numeric_count;
-        a->wf_m2 += (val - a->wf_mean) * (val - old_mean);
-    }
-    if (st->layout.index[TF_STAT_SKEWNESS] || st->layout.index[TF_STAT_KURTOSIS]) {
-        double gamma = 1.0 / (double)a->numeric_count;
-        double y2 = val * val;
-        a->mom[0] += gamma * (val      - a->mom[0]);
-        a->mom[1] += gamma * (y2       - a->mom[1]);
-        a->mom[2] += gamma * (val * y2 - a->mom[2]);
-        a->mom[3] += gamma * (y2 * y2  - a->mom[3]);
-    }
-    if (st->quantiles) {
-        quartiles *q = &st->quantiles[c];
-        if (a->numeric_count <= EXACT_QUARTILES) {
-            q->values[a->numeric_count - 1] = val;
-        } else {
-            if (a->numeric_count == EXACT_QUARTILES + 1) start_markers(q, st->layout.index);
-            update_markers(q, st->layout.index, val);
-        }
+    bool higher = st->layout.index[TF_STAT_SKEWNESS] || st->layout.index[TF_STAT_KURTOSIS];
+    if (higher || st->layout.index[TF_STAT_VAR] || st->layout.index[TF_STAT_STDDEV]) {
+        tf_point x = {val, integral ? tf_integer_roundoff(integer) : 0};
+        tf_moments_push(&a->moments, a->numeric_count, x, higher);
     }
     if (st->hist) hist_update(&st->hist[c], val);
     if (st->reservoir) reservoir_update(&st->reservoir[c], val);
+    return TF_OK;
 }
 
 /* ---- Process / Flush / Destroy ---- */
-
-/* Write backwards into at least 21 bytes. Unsigned negation covers INT64_MIN. */
-static const char *decimal_integer(char *end, int64_t value) {
-    uint64_t n = value < 0 ? 0 - (uint64_t)value : (uint64_t)value;
-    *--end = '\0';
-    do {
-        *--end = (char)('0' + n % 10);
-        n /= 10;
-    } while (n);
-    if (value < 0) *--end = '-';
-    return end;
-}
 
 static int stats_process(tf_step *self, tf_batch *in, tf_batch **out,
                          tf_side_channels *side) {
@@ -602,7 +463,7 @@ static int stats_process(tf_step *self, tf_batch *in, tf_batch **out,
                 const char *text = NULL;
                 /* Preserve the historical decimal spelling used by the sketch. */
                 if (type == TF_TYPE_INT64) {
-                    text = decimal_integer(buf + sizeof(buf), integer);
+                    text = tf_decimal_integer(buf + sizeof(buf), integer);
                 } else if (type == TF_TYPE_FLOAT64) {
                     snprintf(buf, sizeof(buf), "%.17g", tf_float_key(val));
                     text = buf;
@@ -612,8 +473,10 @@ static int stats_process(tf_step *self, tf_batch *in, tf_batch **out,
                 }
                 if (text) hll_update(&st->hll[c], text);
             }
-            if (type == TF_TYPE_FLOAT64) accum_numeric(st, c, val, 0, false);
-            else if (tf_stats_integral(type)) accum_numeric(st, c, (double)integer, integer, true);
+            bool integral = tf_stats_integral(type);
+            if ((integral || type == TF_TYPE_FLOAT64) &&
+                accum_numeric(st, c, integral ? (double)integer : val, integer, integral) != TF_OK)
+                return TF_ERROR;
         }
     }
 
@@ -639,7 +502,7 @@ static int write_endpoint(tf_batch *out, size_t row, size_t col, endpoint e) {
     if (out->col_types[col] == TF_TYPE_INT64) return tf_batch_set_int64(out, row, col, e.integer);
     if (out->col_types[col] == TF_TYPE_FLOAT64) return tf_batch_set_float64(out, row, col, e.value);
     char buf[64];
-    if (e.integral) return tf_batch_set_string(out, row, col, decimal_integer(buf + sizeof(buf), e.integer));
+    if (e.integral) return tf_batch_set_string(out, row, col, tf_decimal_integer(buf + sizeof(buf), e.integer));
     if (tf_format_float64(buf, sizeof(buf), e.value) != TF_OK) return TF_ERROR;
     return tf_batch_set_string(out, row, col, buf);
 }
@@ -688,8 +551,8 @@ static int stats_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
             }
         }
         if (st->sums) {
-            exact_sum *sum = &st->sums[c];
-            const uint64_t *words = sum_magnitude(sum);
+            tf_exact_sum *sum = &st->sums[c];
+            const uint64_t *words = tf_exact_sum_magnitude(sum);
             for (tf_stat_id id = TF_STAT_SUM; id <= TF_STAT_AVG; ++id) {
                 ci = layout->index[id];
                 if (!ci) continue;
@@ -698,7 +561,7 @@ static int stats_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
                     continue;
                 }
                 double value = isfinite(sum->nonfinite)
-                    ? sum_rounded(words, id == TF_STAT_SUM ? 1 : a->numeric_count, words == sum->negative)
+                    ? tf_exact_sum_rounded(words, id == TF_STAT_SUM ? 1 : a->numeric_count, words == sum->negative, 0)
                     : sum->nonfinite;
                 STATS_WRITE(tf_batch_set_float64(ob, c, ci, value));
             }
@@ -709,22 +572,23 @@ static int stats_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
             if (a->numeric_count) STATS_WRITE(write_endpoint(ob, c, ci, id == TF_STAT_MIN ? a->min : a->max));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
         }
+        const tf_moments *m = &a->moments;
         ci = layout->index[TF_STAT_VAR];
         if (ci) {
             if (a->numeric_count > 1)
-                STATS_WRITE(tf_batch_set_float64(ob, c, ci, a->wf_m2 / (double)(a->numeric_count - 1)));
+                STATS_WRITE(tf_batch_set_float64(ob, c, ci, scalbn(m->m2 / (double)(a->numeric_count - 1), 2 * m->exponent)));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
         }
         ci = layout->index[TF_STAT_STDDEV];
         if (ci) {
             if (a->numeric_count > 1)
-                STATS_WRITE(tf_batch_set_float64(ob, c, ci, sqrt(a->wf_m2 / (double)(a->numeric_count - 1))));
+                STATS_WRITE(tf_batch_set_float64(ob, c, ci, scalbn(sqrt(m->m2 / (double)(a->numeric_count - 1)), m->exponent)));
             else STATS_WRITE(tf_batch_set_null(ob, c, ci));
         }
         if (st->quantiles) {
             quartiles *q = &st->quantiles[c];
-            if (a->numeric_count && a->numeric_count <= EXACT_QUARTILES)
-                qsort(q->values, a->numeric_count, sizeof(double), dbl_cmp);
+            for (quartiles *p = q; p; p = p->next)
+                if (p->count) qsort(p->values, p->count, sizeof(double), dbl_cmp);
             for (tf_stat_id id = TF_STAT_MEDIAN; id <= TF_STAT_P75; ++id) {
                 ci = layout->index[id];
                 if (!ci) continue;
@@ -736,29 +600,17 @@ static int stats_flush(tf_step *self, tf_batch **out, tf_side_channels *side) {
         ci = layout->index[TF_STAT_SKEWNESS];
         if (ci) {
             if (a->numeric_count > 2) {
-                double m1 = a->mom[0], m2 = a->mom[1], m3 = a->mom[2];
-                double vr = m2 - m1 * m1;
-                if (vr > 1e-15) {
-                    double sk = (m3 - 3.0*m1*vr - m1*m1*m1) / pow(vr, 1.5);
-                    STATS_WRITE(tf_batch_set_float64(ob, c, ci, sk));
-                } else {
-                    STATS_WRITE(tf_batch_set_float64(ob, c, ci, 0.0));
-                }
+                double sk = m->m2 > 0 ? sqrt((double)a->numeric_count) *
+                    (m->m3 / m->m2) / sqrt(m->m2) : 0;
+                STATS_WRITE(tf_batch_set_float64(ob, c, ci, sk));
             } else STATS_WRITE(tf_batch_set_null(ob, c, ci));
         }
         ci = layout->index[TF_STAT_KURTOSIS];
         if (ci) {
             if (a->numeric_count > 3) {
-                double m1 = a->mom[0], m2 = a->mom[1];
-                double m3 = a->mom[2], m4 = a->mom[3];
-                double vr = m2 - m1 * m1;
-                if (vr > 1e-15) {
-                    double kt = (m4 - 4.0*m1*m3 + 6.0*m1*m1*m2
-                                 - 3.0*m1*m1*m1*m1) / (vr*vr) - 3.0;
-                    STATS_WRITE(tf_batch_set_float64(ob, c, ci, kt));
-                } else {
-                    STATS_WRITE(tf_batch_set_float64(ob, c, ci, 0.0));
-                }
+                double kt = m->m2 > 0 ? (double)a->numeric_count *
+                    (m->m4 / m->m2) / m->m2 - 3.0 : 0;
+                STATS_WRITE(tf_batch_set_float64(ob, c, ci, kt));
             } else STATS_WRITE(tf_batch_set_null(ob, c, ci));
         }
         ci = layout->index[TF_STAT_DISTINCT];
@@ -831,6 +683,8 @@ static void stats_destroy(tf_step *self) {
             for (size_t c = 0; c < st->n_cols; ++c) free(st->col_names[c]);
         }
         free(st->col_names);
+        if (st->quantiles)
+            for (size_t c = 0; c < st->n_cols; ++c) quartiles_free(&st->quantiles[c]);
         free(st->accums);
         free(st->sums);
         free(st->quantiles);
@@ -905,6 +759,10 @@ static tf_step *stats_create_common(const cJSON *args, int scan_defaults) {
     stats_state *st = tf_callocarray_checked(1, sizeof(stats_state));
     if (!st) return NULL;
     tf_stats_select(&st->layout, args, scan_defaults);
+    if (tf_stats_exact_limit(args, &st->exact_limit) < 0) {
+        free(st);
+        return NULL;
+    }
 
     tf_step *step = tf_callocarray_checked(1, sizeof(tf_step));
     if (!step) { free(st); return NULL; }

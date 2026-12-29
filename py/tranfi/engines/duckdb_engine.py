@@ -32,7 +32,7 @@ def _format_float(value):
     if not math.isfinite(numeric):
         return str(numeric)
     if numeric == 0:
-        return '-0' if math.copysign(1, numeric) < 0 else '0'
+        return '-0.0' if math.copysign(1, numeric) < 0 else '0'
     sign = '-' if numeric < 0 else ''
     # repr supplies shortest roundtrip digits; only notation is changed here.
     mantissa, _, scale = repr(abs(numeric)).partition('e')

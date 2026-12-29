@@ -94,27 +94,6 @@ static int date_trunc_parse_type_policy(const cJSON *args, date_trunc_type_polic
     return TF_OK;
 }
 
-static int date_trunc_passthrough(tf_batch *in, tf_batch **out) {
-    tf_batch *ob = tf_batch_create(in->n_cols, in->n_rows);
-    if (!ob) return TF_ERROR;
-    if (tf_batch_clone_schema(ob, in) != TF_OK) {
-        tf_batch_free(ob);
-        return TF_ERROR;
-    }
-    for (size_t r = 0; r < in->n_rows; r++) {
-        if (tf_batch_copy_row(ob, r, in, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-        if (tf_batch_expose_row(ob, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-    }
-    *out = ob;
-    return TF_OK;
-}
-
 static int date_trunc_null_output(date_trunc_state *st, tf_batch *in, int ci, tf_batch **out) {
     int in_place = ci >= 0 && strcmp(st->result, st->column) == 0;
     size_t result_col = in_place ? (size_t)ci : in->n_cols;
@@ -162,7 +141,7 @@ static int date_trunc_process(tf_step *self, tf_batch *in, tf_batch **out,
             if (date_trunc_set_col_error(side, st->column, "not found") != TF_OK) return TF_ERROR;
             return TF_ERROR;
         }
-        if (st->missing == DATE_TRUNC_MISSING_IGNORE) return date_trunc_passthrough(in, out);
+        if (st->missing == DATE_TRUNC_MISSING_IGNORE) return tf_batch_clone(in, out);
         return date_trunc_null_output(st, in, ci, out);
     }
     if (!date_trunc_is_temporal_type(in->col_types[ci])) {

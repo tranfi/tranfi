@@ -5,6 +5,20 @@
 #include "cJSON.h"
 #include <string.h>
 
+typedef enum {
+    TF_NUM_MISSING_ERROR,
+    TF_NUM_MISSING_NULL,
+    TF_NUM_MISSING_IGNORE
+} tf_missing_policy;
+
+typedef enum {
+    TF_NUM_TYPE_FAIL,
+    TF_NUM_TYPE_NULL
+} tf_type_policy;
+
+TF_WARN_UNUSED int tf_numeric_options(const cJSON *args, const char *label,
+                                      tf_missing_policy *missing, tf_type_policy *on_type_error);
+
 /* Cast and JSON extraction share scalar names but have different aliases
  * and temporal support. TF_TYPE_NULL means an unrecognized name here. */
 static inline tf_type tf_scalar_type(const char *s) {

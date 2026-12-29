@@ -68,7 +68,7 @@ if hasattr(native_symbols, 'tf_wasm_transform_recipe_from_json'):
 limits = tf.safe_transform_limits()
 if limits.max_recipe_bytes != 1048576:
     raise SystemExit(f'unexpected transform limits: {limits.max_recipe_bytes!r}')
-recipe_json = '{"columns":[{"categorical":null,"kind":{"maxCategories":null,"op":"declared","rule":null,"value":"numeric"},"numeric":{"impute":{"allMissing":null,"constant":null,"op":"none"},"normalize":{"ddof":null,"op":"none"}},"sourceId":"x0"}],"format":"tranfi.transform-recipe","outputDtype":"float64","policyVersion":1,"semanticLimits":{"maxOutputColumns":65536,"maxOutputElementsPerApply":134217728},"version":1}'
+recipe_json = '{"columns":[{"categorical":null,"kind":{"maxCategories":null,"op":"declared","rule":null,"value":"numeric"},"numeric":{"impute":{"allMissing":null,"constant":null,"op":"none"},"normalize":{"ddof":null,"op":"none"}},"sourceId":"x0"}],"format":"tranfi.transform-recipe","outputDtype":"float64","semanticLimits":{"maxOutputColumns":65536,"maxOutputElementsPerApply":134217728},"version":1}'
 schema = [{'id': 'x0', 'dtype': 'float64'}]
 with tf.TransformRecipe.from_json(recipe_json) as recipe:
     with recipe.analyzer(schema) as analyzer:
@@ -136,7 +136,7 @@ const root = require('tranfi')
 async function main () {
   if (process.env.TRANFI_EXPECT_WASM === '1' && root.hasNativePreparedTransforms()) throw new Error('unexpected native addon')
   const tf = root.hasNativePreparedTransforms() ? root : await require('tranfi/wasm')()
-  const recipeConfig = { columns: [{ categorical: null, kind: { maxCategories: null, op: 'declared', rule: null, value: 'numeric' }, numeric: { impute: { allMissing: null, constant: null, op: 'none' }, normalize: { ddof: null, op: 'none' } }, sourceId: 'x0' }], format: 'tranfi.transform-recipe', outputDtype: 'float64', policyVersion: 1, semanticLimits: { maxOutputColumns: 65536, maxOutputElementsPerApply: 134217728 }, version: 1 }
+  const recipeConfig = { columns: [{ categorical: null, kind: { maxCategories: null, op: 'declared', rule: null, value: 'numeric' }, numeric: { impute: { allMissing: null, constant: null, op: 'none' }, normalize: { ddof: null, op: 'none' } }, sourceId: 'x0' }], format: 'tranfi.transform-recipe', outputDtype: 'float64', semanticLimits: { maxOutputColumns: 65536, maxOutputElementsPerApply: 134217728 }, version: 1 }
   const schema = [{ id: 'x0', dtype: 'float64' }]
   const recipe = tf.TransformRecipe.fromJSON(recipeConfig)
   const analyzer = recipe.analyzer(schema)

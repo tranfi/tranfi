@@ -17,7 +17,9 @@ fi
 echo "Building WASM..."
 mkdir -p "$ROOT/build-wasm"
 cd "$ROOT/build-wasm"
-emcmake cmake .. -DCMAKE_BUILD_TYPE=Release
+# Optimize the whole single-file module while retaining the per-source
+# floating-point settings for prepared transforms.
+emcmake cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS_RELEASE="-Os -flto -DNDEBUG"
 emmake make tranfi_wasm -j"$(nproc)"
 
 echo "Copying to js/wasm/..."

@@ -31,7 +31,10 @@ tf_batch *tf_batch_create(size_t n_cols, size_t capacity) {
         return NULL;
     }
 
-    tf_arena *arena = tf_arena_create(0);
+    /* A decoder can return many tiny batches from one push. Start those
+     * arenas at 4 KiB (about 256 cells) and grow for strings as needed. */
+    size_t block = n_cols && capacity && capacity <= 256 / n_cols ? 4096 : 0;
+    tf_arena *arena = tf_arena_create(block);
     if (!arena) return NULL;
 
     tf_batch *b = tf_arena_alloc(arena, sizeof(tf_batch));
@@ -43,6 +46,7 @@ tf_batch *tf_batch_create(size_t n_cols, size_t capacity) {
     b->n_rows = 0;
     b->capacity = capacity;
     b->schema_name_bytes = 0;
+    b->declared_text = NULL;
     size_t names_bytes = 0, types_bytes = 0, columns_bytes = 0, nulls_bytes = 0;
     if (tf_size_mul(n_cols, sizeof(char *), &names_bytes) != TF_OK ||
         tf_size_mul(n_cols, sizeof(tf_type), &types_bytes) != TF_OK ||
@@ -127,33 +131,39 @@ int tf_retained_type_error(const char *column, tf_type old, tf_type incoming, in
     return TF_ERROR;
 }
 
+/* The arrays have the same element size. Keep the existing null mask and
+ * change the effective type of each populated slot with memcpy. */
+void tf_batch_int64_to_float64(tf_batch *b, size_t col) {
+    const int64_t *ints = b->columns[col];
+    for (size_t r = 0; r < b->n_rows; r++) {
+        if (tf_batch_is_null(b, r, col)) continue;
+        double v = (double)ints[r];
+        memcpy((char *)b->columns[col] + r * sizeof(v), &v, sizeof(v));
+    }
+    b->col_types[col] = TF_TYPE_FLOAT64;
+}
+
 /* Retained rows may outlive the decoder batch that established their types.
  * Only order-preserving conversions are safe for already ranked values.
- * Written spill runs have a fixed layout and cannot be reinterpreted. */
+ * The spill reader applies the same check to earlier int64 runs. */
 int tf_batch_reconcile_column(tf_batch *b, size_t col, tf_type incoming, int frozen) {
     tf_type old = b->col_types[col];
     if (old == incoming) return TF_OK;
     if (!frozen && old == TF_TYPE_NULL) return allocate_column(b, col, incoming);
-    if (!frozen && old == TF_TYPE_INT64 && incoming == TF_TYPE_FLOAT64) {
+    if (old == TF_TYPE_INT64 && incoming == TF_TYPE_FLOAT64) {
         const int64_t *ints = b->columns[col];
         for (size_t r = 0; r < b->n_rows; r++) {
             if (tf_batch_is_null(b, r, col)) continue;
-            if (!tf_int64_is_safe(ints[r]))
+            if (!tf_int64_is_exact_float(ints[r]))
                 return tf_retained_type_error(b->col_names[col], old, incoming, frozen);
         }
-        /* Both representations occupy eight bytes. Keep the existing null mask. */
-        for (size_t r = 0; r < b->n_rows; r++) {
-            if (tf_batch_is_null(b, r, col)) continue;
-            double v = (double)ints[r];
-            memcpy((char *)b->columns[col] + r * sizeof(v), &v, sizeof(v));
-        }
-        b->col_types[col] = incoming;
+        tf_batch_int64_to_float64(b, col);
         return TF_OK;
     }
     return tf_retained_type_error(b->col_names[col], old, incoming, frozen);
 }
 
-int tf_batch_reconcile_schema(tf_batch *b, const tf_batch *in, int frozen) {
+static int check_column_names(const tf_batch *b, const tf_batch *in) {
     if (b->n_cols != in->n_cols) {
         tf_set_last_error("column count changed while retaining rows");
         return TF_ERROR;
@@ -163,6 +173,13 @@ int tf_batch_reconcile_schema(tf_batch *b, const tf_batch *in, int frozen) {
             tf_set_last_error("column names changed while retaining rows");
             return TF_ERROR;
         }
+    }
+    return TF_OK;
+}
+
+int tf_batch_reconcile_schema(tf_batch *b, const tf_batch *in, int frozen) {
+    if (check_column_names(b, in) != TF_OK) return TF_ERROR;
+    for (size_t c = 0; c < b->n_cols; c++) {
         if (tf_batch_reconcile_column(b, c, in->col_types[c], frozen) != TF_OK) return TF_ERROR;
     }
     return TF_OK;
@@ -545,6 +562,25 @@ int tf_batch_copy_cell_as_string(tf_batch *dst, size_t dst_row, size_t dst_col,
     return tf_batch_set_string(dst, dst_row, dst_col, text);
 }
 
+/* A join or union can cross a source batch boundary inside one output batch.
+ * All earlier output rows must be exposed before widening the destination. */
+int tf_batch_copy_compatible_cell(tf_batch *dst, size_t dr, size_t dc,
+                                  const tf_batch *src, size_t sr, int sc) {
+    if (sc < 0 || (size_t)sc >= src->n_cols || dc >= dst->n_cols || sr >= src->n_rows)
+        return TF_ERROR;
+    tf_type from = src->col_types[sc], to = dst->col_types[dc];
+    if (from != to) {
+        if (from == TF_TYPE_INT64 && to == TF_TYPE_FLOAT64) {
+            if (tf_batch_is_null(src, sr, sc)) return tf_batch_set_null(dst, dr, dc);
+            int64_t value = tf_batch_get_int64(src, sr, sc);
+            if (!tf_int64_is_exact_float(value)) return tf_retained_type_error(dst->col_names[dc], from, to, 0);
+            return tf_batch_set_float64(dst, dr, dc, (double)value);
+        }
+        if (tf_batch_reconcile_column(dst, dc, from, 0) != TF_OK) return TF_ERROR;
+    }
+    return tf_batch_copy_cell(dst, dr, dc, src, sr, sc);
+}
+
 /* Copy an earlier row into the latest schema. String widening is safe
  * for carried values, but not for keys already compared or sorted. */
 int tf_batch_copy_retained_cell(tf_batch *dst, size_t dst_row,
@@ -559,11 +595,64 @@ int tf_batch_copy_retained_cell(tf_batch *dst, size_t dst_row,
     if (tf_batch_is_null(src, src_row, col)) return tf_batch_set_null(dst, dst_row, col);
     if (incoming == TF_TYPE_STRING)
         return tf_batch_copy_cell_as_string(dst, dst_row, col, src, src_row, col);
-    if (old == TF_TYPE_INT64 && incoming == TF_TYPE_FLOAT64) {
-        int64_t value = tf_batch_get_int64(src, src_row, col);
-        if (tf_int64_is_safe(value)) return tf_batch_set_float64(dst, dst_row, col, (double)value);
-    }
+    if (old == TF_TYPE_INT64 && incoming == TF_TYPE_FLOAT64)
+        return tf_batch_copy_compatible_cell(dst, dst_row, col, src, src_row, (int)col);
     return tf_retained_type_error(dst->col_names[col], old, incoming, 0);
+}
+
+/* Keep original types for replay and audit. Coalesce short inputs to avoid
+ * an arena per row, but start a new block whenever a column widens. */
+int tf_retain_rows(tf_retained_rows *rows, const tf_batch *src,
+                   size_t first, size_t count) {
+    if (first > src->n_rows || count > src->n_rows - first) return TF_ERROR;
+    size_t total;
+    if (tf_size_add(rows->n_rows, count, &total) != TF_OK) return TF_ERROR;
+    tf_batch *last = rows->n_blocks ? rows->blocks[rows->n_blocks - 1] : NULL;
+    if (last && check_column_names(last, src) != TF_OK) return TF_ERROR;
+    if (!last || last->n_rows >= 1024 ||
+        memcmp(last->col_types, src->col_types, src->n_cols * sizeof(tf_type))) {
+        if (rows->n_blocks == rows->capacity) {
+            size_t cap;
+            if (tf_size_grow_pow2(rows->capacity, rows->n_blocks + 1, 8, &cap) != TF_OK)
+                return TF_ERROR;
+            tf_batch **tmp = tf_reallocarray_checked(rows->blocks, cap, sizeof(*tmp));
+            if (!tmp) return TF_ERROR;
+            rows->blocks = tmp;
+            rows->capacity = cap;
+        }
+        if (count == src->n_rows) {
+            if (tf_batch_clone(src, &rows->blocks[rows->n_blocks]) != TF_OK) return TF_ERROR;
+            ++rows->n_blocks;
+            rows->n_rows = total;
+            return TF_OK;
+        }
+        last = tf_batch_create(src->n_cols, count);
+        if (!last) return TF_ERROR;
+        rows->blocks[rows->n_blocks++] = last;
+        if (tf_batch_clone_schema(last, src) != TF_OK) return TF_ERROR;
+    }
+    for (size_t i = 0; i < count; ++i)
+        if (tf_batch_append_row(last, src, first + i) != TF_OK) return TF_ERROR;
+    rows->n_rows = total;
+    return TF_OK;
+}
+
+void tf_retained_clear(tf_retained_rows *rows) {
+    tf_batch_array_free(rows->blocks, rows->n_blocks);
+    *rows = (tf_retained_rows){0};
+}
+
+/* Passthrough steps must own their output after the input batch is freed. */
+int tf_batch_clone(const tf_batch *src, tf_batch **out) {
+    tf_batch *copy = tf_batch_create(src->n_cols, src->n_rows);
+    if (!copy) return TF_ERROR;
+    if (tf_batch_clone_schema(copy, src) != TF_OK ||
+        tf_batch_copy_selected_columns(copy, src, NULL, src->n_cols) != TF_OK) {
+        tf_batch_free(copy);
+        return TF_ERROR;
+    }
+    *out = copy;
+    return TF_OK;
 }
 
 int tf_batch_clone_schema(tf_batch *dst, const tf_batch *src) {
@@ -637,12 +726,12 @@ int tf_batch_copy_selected_columns(tf_batch *dst,
                                    const tf_batch *src,
                                    const size_t *cols,
                                    size_t n_cols) {
-    if (!dst || !src || !cols || dst->n_cols < n_cols) return TF_ERROR;
+    if (!dst || !src || dst->n_cols < n_cols) return TF_ERROR;
     if (tf_batch_ensure_capacity(dst, src->n_rows) != TF_OK) return TF_ERROR;
     dst->n_rows = 0;
 
     for (size_t dc = 0; dc < n_cols; dc++) {
-        size_t sc = cols[dc];
+        size_t sc = cols ? cols[dc] : dc;
         if (sc == SIZE_MAX) {
             if (dst->nulls[dc] && src->n_rows > 0)
                 memset(dst->nulls[dc], 1, src->n_rows);
@@ -656,46 +745,21 @@ int tf_batch_copy_selected_columns(tf_batch *dst,
         if (!dst->columns[dc] || !dst->nulls[dc] || !src->columns[sc] || !src->nulls[sc])
             return TF_ERROR;
 
-        memcpy(dst->nulls[dc], src->nulls[sc], src->n_rows);
-        size_t bytes = 0;
-        switch (dst->col_types[dc]) {
-            case TF_TYPE_BOOL:
-                if (tf_size_mul(src->n_rows, sizeof(uint8_t), &bytes) != TF_OK) return TF_ERROR;
-                memcpy(dst->columns[dc], src->columns[sc], bytes);
-                break;
-            case TF_TYPE_INT64:
-            case TF_TYPE_TIMESTAMP:
-                if (tf_size_mul(src->n_rows, sizeof(int64_t), &bytes) != TF_OK) return TF_ERROR;
-                memcpy(dst->columns[dc], src->columns[sc], bytes);
-                break;
-            case TF_TYPE_FLOAT64:
-                if (tf_size_mul(src->n_rows, sizeof(double), &bytes) != TF_OK) return TF_ERROR;
-                memcpy(dst->columns[dc], src->columns[sc], bytes);
-                break;
-            case TF_TYPE_DATE:
-                if (tf_size_mul(src->n_rows, sizeof(int32_t), &bytes) != TF_OK) return TF_ERROR;
-                memcpy(dst->columns[dc], src->columns[sc], bytes);
-                break;
-            case TF_TYPE_STRING: {
-                char **dst_col = (char **)dst->columns[dc];
-                char **src_col = (char **)src->columns[sc];
-                for (size_t r = 0; r < src->n_rows; r++) {
-                    if (src->nulls[sc][r]) continue;
-                    const char *value = src_col[r] ? src_col[r] : "";
-                    size_t len = 0, alloc_bytes = 0;
-                    if (tf_string_length_bounded(value, TF_MAX_CELL_BYTES,
-                                                 &len, "batch", "cell") != TF_OK ||
-                        tf_size_add(len, 1, &alloc_bytes) != TF_OK)
-                        return TF_ERROR;
-                    char *copy = tf_arena_alloc(dst->arena, alloc_bytes);
-                    if (!copy) return TF_ERROR;
-                    memcpy(copy, value, alloc_bytes);
-                    dst_col[r] = copy;
+        if (dst->col_types[dc] == TF_TYPE_STRING) {
+            char **strings = src->columns[sc];
+            for (size_t r = 0; r < src->n_rows; ++r) {
+                if (src->nulls[sc][r]) {
+                    if (tf_batch_set_null(dst, r, dc) != TF_OK) return TF_ERROR;
+                } else if (tf_batch_set_string(dst, r, dc, strings[r] ? strings[r] : "") != TF_OK) {
+                    return TF_ERROR;
                 }
-                break;
             }
-            default:
-                return TF_ERROR;
+        } else {
+            size_t bytes;
+            size_t width = type_size(src->col_types[sc]);
+            if (!width || tf_size_mul(src->n_rows, width, &bytes) != TF_OK) return TF_ERROR;
+            memcpy(dst->nulls[dc], src->nulls[sc], src->n_rows);
+            memcpy(dst->columns[dc], src->columns[sc], bytes);
         }
     }
 
@@ -748,8 +812,8 @@ int tf_batch_append_row_with_selected_extra(tf_batch *dst,
             return TF_ERROR;
     }
     for (size_t i = 0; i < n_extra; i++) {
-        if (tf_batch_copy_cell_index(dst, dst_row, left->n_cols + i,
-                                     extra, extra_row, extra_cols[i]) != TF_OK)
+        if (tf_batch_copy_compatible_cell(dst, dst_row, left->n_cols + i,
+                                          extra, extra_row, extra_cols[i]) != TF_OK)
             return TF_ERROR;
     }
     return tf_batch_expose_row(dst, dst_row);

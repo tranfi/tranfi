@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "transform_internal.h"
 #include "quantile.h"
+#include "moments.h"
+#include "exact_sum.h"
 
 #include <float.h>
 #include <limits.h>
@@ -686,13 +688,6 @@ static tf_transform_code median_store_sift_down(
     return TF_TRANSFORM_OK;
 }
 
-/* Type-7 rank without multiplying a potentially large row count by 3. */
-static uint64_t quarter_rank(uint64_t count, unsigned quarter, unsigned *fraction) {
-    unsigned remainder = (unsigned)((count - 1) % 4) * quarter;
-    *fraction = remainder % 4;
-    return ((count - 1) / 4) * quarter + remainder / 4;
-}
-
 typedef struct {
     /* Observed median plus two neighbors for each logical quartile, both
      * before and after the virtual run of imputed values. */
@@ -766,7 +761,7 @@ static tf_transform_code median_store_resolve(
     if (robust) {
         for (unsigned q = 1; q <= 3; ++q) {
             unsigned fraction;
-            uint64_t rank = quarter_rank(store->count + missing, q, &fraction);
+            uint64_t rank = tf_quarter_rank(store->count + missing, q, &fraction);
             unsigned neighbors = fraction ? 2 : 1;
             for (unsigned j = 0; j < neighbors; ++j) {
                 if (rank + j < store->count)
@@ -805,17 +800,22 @@ static tf_transform_code median_store_resolve(
     } else {
         double lower = median_store_get(store, store->count / 2 - 1);
         double upper = median_store_get(store, store->count / 2);
-        /* V1 fixes this operation order even for subnormal imputation values. */
-        double lower_half = lower / 2.0;
-        double upper_half = upper / 2.0;
-        *out = lower_half + upper_half;
-        if (!tf_transform_double_is_finite(*out))
-            return tf_transform_set_error(
-                error, TF_TRANSFORM_NUMERIC_DOMAIN,
-                "median imputation value became nonfinite");
+        *out = tf_interpolate_quarters(lower, upper, 2);
     }
     if (*out == 0.0) *out = 0.0;
     return TF_TRANSFORM_OK;
+}
+
+/* Only the finalized coefficients cross the fit/apply boundary. */
+typedef struct tf_numeric_fit {
+    tf_exact_sum sum;
+    tf_moments moments;
+} tf_numeric_fit;
+
+static int needs_numeric_fit(const tf_transform_recipe_column *column) {
+    return column->kind != TF_TRANSFORM_KIND_CATEGORICAL
+        && (column->impute == TF_TRANSFORM_IMPUTE_MEAN
+            || column->normalize == TF_TRANSFORM_NORMALIZE_STANDARD);
 }
 
 tf_transform_code tf_transform_analyzer_create(
@@ -827,6 +827,7 @@ tf_transform_code tf_transform_analyzer_create(
     tf_transform_schema schema = {0};
     tf_transform_code code;
     size_t state_bytes = 0;
+    size_t fit_count = 0;
     size_t median_store_bytes = 0;
     size_t median_values_per_block = 0;
     uint64_t category_store_resident = 0;
@@ -908,6 +909,7 @@ tf_transform_code tf_transform_analyzer_create(
                 "inferred category bound exceeds analyzer limits");
             goto fail;
         }
+        if (needs_numeric_fit(column)) ++fit_count;
         if (column->kind != TF_TRANSFORM_KIND_NUMERIC)
             uses_categorical = 1;
         if (column->kind != TF_TRANSFORM_KIND_CATEGORICAL
@@ -964,9 +966,9 @@ tf_transform_code tf_transform_analyzer_create(
         &schema, &schema_resident, &schema_allocations,
         &runtime_copy, 0, error);
     if (code != TF_TRANSFORM_OK) goto fail;
-    if ((uint64_t)state_bytes > (UINT64_MAX - sizeof(*created)) / 2)
+    if ((uint64_t)state_bytes > UINT64_MAX - sizeof(*created))
         goto resource_overflow;
-    session_resident = sizeof(*created) + (uint64_t)state_bytes * 2;
+    session_resident = sizeof(*created) + (uint64_t)state_bytes;
     if ((uint64_t)median_store_bytes > UINT64_MAX - session_resident)
         goto resource_overflow;
     session_resident += (uint64_t)median_store_bytes;
@@ -976,7 +978,7 @@ tf_transform_code tf_transform_analyzer_create(
     if (schema_resident > UINT64_MAX - session_resident)
         goto resource_overflow;
     session_resident += schema_resident;
-    analyzer_allocations = 4 + (uses_median ? 1u : 0u);
+    analyzer_allocations = 3 + (uses_median ? 1u : 0u);
     if (category_store_allocations > UINT64_MAX - analyzer_allocations)
         goto resource_overflow;
     analyzer_allocations += category_store_allocations;
@@ -1005,16 +1007,6 @@ tf_transform_code tf_transform_analyzer_create(
     if (!created->stats) {
         code = tf_transform_set_error(
             error, TF_TRANSFORM_ALLOCATION, "analyzer state allocation failed");
-        goto fail;
-    }
-    code = tf_transform_poll_cancel(&runtime_copy, error);
-    if (code != TF_TRANSFORM_OK) goto fail;
-    created->scratch = (tf_transform_running_stats *)calloc(
-        schema.field_count, sizeof(*created->scratch));
-    if (!created->scratch) {
-        code = tf_transform_set_error(
-            error, TF_TRANSFORM_ALLOCATION,
-            "analyzer scratch allocation failed");
         goto fail;
     }
     if (uses_median) {
@@ -1049,6 +1041,25 @@ tf_transform_code tf_transform_analyzer_create(
         code = tf_transform_category_stores_init(created, error);
         if (code != TF_TRANSFORM_OK) goto fail;
     }
+    if (fit_count) {
+        size_t bytes = 0;
+        void *storage;
+        code = checked_mul_size(fit_count, sizeof(*created->fits),
+            &bytes, error, "numeric fit state size overflows");
+        if (code != TF_TRANSFORM_OK) goto fail;
+        code = tf_transform_analyzer_allocate_retained(created, bytes, &storage, error);
+        if (code != TF_TRANSFORM_OK) goto fail;
+        created->fits = storage;
+        size_t index = 0;
+        for (size_t i = 0; i < recipe->column_count; ++i) {
+            if (i % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
+                code = tf_transform_poll_cancel(&runtime_copy, error);
+                if (code != TF_TRANSFORM_OK) goto fail;
+            }
+            if (needs_numeric_fit(&recipe->columns[i]))
+                created->stats[i].fit = &created->fits[index++];
+        }
+    }
     created->state = TF_ANALYZER_ACTIVE;
     *out = created;
     return TF_TRANSFORM_OK;
@@ -1064,7 +1075,7 @@ fail:
         tf_transform_category_stores_clear(created);
         tf_transform_schema_clear(&created->input_schema);
         free(created->stats);
-        free(created->scratch);
+        free(created->fits);
         free(created);
     }
     return code;
@@ -1077,7 +1088,7 @@ void tf_transform_analyzer_destroy(tf_transform_analyzer **analyzer) {
     tf_transform_category_stores_clear(*analyzer);
     tf_transform_schema_clear(&(*analyzer)->input_schema);
     free((*analyzer)->stats);
-    free((*analyzer)->scratch);
+    free((*analyzer)->fits);
     free(*analyzer);
     *analyzer = NULL;
 }
@@ -1085,11 +1096,9 @@ void tf_transform_analyzer_destroy(tf_transform_analyzer **analyzer) {
 tf_transform_code tf_transform_analyzer_push(
     tf_transform_analyzer *analyzer, const tf_table_view_v1 *table,
     tf_transform_error **error) {
-    tf_transform_running_stats *pending;
     tf_transform_fp_guard guard;
     tf_transform_code code;
     size_t input_bytes = 0;
-    size_t stats_bytes;
     uint64_t new_rows = 0;
     uint64_t new_input_bytes = 0;
 
@@ -1130,25 +1139,8 @@ tf_transform_code tf_transform_analyzer_push(
             "cumulative analyzer input exceeds limits");
         goto guarded_failed;
     }
-    stats_bytes = analyzer->input_schema.field_count * sizeof(*pending);
-    if (stats_bytes == 0) {
-        code = tf_transform_set_error(
-            error, TF_TRANSFORM_INTERNAL, "analyzer has no transactional state");
-        goto guarded_failed;
-    }
-    pending = analyzer->scratch;
-    if (!pending) {
-        code = tf_transform_set_error(
-            error, TF_TRANSFORM_INTERNAL,
-            "analyzer scratch state is unavailable");
-        goto guarded_failed;
-    }
-    code = tf_transform_copy_bytes_runtime(
-        pending, analyzer->stats, stats_bytes,
-        &analyzer->runtime, error);
-    if (code != TF_TRANSFORM_OK) goto guarded_failed;
-    code = poll_and_recheck(&analyzer->runtime, error);
-    if (code != TF_TRANSFORM_OK) goto guarded_failed;
+    /* Push failure is terminal. Like category dictionaries and median
+     * blocks, accumulators can be updated in place without a rollback copy. */
     if (analyzer->median_stores) {
         for (size_t i = 0; i < analyzer->input_schema.field_count; ++i) {
             if (i % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
@@ -1156,9 +1148,6 @@ tf_transform_code tf_transform_analyzer_push(
                 if (code != TF_TRANSFORM_OK) goto guarded_failed;
             }
             if (needs_order_statistics(&analyzer->recipe->columns[i])
-                && !(analyzer->recipe->columns[i].kind
-                        == TF_TRANSFORM_KIND_INFER
-                    && analyzer->stats[i].numeric_domain_failed)
                 && analyzer->median_stores[i].count
                     != analyzer->stats[i].observed) {
                 code = tf_transform_set_error(
@@ -1182,6 +1171,7 @@ tf_transform_code tf_transform_analyzer_push(
             if (code != TF_TRANSFORM_OK) goto guarded_failed;
         }
     }
+    /* Each column partitions the checked cumulative row count into observed and missing. */
     for (size_t row = 0; row < table->row_count; ++row) {
         if (row != 0 && row % TF_TRANSFORM_CANCEL_ROWS_V1 == 0) {
             code = poll_and_recheck(&analyzer->runtime, error);
@@ -1190,15 +1180,9 @@ tf_transform_code tf_transform_analyzer_push(
         for (size_t column_index = 0;
              column_index < analyzer->input_schema.field_count; ++column_index) {
             const tf_column_view_v1 *column = &table->columns[column_index];
-            tf_transform_running_stats *stats = &pending[column_index];
+            tf_transform_running_stats *stats = &analyzer->stats[column_index];
+            const tf_transform_recipe_column *spec = &analyzer->recipe->columns[column_index];
             double value;
-            double delta;
-            double mean;
-            double delta2;
-            double term;
-            double m2;
-            uint64_t observed;
-            int infer_numeric = 0;
 
             if (column_index != 0
                 && column_index % TF_TRANSFORM_CANCEL_ITERS_V1 == 0) {
@@ -1206,12 +1190,6 @@ tf_transform_code tf_transform_analyzer_push(
                 if (code != TF_TRANSFORM_OK) goto guarded_failed;
             }
             if (!column_value_is_valid(column, row)) {
-                if (stats->missing == UINT64_MAX) {
-                    code = tf_transform_set_error(
-                        error, TF_TRANSFORM_RESOURCE_LIMIT,
-                        "missing-value counter overflows");
-                    goto guarded_failed;
-                }
                 ++stats->missing;
                 continue;
             }
@@ -1219,22 +1197,12 @@ tf_transform_code tf_transform_analyzer_push(
                 code = tf_transform_category_observe_text(analyzer, column_index,
                     read_text_value(column, row), error);
                 if (code != TF_TRANSFORM_OK) goto guarded_failed;
-                if (stats->observed == UINT64_MAX) {
-                    code = tf_transform_set_error(error, TF_TRANSFORM_RESOURCE_LIMIT, "observed count overflows");
-                    goto guarded_failed;
-                }
                 ++stats->observed;
                 continue;
             }
             value = read_numeric_value(
                 column, row, analyzer->input_schema.fields[column_index].dtype);
             if (tf_transform_double_is_nan(value)) {
-                if (stats->missing == UINT64_MAX) {
-                    code = tf_transform_set_error(
-                        error, TF_TRANSFORM_RESOURCE_LIMIT,
-                        "missing-value counter overflows");
-                    goto guarded_failed;
-                }
                 ++stats->missing;
                 continue;
             }
@@ -1244,100 +1212,42 @@ tf_transform_code tf_transform_analyzer_push(
                     "infinite analyzer input is not supported");
                 goto guarded_failed;
             }
-            if (analyzer->recipe->columns[column_index].kind
-                    == TF_TRANSFORM_KIND_CATEGORICAL) {
-                if (stats->observed == UINT64_MAX) {
-                    code = tf_transform_set_error(
-                        error, TF_TRANSFORM_RESOURCE_LIMIT,
-                        "categorical observed-value counter overflows");
-                    goto guarded_failed;
+            if (spec->kind == TF_TRANSFORM_KIND_CATEGORICAL) {
+                if (spec->categorical_impute != TF_TRANSFORM_CATEGORICAL_IMPUTE_NONE
+                    || spec->categorical_encode != TF_TRANSFORM_ENCODE_NONE) {
+                    code = tf_transform_category_observe(
+                        analyzer, column_index, value,
+                        analyzer->input_schema.fields[column_index].dtype, error);
+                    if (code != TF_TRANSFORM_OK) goto guarded_failed;
                 }
-                if (analyzer->recipe->columns[column_index].kind
-                        == TF_TRANSFORM_KIND_CATEGORICAL
-                    && analyzer->recipe->columns[column_index].categorical_impute
-                        == TF_TRANSFORM_CATEGORICAL_IMPUTE_NONE
-                    && analyzer->recipe->columns[column_index].categorical_encode
-                        == TF_TRANSFORM_ENCODE_NONE) {
-                    ++stats->observed;
-                    continue;
-                }
-                code = tf_transform_category_observe(
-                    analyzer, column_index, value,
-                    analyzer->input_schema.fields[column_index].dtype, error);
-                if (code != TF_TRANSFORM_OK) goto guarded_failed;
                 ++stats->observed;
                 continue;
             }
-            if (analyzer->recipe->columns[column_index].kind
-                    == TF_TRANSFORM_KIND_INFER) {
+            if (spec->kind == TF_TRANSFORM_KIND_INFER) {
                 double integer_part;
-                int is_integer = modf(value, &integer_part) == 0.0;
                 code = tf_transform_category_infer_observe(
                     analyzer, column_index, value,
                     analyzer->input_schema.fields[column_index].dtype,
-                    is_integer,
-                    analyzer->recipe->columns[column_index].infer_max_categories,
-                    &infer_numeric, error);
+                    modf(value, &integer_part) == 0.0, spec->infer_max_categories, error);
                 if (code != TF_TRANSFORM_OK) goto guarded_failed;
-                if (stats->numeric_domain_failed) {
-                    if (infer_numeric) {
-                        code = tf_transform_set_error(
-                            error, TF_TRANSFORM_NUMERIC_DOMAIN,
-                            "deferred numeric analyzer state is invalid");
-                        goto guarded_failed;
-                    }
-                    if (stats->observed == UINT64_MAX) {
-                        code = tf_transform_set_error(
-                            error, TF_TRANSFORM_RESOURCE_LIMIT,
-                            "observed-value counter overflows");
-                        goto guarded_failed;
-                    }
-                    ++stats->observed;
-                    continue;
-                }
             }
-            if (stats->observed == UINT64_MAX) {
-                code = tf_transform_set_error(
-                    error, TF_TRANSFORM_RESOURCE_LIMIT,
-                    "observed-value counter overflows");
-                goto guarded_failed;
+            ++stats->observed;
+            if (stats->fit) {
+                if (stats->observed == 1) memset(stats->fit, 0, sizeof(*stats->fit));
+                tf_exact_sum_add(&stats->fit->sum, value, 0, false, 0);
+                if (spec->normalize == TF_TRANSFORM_NORMALIZE_STANDARD)
+                    tf_moments_push(&stats->fit->moments, stats->observed,
+                                    (tf_point){value, 0}, false);
             }
-            observed = stats->observed + 1;
-            delta = value - stats->mean;
-            mean = stats->mean + delta / (double)observed;
-            delta2 = value - mean;
-            term = delta * delta2;
-            m2 = stats->m2 + term;
-            if (!tf_transform_double_is_finite(delta)
-                || !tf_transform_double_is_finite(mean)
-                || !tf_transform_double_is_finite(delta2)
-                || !tf_transform_double_is_finite(term)
-                || !tf_transform_double_is_finite(m2)) {
-                if (analyzer->recipe->columns[column_index].kind
-                        == TF_TRANSFORM_KIND_INFER
-                    && !infer_numeric) {
-                    stats->numeric_domain_failed = 1;
-                    stats->observed = observed;
-                    continue;
-                }
-                code = tf_transform_set_error(
-                    error, TF_TRANSFORM_NUMERIC_DOMAIN,
-                    "numeric analyzer state became nonfinite");
-                goto guarded_failed;
-            }
-            if (needs_order_statistics(&analyzer->recipe->columns[column_index])) {
+            if (needs_order_statistics(spec)) {
                 code = median_store_append(
                     analyzer, &analyzer->median_stores[column_index],
                     value, error);
                 if (code != TF_TRANSFORM_OK) goto guarded_failed;
             }
-            stats->observed = observed;
-            stats->mean = mean;
-            stats->m2 = m2;
-            if (!stats->has_value) {
+            if (stats->observed == 1) {
                 stats->minimum = value;
                 stats->maximum = value;
-                stats->has_value = 1;
             } else {
                 if (value < stats->minimum) stats->minimum = value;
                 if (value > stats->maximum) stats->maximum = value;
@@ -1346,11 +1256,6 @@ tf_transform_code tf_transform_analyzer_push(
     }
     analyzer->runtime.fp_guard_active = 0;
     tf_transform_fp_end(&guard);
-    {
-        tf_transform_running_stats *committed = analyzer->stats;
-        analyzer->stats = analyzer->scratch;
-        analyzer->scratch = committed;
-    }
     analyzer->total_rows = new_rows;
     analyzer->total_input_bytes = new_input_bytes;
     return TF_TRANSFORM_OK;
@@ -1360,14 +1265,6 @@ guarded_failed:
 failed:
     analyzer->state = TF_ANALYZER_FAILED;
     return code;
-}
-
-static tf_transform_code finite_or_domain(
-    double value, tf_transform_error **error, const char *message) {
-    if (!tf_transform_double_is_finite(value))
-        return tf_transform_set_error(
-            error, TF_TRANSFORM_NUMERIC_DOMAIN, message);
-    return TF_TRANSFORM_OK;
 }
 
 /* Inserting m copies of a value shifts observed rank k to at most k+m.
@@ -1390,7 +1287,7 @@ static double logical_order_value(const tf_transform_median_store *store,
 static double logical_quantile(const tf_transform_median_store *store,
     uint64_t count, unsigned quarter, uint64_t missing, double impute) {
     unsigned fraction;
-    uint64_t rank = quarter_rank(count, quarter, &fraction);
+    uint64_t rank = tf_quarter_rank(count, quarter, &fraction);
     double lower = logical_order_value(store, rank, count - missing, missing, impute);
     if (!fraction) return lower;
     double upper = logical_order_value(store, rank + 1, count - missing, missing, impute);
@@ -1404,14 +1301,11 @@ static tf_transform_code finalize_numeric_column(
     const tf_transform_median_store *store,
     tf_transform_numeric_state *state, tf_transform_error **error) {
     uint64_t logical_count = stats->observed;
-    double mean = stats->mean;
-    double m2 = stats->m2;
+    tf_numeric_fit *fit = stats->fit;
     double minimum = stats->minimum;
     double maximum = stats->maximum;
-    int has_value = stats->has_value;
     double impute_value = 0.0;
     int has_impute = recipe->impute != TF_TRANSFORM_IMPUTE_NONE;
-    tf_transform_code code;
 
     memset(state, 0, sizeof(*state));
     state->impute = recipe->impute;
@@ -1429,7 +1323,8 @@ static tf_transform_code finalize_numeric_column(
     else if (recipe->impute == TF_TRANSFORM_IMPUTE_CONSTANT)
         impute_value = recipe->constant;
     else if (recipe->impute == TF_TRANSFORM_IMPUTE_MEAN) {
-        if (stats->observed != 0) impute_value = stats->mean;
+        if (stats->observed != 0)
+            impute_value = tf_exact_mean(&fit->sum, stats->observed, 0, 0, 0);
         else if (recipe->all_missing == TF_TRANSFORM_ALL_MISSING_ZERO)
             impute_value = 0.0;
         else return tf_transform_set_error(
@@ -1453,54 +1348,11 @@ static tf_transform_code finalize_numeric_column(
     if (has_impute) {
         state->impute_value = impute_value;
         state->has_impute_value = 1;
-        if (stats->missing != 0) {
-            if (stats->observed == 0) {
-                logical_count = stats->missing;
-                mean = impute_value;
-                m2 = 0.0;
-                minimum = impute_value;
-                maximum = impute_value;
-                has_value = 1;
-            } else {
-                uint64_t total;
-                double delta;
-                double nm;
-                double weight;
-                double delta2;
-                double cross;
-                double missing_weight;
-                double merged_mean;
-                double merged_m2;
-                if (stats->missing > UINT64_MAX - stats->observed)
-                    return tf_transform_set_error(
-                        error, TF_TRANSFORM_RESOURCE_LIMIT,
-                        "logical value count overflows");
-                total = stats->observed + stats->missing;
-                delta = impute_value - stats->mean;
-                nm = (double)stats->observed * (double)stats->missing;
-                weight = nm / (double)total;
-                delta2 = delta * delta;
-                cross = delta2 * weight;
-                missing_weight = (double)stats->missing / (double)total;
-                merged_mean = stats->mean + delta * missing_weight;
-                merged_m2 = stats->m2 + cross;
-                if (!tf_transform_double_is_finite(delta)
-                    || !tf_transform_double_is_finite(nm)
-                    || !tf_transform_double_is_finite(weight)
-                    || !tf_transform_double_is_finite(delta2)
-                    || !tf_transform_double_is_finite(cross)
-                    || !tf_transform_double_is_finite(missing_weight)
-                    || !tf_transform_double_is_finite(merged_mean)
-                    || !tf_transform_double_is_finite(merged_m2))
-                    return tf_transform_set_error(
-                        error, TF_TRANSFORM_NUMERIC_DOMAIN,
-                        "imputed analyzer state became nonfinite");
-                logical_count = total;
-                mean = merged_mean;
-                m2 = merged_m2;
-                if (impute_value < minimum) minimum = impute_value;
-                if (impute_value > maximum) maximum = impute_value;
-            }
+        if (stats->missing) {
+            /* Observed and missing rows partition the checked input count. */
+            logical_count += stats->missing;
+            if (!stats->observed || impute_value < minimum) minimum = impute_value;
+            if (!stats->observed || impute_value > maximum) maximum = impute_value;
         }
     }
     if (recipe->normalize == TF_TRANSFORM_NORMALIZE_NONE) {
@@ -1508,7 +1360,7 @@ static tf_transform_code finalize_numeric_column(
         state->scale = 1.0;
         return TF_TRANSFORM_OK;
     }
-    if (!has_value || logical_count == 0)
+    if (logical_count == 0)
         return tf_transform_set_error(
             error, TF_TRANSFORM_INSUFFICIENT_DATA,
             "normalization has no logical values");
@@ -1531,9 +1383,9 @@ static tf_transform_code finalize_numeric_column(
     }
     if (recipe->normalize == TF_TRANSFORM_NORMALIZE_MINMAX) {
         double range = maximum - minimum;
-        code = finite_or_domain(
-            range, error, "min-max range became nonfinite");
-        if (code != TF_TRANSFORM_OK) return code;
+        if (!tf_transform_double_is_finite(range))
+            return tf_transform_set_error(error, TF_TRANSFORM_NUMERIC_DOMAIN,
+                "min-max range became nonfinite");
         state->location = minimum;
         state->scale = range == 0.0 ? 1.0 : range;
         return TF_TRANSFORM_OK;
@@ -1542,24 +1394,44 @@ static tf_transform_code finalize_numeric_column(
         return tf_transform_set_error(
             error, TF_TRANSFORM_INSUFFICIENT_DATA,
             "standard normalization has too few logical values");
-    if (m2 < 0.0)
-        return tf_transform_set_error(
-            error, TF_TRANSFORM_NUMERIC_DOMAIN,
-            "standard normalization has negative M2");
-    {
-        double variance = m2 / (double)(logical_count - (uint64_t)recipe->ddof);
-        double scale;
-        code = finite_or_domain(
-            variance, error, "standard variance became nonfinite");
-        if (code != TF_TRANSFORM_OK) return code;
-        scale = variance == 0.0 ? 1.0 : tf_transform_sqrt_f64_rne(variance);
-        if (!tf_transform_double_is_finite(scale) || scale <= 0.0)
-            return tf_transform_set_error(
-                error, TF_TRANSFORM_NUMERIC_DOMAIN,
-                "standard scale is not positive and finite");
-        state->location = mean;
-        state->scale = scale;
+    if (!stats->observed) {
+        state->location = impute_value;
+        state->scale = 1.0;
+        return TF_TRANSFORM_OK;
     }
+    tf_moments *moments = &fit->moments;
+    double m2 = moments->m2;
+    if (has_impute && stats->missing) {
+        /* Finalization consumes the fit state. Merge the actual stored fill
+         * as one block, even if it is a rounded copy of the observed mean. */
+        tf_exact_sum_repeat(&fit->sum, impute_value, stats->missing);
+        double x = tf_moments_offset(moments, (tf_point){impute_value, 0});
+        double delta = x - moments->mean;
+        double weight = (double)stats->observed * (double)stats->missing / (double)logical_count;
+        m2 = moments->m2 + delta * delta * weight;
+    }
+    state->location = tf_exact_mean(&fit->sum, logical_count, 0, 0, 0);
+    double variance = m2 / (double)(logical_count - (uint64_t)recipe->ddof);
+    if (!tf_transform_double_is_finite(variance) || variance < 0.0)
+        return tf_transform_set_error(error, TF_TRANSFORM_NUMERIC_DOMAIN,
+            "standard variance is invalid");
+    if (variance == 0.0) {
+        state->scale = 1.0;
+        return TF_TRANSFORM_OK;
+    }
+
+    /* Keep the divisor and center correction in the same units. Only
+     * extreme scales need the extra power of two to remain representable. */
+    double scale = tf_transform_sqrt_f64_rne(variance);
+    int power = ilogb(scale) + moments->exponent;
+    if (power < DBL_MIN_EXP - 1) state->scale_exponent = DBL_MIN_EXP - 1;
+    if (power >= DBL_MAX_EXP) state->scale_exponent = DBL_MAX_EXP;
+    state->scale = scalbn(scale, moments->exponent - state->scale_exponent);
+    state->residual = tf_exact_mean(
+        &fit->sum, logical_count, -state->location, logical_count, state->scale_exponent);
+    if (!tf_transform_double_is_finite(state->scale) || state->scale <= 0.0)
+        return tf_transform_set_error(error, TF_TRANSFORM_NUMERIC_DOMAIN,
+            "standard scale is not positive and finite");
     return TF_TRANSFORM_OK;
 }
 
@@ -1597,10 +1469,6 @@ static tf_transform_code finalize_plan_states(
             if (code != TF_TRANSFORM_OK) return code;
             continue;
         }
-        if (analyzer->stats[i].numeric_domain_failed)
-            return tf_transform_set_error(
-                error, TF_TRANSFORM_NUMERIC_DOMAIN,
-                "deferred numeric analyzer state is invalid");
         plan->states[i].kind = TF_TRANSFORM_KIND_NUMERIC;
         if (needs_order_statistics(&plan->recipe->columns[i])
             && analyzer->stats[i].observed != 0) {
@@ -2198,7 +2066,19 @@ static tf_transform_code apply_run_output(
             }
             if (missing) value = state->impute_value;
             centered = state->scale == 0.0 ? 0.0 : value - state->location;
-            transformed = state->scale == 0.0 ? 0.0 : centered / state->scale;
+            if (state->scale_exponent) {
+                centered = tf_point_delta((tf_point){value, 0},
+                    (tf_point){state->location, 0}, state->scale_exponent);
+            }
+            if (state->residual != 0.0) centered -= state->residual;
+            if (!state->scale_exponent && !tf_transform_double_is_finite(centered)) {
+                /* The finite numerator overflows only for opposite signs.
+                 * Halve both terms and the divisor to preserve the quotient. */
+                centered = value * 0.5 - state->location * 0.5 - state->residual * 0.5;
+                transformed = centered / (state->scale * 0.5);
+            } else {
+                transformed = state->scale == 0.0 ? 0.0 : centered / state->scale;
+            }
             if (state->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH) {
                 /* The inputs are finite. If z overflows, 3/z rounds to signed
                  * zero and the bounded output is exactly +/-3 in binary64. */

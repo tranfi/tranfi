@@ -78,7 +78,7 @@ console.log('====================\n')
 await test('native runtime version', async () => {
   assert(nativeBinding, 'native binding should be built for the native test lane')
   const v = nativeBinding.version()
-  assert(v === '0.2.6', `expected 0.2.6, got ${v}`)
+  assert(v === '0.3.0', `expected 0.3.0, got ${v}`)
 })
 
 await test('compact float text preserves 15/16/17-digit values and bin labels', async () => {
@@ -92,7 +92,7 @@ await test('compact float text preserves 15/16/17-digit values and bin labels', 
 })
 
 await test('shortest float text and notation boundaries', async () => {
-  const input = 'x\n0.1\n5e-324\n0.0001\n1e-05\n1000000000000000\n1e+16\n1e+23\n-0\n'
+  const input = 'x\n0.1\n5e-324\n0.0001\n1e-05\n1000000000000000\n1e+16\n1e+23\n-0.0\n'
   const result = await pipeline('csv | csv').run({ input })
   assert(result.outputText === input, result.outputText)
 })
@@ -1098,6 +1098,16 @@ await test('scan profile op', async () => {
   assert(selective.outputText.includes('column,count,missing,complete_rate'), 'stats should expose missing profile stats')
   assert(selective.outputText.includes('x,2,1'), 'x should have one missing value')
   assert(selective.outputText.includes('y,2,1'), 'y should have one missing value')
+})
+
+await test('exact quartile limit on ordered data', async () => {
+  const input = 'x\n' + '0\n'.repeat(50) + '1\n'.repeat(51)
+  for (const step of [ops.stats, ops.scan]) {
+    const result = await pipeline([
+      codec.csv(), step(['median'], { exactLimit: 101 }), codec.csvEncode()
+    ]).run({ input })
+    assert(result.outputText === 'column,median\nx,1\n', 'expected exact binary median')
+  }
 })
 
 await test('between expression filter', async () => {
@@ -4485,7 +4495,7 @@ if (hasDuckDB) {
   await test('duckdb compact float and decimal bin formatting parity', async () => {
     const cases = [
       ['csv | csv', 'x\n0.1\n-0.3\n1.234567890123456\n1.2345678901234567\n'],
-      ['csv | csv', 'x\n0.1\n5e-324\n0.0001\n1e-05\n1000000000000000\n1e+16\n1e+23\n-0\n'],
+      ['csv | csv', 'x\n0.1\n5e-324\n0.0001\n1e-05\n1000000000000000\n1e+16\n1e+23\n-0.0\n'],
       ['csv | bin x 0.1,0.3 | select x_bin | csv', 'x\n0.05\n0.2\n0.4\n'],
     ]
     for (const [dsl, input] of cases) {
@@ -4710,7 +4720,7 @@ if (createTranfi) {
 
   await test('wasm version', async () => {
     const v = tf.version()
-    assert(v === '0.2.6', `expected 0.2.6, got ${v}`)
+    assert(v === '0.3.0', `expected 0.3.0, got ${v}`)
   })
 
   await test('wasm shortest float formatting and bit roundtrips', async () => {
@@ -4725,8 +4735,17 @@ if (createTranfi) {
       const value = view.getFloat64(0, true)
       if (Number.isFinite(value)) values.push(value)
     }
-    const input = 'x\n' + values.map(v => Object.is(v, -0) ? '-0.0' : String(v)).join('\n') + '\n'
-    const output = tf.run('csv | csv', input).outputText.trim().split('\n').slice(1)
+    // String(v) can spell a float as an integer with different low digits.
+    // These are measurements in a decimal column, including integer spellings.
+    const literals = values.map(v => Object.is(v, -0) ? '-0.0' : String(v))
+    const text = 'x\n' + literals.join('\n') + '\n'
+    assert(tf.run('csv infer=false | csv', text).outputText === text, 'literal integer preservation')
+    assertThrows(() => tf.run('csv safe_integers=true | csv', text), /unsafe integer/)
+    const floats = tf.run('csv infer=false | cast x=float64 on_error=fail | csv', text)
+    const converted = floats.outputText.trim().split('\n').slice(1)
+    assert(converted.length === values.length, 'cast row count')
+    converted.forEach((v, i) => assert(Object.is(Number(v), values[i]), `cast float bits at row ${i}`))
+    const output = tf.run('csv | csv', text).outputText.trim().split('\n').slice(1)
     assert(output.length === values.length, 'row count')
     output.forEach((v, i) => assert(Object.is(Number(v), values[i]), `float bits at row ${i}`))
     assert(output[2] === '5e-324', 'shortest subnormal')

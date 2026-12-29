@@ -240,6 +240,7 @@ static void run_no_silent_output_oom_with_runner(const char *name, const char *s
     oom_failed = 0;
     int rc = runner(spec, input, baseline, sizeof(baseline));
     oom_enabled = 0;
+    if (rc != TF_OK) fprintf(stderr, "%s: baseline failed before fault injection\n", name);
     assert(rc == TF_OK);
     assert(!oom_failed);
     size_t allocs = oom_alloc_count;
@@ -492,8 +493,8 @@ static void run_report_format_with_oom(void) {
 }
 
 static tf_transform_code run_fixed_transform_once(int strings) {
-    const char *json = "{\"columns\":[{\"categorical\":{\"encode\":{\"categories\":[{\"t\":\"f64\",\"v\":\"0000000000000000\"},{\"t\":\"f64\",\"v\":\"4000000000000000\"},{\"t\":\"f64\",\"v\":\"4014000000000000\"}],\"op\":\"onehot\",\"sentinelLabel\":null,\"unknown\":\"all_zero\"},\"impute\":{\"allMissing\":\"error\",\"constant\":null,\"op\":\"mode\"}},\"kind\":{\"maxCategories\":null,\"op\":\"declared\",\"rule\":null,\"value\":\"categorical\"},\"numeric\":null,\"sourceId\":\"x0\"}],\"format\":\"tranfi.transform-recipe\",\"outputDtype\":\"float64\",\"policyVersion\":1,\"semanticLimits\":{\"maxOutputColumns\":65536,\"maxOutputElementsPerApply\":134217728},\"version\":1}";
-    if (strings) json = "{\"columns\":[{\"categorical\":{\"encode\":{\"categories\":\"discover\",\"op\":\"onehot\",\"sentinelLabel\":null,\"unknown\":\"all_zero\"},\"impute\":{\"allMissing\":\"error\",\"constant\":null,\"op\":\"mode\"}},\"kind\":{\"maxCategories\":null,\"op\":\"declared\",\"rule\":null,\"value\":\"categorical\"},\"numeric\":null,\"sourceId\":\"x0\"}],\"format\":\"tranfi.transform-recipe\",\"outputDtype\":\"float64\",\"policyVersion\":1,\"semanticLimits\":{\"maxOutputColumns\":65536,\"maxOutputElementsPerApply\":134217728},\"version\":1}";
+    const char *json = "{\"columns\":[{\"categorical\":{\"encode\":{\"categories\":[{\"t\":\"f64\",\"v\":\"0000000000000000\"},{\"t\":\"f64\",\"v\":\"4000000000000000\"},{\"t\":\"f64\",\"v\":\"4014000000000000\"}],\"op\":\"onehot\",\"sentinelLabel\":null,\"unknown\":\"all_zero\"},\"impute\":{\"allMissing\":\"error\",\"constant\":null,\"op\":\"mode\"}},\"kind\":{\"maxCategories\":null,\"op\":\"declared\",\"rule\":null,\"value\":\"categorical\"},\"numeric\":null,\"sourceId\":\"x0\"}],\"format\":\"tranfi.transform-recipe\",\"outputDtype\":\"float64\",\"semanticLimits\":{\"maxOutputColumns\":65536,\"maxOutputElementsPerApply\":134217728},\"version\":1}";
+    if (strings) json = "{\"columns\":[{\"categorical\":{\"encode\":{\"categories\":\"discover\",\"op\":\"onehot\",\"sentinelLabel\":null,\"unknown\":\"all_zero\"},\"impute\":{\"allMissing\":\"error\",\"constant\":null,\"op\":\"mode\"}},\"kind\":{\"maxCategories\":null,\"op\":\"declared\",\"rule\":null,\"value\":\"categorical\"},\"numeric\":null,\"sourceId\":\"x0\"}],\"format\":\"tranfi.transform-recipe\",\"outputDtype\":\"float64\",\"semanticLimits\":{\"maxOutputColumns\":65536,\"maxOutputElementsPerApply\":134217728},\"version\":1}";
     const char *text[] = {"B", "B", "C", "A"};
     double values[] = {2, 2, 99, 5};
     tf_field_view_v1 field = {
@@ -670,8 +671,30 @@ int main(void) {
         900);
     run_case_no_silent_output_oom(
         "csv_typed_post_inference_materialization",
-        "csv batch_size=2 | csv",
+        "csv batch_size=2 type_errors=null | csv",
         typed_csv_rows,
+        220);
+    run_case_no_silent_output_oom(
+        "csv_long_float_inferred_and_frozen",
+        "csv batch_size=2 type_errors=null | csv",
+        "x\n1.5\n1234567890123456789012345678901234567890123456789012345678901234\n"
+        "1234567890123456789012345678901234567890123456789012345678901234\n",
+        220);
+
+    run_case_no_silent_output_oom(
+        "csv_exact_wide_prefix",
+        "csv batch_size=3 | csv",
+        "x\n5\n100000000000000000000\n2.5\n",
+        220);
+    run_case_no_silent_output_oom(
+        "csv_late_decimal",
+        "csv batch_size=2 safe_integers=true | csv",
+        "id,x\n9007199254740993,1\n2,2\n3,3\n4,4.5\n5,5\n",
+        220);
+    run_case_no_silent_output_oom(
+        "csv_wide_identifiers",
+        "csv batch_size=1 | csv",
+        "x\n123456789012345678901\n123456789012345678902\n",
         220);
 
     char union_lookup_path[512];
@@ -872,7 +895,12 @@ int main(void) {
         520);
     run_case_no_silent_output_oom(
         "onehot_category_materialization",
-        "csv batch_size=1 | onehot city max_categories=8 max_state_bytes=1048576 | csv",
+        "csv batch_size=1 | onehot city max_categories=8 max_state_bytes=1048576 | jsonl",
+        key_state_silent_rows,
+        520);
+    run_case_no_silent_output_oom(
+        "onehot_fixed_csv_columns",
+        "csv batch_size=1 | onehot city categories=NY,LA,SF max_categories=8 max_state_bytes=1048576 | csv",
         key_state_silent_rows,
         520);
     run_case_no_silent_output_oom(
@@ -1001,6 +1029,16 @@ int main(void) {
         "csv batch_size=1 | stats distinct,hist,sample | csv",
         people,
         520);
+    /* Cross two growth boundaries in the exact quartile store. */
+    char quartile_rows[1031] = "x\n";
+    for (size_t i = 0; i < 130; ++i) memcpy(quartile_rows + 2 + i * 2, "1\n", 2);
+    run_case_no_silent_output_oom(
+        "stats_exact_quartiles", "csv | stats median exact_limit=130 | csv",
+        quartile_rows, 520);
+    for (size_t i = 130; i < 514; ++i) memcpy(quartile_rows + 2 + i * 2, "1\n", 2);
+    run_case_no_silent_output_oom(
+        "stats_compacted_quartiles", "csv | stats median | csv",
+        quartile_rows, 800);
     char large_audit_cell[401];
     memset(large_audit_cell, 'x', 400);
     large_audit_cell[400] = '\0';
@@ -1687,7 +1725,7 @@ int main(void) {
         },
         {
             "audit_privacy_producers",
-            "csv batch_size=1 nulls=NA | fill-null note=SECRET audit audit_columns=note audit_redact=note | replace secret bad GOOD audit audit_columns=secret audit_redact=secret | cast secret=int on_error=null audit audit_columns=secret audit_redact=secret | frequency city max_values=1 overflow=other audit audit_limit=1 audit_columns=city audit_redact=city | csv",
+            "csv batch_size=1 nulls=NA infer=false | fill-null note=SECRET audit audit_columns=note audit_redact=note | replace secret bad GOOD audit audit_columns=secret audit_redact=secret | cast secret=int on_error=null audit audit_columns=secret audit_redact=secret | frequency city max_values=1 overflow=other audit audit_limit=1 audit_columns=city audit_redact=city | csv",
             audit_rows,
             760
         },

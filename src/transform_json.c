@@ -1,5 +1,6 @@
 #include "transform_internal.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1555,7 +1556,7 @@ static tf_transform_code recipe_from_json_value(
     tf_transform_resource_ledger *ledger,
     tf_transform_recipe **out, tf_transform_error **error) {
     static const char *const top_keys[] = {
-        "columns", "format", "outputDtype", "policyVersion",
+        "columns", "format", "outputDtype",
         "semanticLimits", "version"
     };
     static const char *const semantic_keys[] = {
@@ -1568,7 +1569,6 @@ static tf_transform_code recipe_from_json_value(
     tf_transform_recipe *recipe = NULL;
     tf_transform_code code;
     uint64_t version;
-    uint64_t policy_version;
     uint64_t max_columns;
     uint64_t max_elements;
     size_t count = 0;
@@ -1577,18 +1577,17 @@ static tf_transform_code recipe_from_json_value(
         return tf_transform_set_error(
             error, TF_TRANSFORM_INVALID_ARGUMENT,
             "recipe value argument is null");
-    if (!exact_keys(root, top_keys, 6)
+    if (!exact_keys(root, top_keys, 5)
         || !json_string_equals(required_item(root, "format"),
                                "tranfi.transform-recipe")
         || !json_string_equals(required_item(root, "outputDtype"), "float64")
-        || !safe_uint64(required_item(root, "version"), &version)
-        || !safe_uint64(required_item(root, "policyVersion"), &policy_version))
+        || !safe_uint64(required_item(root, "version"), &version))
         return tf_transform_set_error(
             error, TF_TRANSFORM_INVALID_RECIPE, "invalid recipe header");
-    if (version != 1 || policy_version != 1)
+    if (version != 1)
         return tf_transform_set_error(
             error, TF_TRANSFORM_UNSUPPORTED_VERSION,
-            "recipe or policy version is unsupported");
+            "recipe version is unsupported");
     semantic = required_item(root, "semanticLimits");
     if (!exact_keys(semantic, semantic_keys, 2)
         || !safe_uint64(required_item(semantic, "maxOutputColumns"), &max_columns)
@@ -2003,7 +2002,7 @@ static int build_budget_categorical_recipe_branch(
 
 static int build_budget_recipe(
     const tf_transform_recipe *recipe, tf_json_build_budget *budget) {
-    if (!recipe || !build_budget_object(budget, 6)
+    if (!recipe || !build_budget_object(budget, 5)
         || !build_budget_child(budget, "columns")
         || !build_budget_array(budget)) return 0;
     for (size_t i = 0; i < recipe->column_count; ++i) {
@@ -2039,7 +2038,6 @@ static int build_budget_recipe(
     }
     if (!build_budget_string_property(budget, "format", 23)
         || !build_budget_string_property(budget, "outputDtype", 7)
-        || !build_budget_primitive(budget, "policyVersion")
         || !build_budget_child(budget, "semanticLimits")
         || !build_budget_object(budget, 2)
         || !build_budget_primitive(budget, "maxOutputColumns")
@@ -2057,8 +2055,7 @@ static int build_budget_step(
         const tf_transform_categorical_state *state
             = &column_state->value.categorical;
         uint64_t digits = state->source_dtype == TF_VIEW_FLOAT32 ? 8 : 16;
-        if (column_state->kind != TF_TRANSFORM_KIND_CATEGORICAL
-            || !build_budget_object(budget, 6)
+        if (!build_budget_object(budget, 4)
             || !build_budget_child(budget, "categorical")
             || !build_budget_object(budget, 3)
             || !build_budget_child(budget, "categories")
@@ -2095,14 +2092,13 @@ static int build_budget_step(
         if (!build_budget_string_property(budget, "kind", 11)
             || !build_budget_primitive(budget, "numeric")
             || !build_budget_string_property(
-                budget, "sourceId", (uint64_t)recipe->source_id_len)
-            || !build_budget_primitive(budget, "stateVersion")) return 0;
+                budget, "sourceId", (uint64_t)recipe->source_id_len)) return 0;
         return 1;
     }
     {
         const tf_transform_numeric_state *state = &column_state->value.numeric;
         if (column_state->kind != TF_TRANSFORM_KIND_NUMERIC) return 0;
-        if (!build_budget_object(budget, 6)
+        if (!build_budget_object(budget, 4)
             || !build_budget_primitive(budget, "categorical")
             || !build_budget_string_property(budget, "kind", 7)
             || !build_budget_child(budget, "numeric")
@@ -2118,16 +2114,18 @@ static int build_budget_step(
         if (state->has_impute_value) {
             if (!build_budget_tagged(budget, "value", 16)) return 0;
         } else if (!build_budget_primitive(budget, "value")) return 0;
+        int standard = recipe->normalize == TF_TRANSFORM_NORMALIZE_STANDARD;
         if (!build_budget_child(budget, "normalize")
-            || !build_budget_object(budget, 5)
+            || !build_budget_object(budget, standard ? 6 : 4)
             || !build_budget_primitive(budget, "ddof")
             || !build_budget_tagged(budget, "location", 16)
+            || (standard && (!build_budget_tagged(budget, "locationResidual", 16)
+                || !build_budget_primitive(budget, "scaleExponent")))
             || !build_budget_string_property(budget, "op",
                 recipe->normalize == TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH ? 13 : 8)
             || !build_budget_tagged(budget, "scale", 16)
             || !build_budget_string_property(
-                budget, "sourceId", (uint64_t)recipe->source_id_len)
-            || !build_budget_primitive(budget, "stateVersion")) return 0;
+                budget, "sourceId", (uint64_t)recipe->source_id_len)) return 0;
         return 1;
     }
 }
@@ -2204,10 +2202,9 @@ tf_transform_code tf_transform_schema_json_preflight(
 static int fingerprint_budget(tf_json_build_budget *budget,
                               const tf_transform_recipe *recipe,
                               const tf_transform_schema *schema) {
-    return build_budget_object(budget, 3)
+    return build_budget_object(budget, 2)
         && build_budget_child(budget, "inputSchema")
         && build_budget_schema(schema, budget)
-        && build_budget_primitive(budget, "policyVersion")
         && build_budget_child(budget, "recipe")
         && build_budget_recipe(recipe, budget);
 }
@@ -2450,8 +2447,7 @@ cJSON *tf_transform_recipe_to_json(const tf_transform_recipe *recipe) {
         continue;
     }
     if (!add_item(root, "format", json_string("tranfi.transform-recipe"))
-        || !add_item(root, "outputDtype", json_string("float64"))
-        || !add_item(root, "policyVersion", json_number(1))) goto fail;
+        || !add_item(root, "outputDtype", json_string("float64"))) goto fail;
     semantic = cJSON_CreateObject();
     if (!semantic
         || !add_item(semantic, "maxOutputColumns",
@@ -2545,8 +2541,7 @@ static tf_transform_code recipe_fingerprint(
     recipe_json = tf_transform_recipe_to_json(recipe);
     if (!schema || !recipe_json
         || !transfer_item(object, "inputSchema", &schema)) goto allocation_failed;
-    if (!add_item(object, "policyVersion", json_number(1))
-        || !transfer_item(object, "recipe", &recipe_json)) goto allocation_failed;
+    if (!transfer_item(object, "recipe", &recipe_json)) goto allocation_failed;
     code = tf_transform_json_print_canonical(
         object, limits, &canonical, &canonical_len, error);
     if (code != TF_TRANSFORM_OK) goto done;
@@ -2610,7 +2605,6 @@ static tf_transform_code imported_recipe_fingerprint(
     const cJSON *recipe = required_item(plan_root, "recipe");
     cJSON object;
     cJSON input_copy;
-    cJSON policy;
     cJSON recipe_copy;
     uint8_t *canonical = NULL;
     size_t canonical_len = 0;
@@ -2622,21 +2616,14 @@ static tf_transform_code imported_recipe_fingerprint(
             "recipe fingerprint inputs are missing");
     memset(&object, 0, sizeof(object));
     input_copy = *input_schema;
-    memset(&policy, 0, sizeof(policy));
     recipe_copy = *recipe;
     object.type = cJSON_Object;
     object.child = &input_copy;
     input_copy.string = (char *)"inputSchema";
     input_copy.prev = NULL;
-    input_copy.next = &policy;
-    policy.type = cJSON_Number;
-    policy.valueint = 1;
-    policy.valuedouble = 1.0;
-    policy.string = (char *)"policyVersion";
-    policy.prev = &input_copy;
-    policy.next = &recipe_copy;
+    input_copy.next = &recipe_copy;
     recipe_copy.string = (char *)"recipe";
-    recipe_copy.prev = &policy;
+    recipe_copy.prev = &input_copy;
     recipe_copy.next = NULL;
     code = tf_transform_json_print_canonical_runtime_ledger(
         &object, runtime, ledger, &canonical, &canonical_len, error);
@@ -2689,7 +2676,10 @@ static cJSON *numeric_step_to_json(
     } else if (!add_item(impute, "value", json_null())) goto fail;
     if (!transfer_item(numeric, "impute", &impute)) goto fail;
     if (recipe->normalize == TF_TRANSFORM_NORMALIZE_STANDARD) {
-        if (!add_item(normalize, "ddof", json_number(recipe->ddof))) goto fail;
+        if (!add_item(normalize, "ddof", json_number(recipe->ddof))
+            || !add_item(normalize, "locationResidual", tagged_constant(
+                state->residual, TF_VIEW_FLOAT64))
+            || !add_item(normalize, "scaleExponent", json_number(state->scale_exponent))) goto fail;
     } else if (!add_item(normalize, "ddof", json_null())) goto fail;
     if (!add_item(normalize, "location", tagged_constant(
             state->location, TF_VIEW_FLOAT64))
@@ -2699,8 +2689,7 @@ static cJSON *numeric_step_to_json(
             state->scale, TF_VIEW_FLOAT64))) goto fail;
     if (!transfer_item(numeric, "normalize", &normalize)) goto fail;
     if (!transfer_item(step, "numeric", &numeric)) goto fail;
-    if (!add_item(step, "sourceId", json_string(recipe->source_id))
-        || !add_item(step, "stateVersion", json_number(1))) goto fail;
+    if (!add_item(step, "sourceId", json_string(recipe->source_id))) goto fail;
     return step;
 fail:
     cJSON_Delete(step);
@@ -2766,8 +2755,7 @@ static cJSON *categorical_step_to_json(
         || !transfer_item(step, "categorical", &categorical)
         || !add_item(step, "kind", json_string("categorical"))
         || !add_item(step, "numeric", json_null())
-        || !add_item(step, "sourceId", json_string(recipe->source_id))
-        || !add_item(step, "stateVersion", json_number(1))) goto fail;
+        || !add_item(step, "sourceId", json_string(recipe->source_id))) goto fail;
     return step;
 fail:
     cJSON_Delete(step);
@@ -2831,7 +2819,7 @@ cJSON *tf_transform_plan_to_json(
         }
     }
     if (!transfer_item(root, "steps", &steps)) goto allocation_failed;
-    if (!add_item(root, "version", json_number(1))) goto allocation_failed;
+    if (!add_item(root, "version", json_number(TF_TRANSFORM_PLAN_FORMAT))) goto allocation_failed;
     return root;
 allocation_failed:
     tf_transform_set_error(
@@ -3151,19 +3139,18 @@ static tf_transform_code parse_numeric_step(
     const tf_transform_runtime_copy *runtime,
     tf_transform_numeric_state *out, tf_transform_error **error) {
     static const char *const step_keys[] = {
-        "categorical", "kind", "numeric", "sourceId", "stateVersion"
+        "categorical", "kind", "numeric", "sourceId"
     };
     static const char *const numeric_keys[] = {"impute", "normalize"};
     static const char *const impute_keys[] = {"allMissing", "op", "value"};
     static const char *const normalize_keys[] = {
-        "ddof", "location", "op", "scale"
+        "ddof", "location", "op", "scale", "locationResidual", "scaleExponent"
     };
     const cJSON *numeric;
     const cJSON *impute;
     const cJSON *normalize;
     const cJSON *impute_value;
     const cJSON *ddof;
-    uint64_t state_version;
     uint64_t parsed_ddof;
     double location;
     double scale;
@@ -3185,17 +3172,12 @@ static tf_transform_code parse_numeric_step(
             runtime, &source_equal, error);
         if (code != TF_TRANSFORM_OK) return code;
     }
-    if (!exact_keys(value, step_keys, 5)
+    if (!exact_keys(value, step_keys, 4)
         || !cJSON_IsNull(required_item(value, "categorical"))
         || !json_string_equals(required_item(value, "kind"), "numeric")
-        || !source_equal
-        || !safe_uint64(required_item(value, "stateVersion"), &state_version))
+        || !source_equal)
         return tf_transform_set_error(
             error, TF_TRANSFORM_CORRUPT_PLAN, "numeric plan step shape is invalid");
-    if (state_version != 1)
-        return tf_transform_set_error(
-            error, TF_TRANSFORM_UNSUPPORTED_VERSION,
-            "numeric plan state version is unsupported");
     numeric = required_item(value, "numeric");
     if (!exact_keys(numeric, numeric_keys, 2)) goto corrupt;
     impute = required_item(numeric, "impute");
@@ -3221,7 +3203,8 @@ static tf_transform_code parse_numeric_step(
         out->has_impute_value = 1;
         out->impute_value = resolved;
     }
-    if (!exact_keys(normalize, normalize_keys, 4)
+    int standard = recipe->normalize == TF_TRANSFORM_NORMALIZE_STANDARD;
+    if (!exact_keys(normalize, normalize_keys, standard ? 6 : 4)
         || !json_string_equals(required_item(normalize, "op"),
                               normalize_op_name(recipe->normalize))
         || !tagged_f64(required_item(normalize, "location"), &location)
@@ -3229,8 +3212,23 @@ static tf_transform_code parse_numeric_step(
         || scale < 0.0
         || (scale == 0.0 && recipe->normalize != TF_TRANSFORM_NORMALIZE_ROBUST
             && recipe->normalize != TF_TRANSFORM_NORMALIZE_ROBUST_SMOOTH)) goto corrupt;
+    if (standard) {
+        int64_t exponent;
+        if (!safe_int64(required_item(normalize, "scaleExponent"), &exponent)
+            || !tagged_f64(required_item(normalize, "locationResidual"), &out->residual)
+            || (exponent != 0 && exponent != DBL_MIN_EXP - 1 && exponent != DBL_MAX_EXP)
+            || scale < DBL_MIN
+            || (exponent == DBL_MIN_EXP - 1 && scale >= 1.0)
+            || (exponent == DBL_MAX_EXP && (scale < 1.0 || scale >= 2.0))) goto corrupt;
+        out->scale_exponent = (int)exponent;
+        /* A correctly rounded location leaves at most half a unit in the
+         * last place, expressed in the plan's scaled units. */
+        int power = fabs(location) < DBL_MIN ? DBL_MIN_EXP - 1 : ilogb(fabs(location));
+        if (fabs(out->residual) > scalbn(1.0, power - DBL_MANT_DIG - out->scale_exponent))
+            goto corrupt;
+    }
     ddof = required_item(normalize, "ddof");
-    if (recipe->normalize == TF_TRANSFORM_NORMALIZE_STANDARD) {
+    if (standard) {
         if (!safe_uint64(ddof, &parsed_ddof)
             || parsed_ddof != (uint64_t)recipe->ddof) goto corrupt;
     } else if (!cJSON_IsNull(ddof)) goto corrupt;
@@ -3256,7 +3254,7 @@ static tf_transform_code parse_categorical_step(
     tf_transform_resource_ledger *ledger, uint64_t *total_categories,
     tf_transform_categorical_state *out, tf_transform_error **error) {
     static const char *const step_keys[] = {
-        "categorical", "kind", "numeric", "sourceId", "stateVersion"
+        "categorical", "kind", "numeric", "sourceId"
     };
     static const char *const categorical_keys[] = {
         "categories", "encode", "impute"
@@ -3274,7 +3272,6 @@ static tf_transform_code parse_categorical_step(
     size_t source_id_len = 0;
     size_t count = 0;
     size_t bytes = 0;
-    uint64_t state_version;
     uint64_t mode_bits = 0; /* UTF-8 state has no numeric imputation bits. */
     uint64_t other_ordinal = 0;
     uint64_t previous_category_bits = 0;
@@ -3296,16 +3293,11 @@ static tf_transform_code parse_categorical_step(
             runtime, &source_equal, error);
         if (code != TF_TRANSFORM_OK) return code;
     }
-    if (!exact_keys(value, step_keys, 5)
+    if (!exact_keys(value, step_keys, 4)
         || !json_string_equals(required_item(value, "kind"), "categorical")
         || !cJSON_IsNull(required_item(value, "numeric"))
-        || !source_equal
-        || !safe_uint64(required_item(value, "stateVersion"), &state_version))
+        || !source_equal)
         goto corrupt;
-    if (state_version != 1)
-        return tf_transform_set_error(
-            error, TF_TRANSFORM_UNSUPPORTED_VERSION,
-            "categorical plan state version is unsupported");
     categorical = required_item(value, "categorical");
     if (!exact_keys(categorical, categorical_keys, 3)) goto corrupt;
     categories = required_item(categorical, "categories");
@@ -3601,26 +3593,10 @@ tf_transform_code tf_transform_plan_from_json(
             error, TF_TRANSFORM_CORRUPT_PLAN, "plan JSON header is invalid");
         goto done;
     }
-    if (version != 1) {
+    if (version != TF_TRANSFORM_PLAN_FORMAT) {
         code = tf_transform_set_error(
             error, TF_TRANSFORM_UNSUPPORTED_VERSION, "plan JSON version is unsupported");
         goto done;
-    }
-    {
-        const cJSON *embedded_recipe = required_item(root, "recipe");
-        uint64_t recipe_version;
-        uint64_t policy_version;
-        if (cJSON_IsObject(embedded_recipe)
-            && safe_uint64(required_item(embedded_recipe, "version"),
-                           &recipe_version)
-            && safe_uint64(required_item(embedded_recipe, "policyVersion"),
-                           &policy_version)
-            && (recipe_version != 1 || policy_version != 1)) {
-            code = tf_transform_set_error(
-                error, TF_TRANSFORM_UNSUPPORTED_VERSION,
-                "embedded recipe version is unsupported");
-            goto done;
-        }
     }
     recipe_runtime = *runtime;
     recipe_runtime.limits.max_output_columns

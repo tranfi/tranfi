@@ -11,9 +11,8 @@
  * and never duplicate them.
  */
 
-#include "internal.h"
+#include "group_key.h"
 #include "spill.h"
-#include "date_utils.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
@@ -42,29 +41,6 @@ typedef struct {
     size_t       key_bytes;
     size_t       row_ref_capacity;
 } join_hash_map;
-
-typedef tf_owned_cell_value join_key_data;
-
-typedef struct {
-    int valid;
-    int is_null;
-    tf_type type;
-    join_key_data v;
-} join_key_value;
-
-
-typedef struct {
-    uint64_t ordinal;
-    uint8_t *nulls;
-    join_key_data *cells;
-} join_spill_row;
-
-typedef struct {
-    FILE *file;
-    join_spill_row row;
-    int has_row;
-    int done;
-} join_spill_reader;
 
 typedef struct {
     char       *file;
@@ -116,25 +92,12 @@ typedef struct {
     uint64_t    spill_next_left_ordinal;
     uint64_t    spill_next_lookup_ordinal;
 
-    char      **spill_left_run_paths;
-    size_t      spill_n_left_runs;
-    size_t      spill_cap_left_runs;
-    char      **spill_lookup_run_paths;
-    size_t      spill_n_lookup_runs;
-    size_t      spill_cap_lookup_runs;
-    char      **spill_out_run_paths;
-    size_t      spill_n_out_runs;
-    size_t      spill_cap_out_runs;
+    tf_spill_runs left_runs;
+    tf_spill_runs lookup_runs;
+    tf_spill_runs out_runs;
     size_t      spill_left_run_seq;
     size_t      spill_lookup_run_seq;
     size_t      spill_out_run_seq;
-
-    join_spill_reader *spill_left_readers;
-    size_t      spill_n_left_readers;
-    join_spill_reader *spill_lookup_readers;
-    size_t      spill_n_lookup_readers;
-    join_spill_reader *spill_out_readers;
-    size_t      spill_n_out_readers;
 
     int         spill_lookup_loaded;
     int         spill_key_merge_done;
@@ -172,12 +135,12 @@ typedef struct {
     int         sorted_flushed;
     int         sorted_have_row;
     int         sorted_exhausted;
-    join_key_value prev_lookup_key;
+    tf_key_value prev_lookup_key;
     int         have_prev_lookup_key;
-    join_key_value prev_left_key;
+    tf_key_value prev_left_key;
     int         have_prev_left_key;
     tf_batch   *right_run;
-    join_key_value right_run_key;
+    tf_key_value right_run_key;
     int         have_right_run;
     char      **lookup_schema_names;
     tf_type    *lookup_schema_types;
@@ -218,12 +181,6 @@ TF_WARN_UNUSED static int join_limit_error(tf_side_channels *side, const char *f
 }
 
 /* FNV-1a hash */
-static uint64_t fnv1a(const char *s) {
-    uint64_t h = 14695981039346656037ULL;
-    while (*s) { h ^= (uint8_t)*s++; h *= 1099511628211ULL; }
-    return h;
-}
-
 static int map_init(join_hash_map *m, size_t hint) {
     size_t n = 64;
     size_t target = 0;
@@ -244,7 +201,7 @@ static int map_init(join_hash_map *m, size_t hint) {
 static int map_insert(join_state *st, join_hash_map *m,
                       const char *key, size_t row,
                       tf_side_channels *side) {
-    uint64_t h = fnv1a(key);
+    uint64_t h = group_hash(key);
     size_t idx = h & (m->n_buckets - 1);
     /* Linear probe */
     while (m->buckets[idx].key) {
@@ -333,7 +290,7 @@ static int map_insert(join_state *st, join_hash_map *m,
 
 static join_bucket *map_find(join_hash_map *m, const char *key) {
     if (!m->buckets) return NULL;
-    uint64_t h = fnv1a(key);
+    uint64_t h = group_hash(key);
     size_t idx = h & (m->n_buckets - 1);
     while (m->buckets[idx].key) {
         if (strcmp(m->buckets[idx].key, key) == 0)
@@ -359,139 +316,12 @@ static void map_free(join_hash_map *m) {
     m->row_ref_capacity = 0;
 }
 
-/* Serialize a typed join key. Tags avoid collisions such as int 1 vs string "1"
- * and null vs a literal sentinel string. */
-static char *format_join_key(const tf_batch *b, size_t row, int col) {
-    char buf[96];
-    tf_type type = b->col_types[col];
-    if (tf_batch_is_null(b, row, col)) {
-        snprintf(buf, sizeof(buf), "N:%d", (int)type);
-        return strdup(buf);
-    }
-
-    switch (type) {
-        case TF_TYPE_STRING: {
-            const char *v = tf_batch_get_string(b, row, col);
-            size_t len = v ? strlen(v) : 0;
-            char prefix[48];
-            int n = snprintf(prefix, sizeof(prefix), "S:%zu:", len);
-            if (n < 0) return NULL;
-            size_t prefix_len = (size_t)n;
-            char *out = malloc(prefix_len + len + 1);
-            if (!out) return NULL;
-            memcpy(out, prefix, prefix_len);
-            if (len) memcpy(out + prefix_len, v, len);
-            out[prefix_len + len] = '\0';
-            return out;
-        }
-        case TF_TYPE_INT64:
-            snprintf(buf, sizeof(buf), "I:%lld", (long long)tf_batch_get_int64(b, row, col));
-            return strdup(buf);
-        case TF_TYPE_FLOAT64:
-            snprintf(buf, sizeof(buf), "F:%.17g", tf_float_key(tf_batch_get_float64(b, row, col)));
-            return strdup(buf);
-        case TF_TYPE_BOOL:
-            return strdup(tf_batch_get_bool(b, row, col) ? "B:1" : "B:0");
-        case TF_TYPE_DATE:
-            snprintf(buf, sizeof(buf), "D:%d", (int)tf_batch_get_date(b, row, col));
-            return strdup(buf);
-        case TF_TYPE_TIMESTAMP:
-            snprintf(buf, sizeof(buf), "T:%lld", (long long)tf_batch_get_timestamp(b, row, col));
-            return strdup(buf);
-        default:
-            snprintf(buf, sizeof(buf), "U:%d", (int)type);
-            return strdup(buf);
-    }
-}
-
-static void join_key_value_clear(join_key_value *v) {
-    if (!v) return;
-    if (v->valid && !v->is_null && v->type == TF_TYPE_STRING) free(v->v.str);
-    memset(v, 0, sizeof(*v));
-}
-
-static int join_key_value_set(join_key_value *dst, const tf_batch *b, size_t row, int col) {
-    if (!dst || !b || col < 0) return TF_ERROR;
-    join_key_value_clear(dst);
-    dst->valid = 1;
-    dst->type = b->col_types[col];
-    dst->is_null = tf_batch_is_null(b, row, col) ? 1 : 0;
-    if (dst->is_null) return TF_OK;
-
-    switch (dst->type) {
-        case TF_TYPE_BOOL:
-            dst->v.b = tf_batch_get_bool(b, row, col) ? 1 : 0;
-            return TF_OK;
-        case TF_TYPE_INT64:
-            dst->v.i64 = tf_batch_get_int64(b, row, col);
-            return TF_OK;
-        case TF_TYPE_FLOAT64:
-            dst->v.f64 = tf_batch_get_float64(b, row, col);
-            return TF_OK;
-        case TF_TYPE_STRING: {
-            const char *s = tf_batch_get_string(b, row, col);
-            dst->v.str = strdup(s ? s : "");
-            return dst->v.str ? TF_OK : TF_ERROR;
-        }
-        case TF_TYPE_DATE:
-            dst->v.date = tf_batch_get_date(b, row, col);
-            return TF_OK;
-        case TF_TYPE_TIMESTAMP:
-            dst->v.i64 = tf_batch_get_timestamp(b, row, col);
-            return TF_OK;
-        default:
-            dst->is_null = 1;
-            return TF_OK;
-    }
-}
-
-static int join_key_value_copy(join_key_value *dst, const join_key_value *src) {
-    if (!dst || !src || !src->valid) return TF_ERROR;
-    join_key_value_clear(dst);
-    *dst = *src;
-    if (!src->is_null && src->type == TF_TYPE_STRING) {
-        dst->v.str = strdup(src->v.str ? src->v.str : "");
-        if (!dst->v.str) { memset(dst, 0, sizeof(*dst)); return TF_ERROR; }
-    }
-    return TF_OK;
-}
-
-static int join_key_compare_values(const join_key_value *a, const join_key_value *b, int *cmp) {
-    if (!a || !b || !cmp || !a->valid || !b->valid) return TF_ERROR;
-    if (a->type != b->type) return TF_ERROR;
-    if (a->is_null && b->is_null) { *cmp = 0; return TF_OK; }
-    if (a->is_null) { *cmp = 1; return TF_OK; }
-    if (b->is_null) { *cmp = -1; return TF_OK; }
-
-    switch (a->type) {
-        case TF_TYPE_BOOL:
-            *cmp = (int)a->v.b - (int)b->v.b;
-            return TF_OK;
-        case TF_TYPE_INT64:
-        case TF_TYPE_TIMESTAMP:
-            *cmp = (a->v.i64 > b->v.i64) - (a->v.i64 < b->v.i64);
-            return TF_OK;
-        case TF_TYPE_FLOAT64:
-            *cmp = (a->v.f64 > b->v.f64) - (a->v.f64 < b->v.f64);
-            return TF_OK;
-        case TF_TYPE_STRING:
-            *cmp = strcmp(a->v.str ? a->v.str : "", b->v.str ? b->v.str : "");
-            return TF_OK;
-        case TF_TYPE_DATE:
-            *cmp = (a->v.date > b->v.date) - (a->v.date < b->v.date);
-            return TF_OK;
-        default:
-            *cmp = 0;
-            return TF_OK;
-    }
-}
-
-static int join_key_compare_value_to_cell(const join_key_value *a, const tf_batch *b,
+static int join_key_compare_value_to_cell(const tf_key_value *a, const tf_batch *b,
                                           size_t row, int col, int *cmp) {
-    join_key_value rhs = {0};
-    if (join_key_value_set(&rhs, b, row, col) != TF_OK) return TF_ERROR;
-    int rc = join_key_compare_values(a, &rhs, cmp);
-    join_key_value_clear(&rhs);
+    tf_key_value rhs = {0};
+    if (tf_key_value_set(&rhs, b, row, col) != TF_OK) return TF_ERROR;
+    int rc = tf_key_value_compare(a, &rhs, cmp);
+    tf_key_value_clear(&rhs);
     return rc;
 }
 
@@ -581,7 +411,15 @@ static void sorted_join_free_schema(join_state *st) {
 }
 
 static int sorted_join_capture_schema(join_state *st, const tf_batch *b) {
-    if (st->n_lookup_schema_cols > 0) return TF_OK;
+    if (st->n_lookup_schema_cols > 0) {
+        if (b->n_cols != st->n_lookup_schema_cols) return TF_ERROR;
+        /* A duplicate-key run can straddle the decoder boundary. */
+        if (st->right_run && tf_batch_reconcile_schema(st->right_run, b, 0) != TF_OK)
+            return TF_ERROR;
+        memcpy(st->lookup_schema_types, b->col_types, b->n_cols * sizeof(tf_type));
+        st->lookup_key_type = b->col_types[st->lookup_join_col];
+        return TF_OK;
+    }
     st->n_lookup_schema_cols = b->n_cols;
     st->lookup_schema_names = tf_callocarray_checked(b->n_cols ? b->n_cols : 1, sizeof(char *));
     st->lookup_schema_types = tf_callocarray_checked(b->n_cols ? b->n_cols : 1, sizeof(tf_type));
@@ -714,30 +552,30 @@ static int sorted_join_advance_lookup(join_state *st, tf_side_channels *side) {
             continue;
         }
 
-        join_key_value cur = {0};
-        if (join_key_value_set(&cur, st->sorted_current, st->sorted_row, st->lookup_join_col) != TF_OK) {
+        tf_key_value cur = {0};
+        if (tf_key_value_set(&cur, st->sorted_current, st->sorted_row, st->lookup_join_col) != TF_OK) {
             return TF_ERROR;
         }
         if (st->have_prev_lookup_key) {
             int cmp = 0;
-            if (join_key_compare_values(&st->prev_lookup_key, &cur, &cmp) != TF_OK) {
-                join_key_value_clear(&cur);
+            if (tf_key_value_compare(&st->prev_lookup_key, &cur, &cmp) != TF_OK) {
+                tf_key_value_clear(&cur);
                 if (join_write_error(side, "sorted join: lookup key type changed across batches") != TF_OK)
                     return TF_ERROR;
                 return TF_ERROR;
             }
             if (cmp > 0) {
-                join_key_value_clear(&cur);
+                tf_key_value_clear(&cur);
                 if (join_write_error(side, "sorted join: lookup side is not sorted by join key") != TF_OK)
                     return TF_ERROR;
                 return TF_ERROR;
             }
         }
-        if (join_key_value_copy(&st->prev_lookup_key, &cur) != TF_OK) {
-            join_key_value_clear(&cur);
+        if (tf_key_value_copy(&st->prev_lookup_key, &cur) != TF_OK) {
+            tf_key_value_clear(&cur);
             return TF_ERROR;
         }
-        join_key_value_clear(&cur);
+        tf_key_value_clear(&cur);
         st->have_prev_lookup_key = 1;
         st->sorted_have_row = 1;
         st->lookup_rows++;
@@ -751,7 +589,7 @@ static void sorted_join_clear_right_run(join_state *st) {
         tf_batch_free(st->right_run);
         st->right_run = NULL;
     }
-    join_key_value_clear(&st->right_run_key);
+    tf_key_value_clear(&st->right_run_key);
     st->have_right_run = 0;
 }
 
@@ -765,7 +603,7 @@ static int sorted_join_load_next_run(join_state *st, tf_side_channels *side) {
         return TF_OK;
     }
 
-    if (join_key_value_set(&st->right_run_key, st->sorted_current, st->sorted_row,
+    if (tf_key_value_set(&st->right_run_key, st->sorted_current, st->sorted_row,
                            st->lookup_join_col) != TF_OK) return TF_ERROR;
     st->have_right_run = 1;
 
@@ -827,28 +665,28 @@ static int sorted_join_ensure_run_at_least(join_state *st, const tf_batch *left,
 static int sorted_join_check_left_order(join_state *st, const tf_batch *left,
                                         size_t row, int left_ci,
                                         tf_side_channels *side) {
-    join_key_value cur = {0};
-    if (join_key_value_set(&cur, left, row, left_ci) != TF_OK) return TF_ERROR;
+    tf_key_value cur = {0};
+    if (tf_key_value_set(&cur, left, row, left_ci) != TF_OK) return TF_ERROR;
     if (st->have_prev_left_key) {
         int cmp = 0;
-        if (join_key_compare_values(&st->prev_left_key, &cur, &cmp) != TF_OK) {
-            join_key_value_clear(&cur);
+        if (tf_key_value_compare(&st->prev_left_key, &cur, &cmp) != TF_OK) {
+            tf_key_value_clear(&cur);
             if (join_write_error(side, "sorted join: left join key type changed across batches") != TF_OK)
                 return TF_ERROR;
             return TF_ERROR;
         }
         if (cmp > 0) {
-            join_key_value_clear(&cur);
+            tf_key_value_clear(&cur);
             if (join_write_error(side, "sorted join: left side is not sorted by join key") != TF_OK)
                 return TF_ERROR;
             return TF_ERROR;
         }
     }
-    if (join_key_value_copy(&st->prev_left_key, &cur) != TF_OK) {
-        join_key_value_clear(&cur);
+    if (tf_key_value_copy(&st->prev_left_key, &cur) != TF_OK) {
+        tf_key_value_clear(&cur);
         return TF_ERROR;
     }
-    join_key_value_clear(&cur);
+    tf_key_value_clear(&cur);
     st->have_prev_left_key = 1;
     return TF_OK;
 }
@@ -859,7 +697,6 @@ static int load_lookup(join_state *st, tf_side_channels *side) {
     tf_decoder *dec = NULL;
     tf_batch **batches = NULL;
     tf_batch **flush_batches = NULL;
-    tf_batch **all_batches = NULL;
     size_t n_batches = 0, n_flush = 0, total_batches = 0, total_rows = 0;
     tf_batch *merged = NULL;
     int *lookup_out_cols = NULL;
@@ -895,11 +732,10 @@ static int load_lookup(join_state *st, tf_side_channels *side) {
     if (dec->flush(dec, &flush_batches, &n_flush, NULL) != TF_OK) goto fail;
 
     total_batches = n_batches + n_flush;
-    all_batches = tf_mallocarray_checked(total_batches ? total_batches : 1, sizeof(tf_batch *));
-    if (!all_batches) goto fail;
-    for (size_t i = 0; i < n_batches; i++) {
-        all_batches[i] = batches[i];
-        total_rows += batches[i]->n_rows;
+    /* The decoder arrays own the batches even on early limit errors. */
+    for (size_t i = 0; i < total_batches; i++) {
+        const tf_batch *batch = i < n_batches ? batches[i] : flush_batches[i - n_batches];
+        if (tf_size_add(total_rows, batch->n_rows, &total_rows) != TF_OK) goto fail;
         if (st->max_lookup_rows > 0 && total_rows > st->max_lookup_rows) {
             if (join_limit_error(side, "max_lookup_rows", st->max_lookup_rows,
                                  total_rows) != TF_OK)
@@ -907,74 +743,26 @@ static int load_lookup(join_state *st, tf_side_channels *side) {
             goto fail;
         }
     }
-    for (size_t i = 0; i < n_flush; i++) {
-        all_batches[n_batches + i] = flush_batches[i];
-        total_rows += flush_batches[i]->n_rows;
-        if (st->max_lookup_rows > 0 && total_rows > st->max_lookup_rows) {
-            if (join_limit_error(side, "max_lookup_rows", st->max_lookup_rows,
-                                 total_rows) != TF_OK)
-                goto fail;
-            goto fail;
+    tf_batch *first = n_batches ? batches[0] : (n_flush ? flush_batches[0] : NULL);
+    if (!total_rows) {
+        if (st->how < 2) goto fail;
+        int col = first ? tf_batch_col_index(first, st->right_col) : -1;
+        if (first ? col < 0 : !csv_header_has_column(data, nread, st->right_col)) goto fail;
+        if (map_init(&map, 1) != 0 ||
+            join_check_unsorted_state_bytes(st, &map, NULL, 0, side) != TF_OK) goto fail;
+        st->lookup_join_col = col;
+        if (first) {
+            st->lookup_key_type = first->col_types[col];
+            st->have_lookup_key_type = 1;
         }
-    }
-
-    if (total_batches == 0 && st->how >= 2) {
-        if (!csv_header_has_column(data, nread, st->right_col)) goto fail;
-        if (map_init(&map, 1) != 0) goto fail;
-        if (join_check_unsorted_state_bytes(st, &map, NULL, 0, side) != TF_OK) goto fail;
-
-        free(all_batches);
-        all_batches = NULL;
-        tf_batch_array_free(batches, n_batches);
-        batches = NULL;
-        tf_batch_array_free(flush_batches, n_flush);
-        flush_batches = NULL;
-        dec->destroy(dec);
-        dec = NULL;
-        free(data);
-        data = NULL;
-
-        st->lookup_rows = 0;
-        st->lookup = NULL;
-        st->lookup_join_col = -1;
-        st->lookup_out_cols = NULL;
-        st->n_lookup_out = 0;
         st->map = map;
+        tf_batch_array_free(batches, n_batches);
+        tf_batch_array_free(flush_batches, n_flush);
+        dec->destroy(dec);
+        free(data);
         return TF_OK;
     }
-    if (total_batches == 0) goto fail;
-    if (total_rows == 0 && st->how >= 2) {
-        tf_batch *first = all_batches[0];
-        int lookup_join_col = tf_batch_col_index(first, st->right_col);
-        if (lookup_join_col < 0) goto fail;
-        if (map_init(&map, 1) != 0) goto fail;
-        if (join_check_unsorted_state_bytes(st, &map, NULL, 0, side) != TF_OK) goto fail;
 
-        tf_batch_array_free(batches, n_batches);
-        batches = NULL;
-        tf_batch_array_free(flush_batches, n_flush);
-        flush_batches = NULL;
-        free(all_batches);
-        all_batches = NULL;
-        dec->destroy(dec);
-        dec = NULL;
-        free(data);
-        data = NULL;
-
-        st->lookup_rows = 0;
-        st->lookup = NULL;
-        st->lookup_join_col = lookup_join_col;
-        st->lookup_key_type = first->col_types[lookup_join_col];
-        st->have_lookup_key_type = 1;
-        st->lookup_out_cols = NULL;
-        st->n_lookup_out = 0;
-        st->map = map;
-        return TF_OK;
-    }
-    if (total_rows == 0) goto fail;
-
-    /* Use first batch as schema source */
-    tf_batch *first = all_batches[0];
     merged = tf_batch_create(first->n_cols, total_rows);
     if (!merged) goto fail;
     for (size_t c = 0; c < first->n_cols; c++) {
@@ -983,20 +771,19 @@ static int load_lookup(join_state *st, tf_side_channels *side) {
 
     size_t dst_row = 0;
     for (size_t b = 0; b < total_batches; b++) {
-        for (size_t r = 0; r < all_batches[b]->n_rows; r++) {
-            if (tf_batch_copy_row(merged, dst_row, all_batches[b], r) != TF_OK) goto fail;
+        const tf_batch *batch = b < n_batches ? batches[b] : flush_batches[b - n_batches];
+        if (tf_batch_reconcile_schema(merged, batch, 0) != TF_OK) goto fail;
+        for (size_t r = 0; r < batch->n_rows; r++) {
+            if (tf_batch_copy_row(merged, dst_row, batch, r) != TF_OK) goto fail;
             if (tf_batch_expose_row(merged, dst_row) != TF_OK) goto fail;
             dst_row++;
         }
     }
 
-    for (size_t i = 0; i < total_batches; i++) all_batches[i] = NULL;
     tf_batch_array_free(batches, n_batches);
     batches = NULL;
     tf_batch_array_free(flush_batches, n_flush);
     flush_batches = NULL;
-    free(all_batches);
-    all_batches = NULL;
     dec->destroy(dec);
     dec = NULL;
     free(data);
@@ -1026,7 +813,7 @@ static int load_lookup(join_state *st, tf_side_channels *side) {
     size_t retained_lookup_out = (st->how >= 2) ? 0 : n_lookup_out;
     if (join_check_unsorted_state_bytes(st, &map, retained_lookup, retained_lookup_out, side) != TF_OK) goto fail;
     for (size_t r = 0; r < merged->n_rows; r++) {
-        char *key = format_join_key(merged, r, lookup_join_col);
+        char *key = build_group_key(merged, r, &lookup_join_col, 1);
         if (!key) goto fail;
         int rc = map_insert(st, &map, key, r, side);
         free(key);
@@ -1048,16 +835,6 @@ static int load_lookup(join_state *st, tf_side_channels *side) {
 
 fail:
     if (f) fclose(f);
-    if (all_batches) {
-        for (size_t i = 0; i < total_batches; i++) tf_batch_free(all_batches[i]);
-        free(all_batches);
-        if (batches) {
-            for (size_t i = 0; i < n_batches; i++) batches[i] = NULL;
-        }
-        if (flush_batches) {
-            for (size_t i = 0; i < n_flush; i++) flush_batches[i] = NULL;
-        }
-    }
     tf_batch_array_free(batches, n_batches);
     tf_batch_array_free(flush_batches, n_flush);
     if (dec) dec->destroy(dec);
@@ -1079,7 +856,6 @@ static int join_reserve_output_row(join_state *st, tf_side_channels *side) {
     st->output_rows++;
     return 1;
 }
-
 
 static int join_ensure_ordinals(uint64_t **ord, size_t *cap, size_t need) {
     if (*cap >= need) return TF_OK;
@@ -1160,31 +936,15 @@ static tf_batch *join_spill_create_output_batch(const join_state *st, size_t cap
     return join_spill_create_left_batch(st, capacity);
 }
 
-static int join_spill_check_input_schema(join_state *st, const tf_batch *in, tf_side_channels *side) {
-    if (in->n_cols != st->spill_n_cols) {
-        if (join_write_error(side, "join spill: input schema changed across batches") != TF_OK)
-            return TF_ERROR;
-        return TF_ERROR;
-    }
-    for (size_t c = 0; c < in->n_cols; c++) {
-        if (in->col_types[c] != st->spill_schema_types[c] ||
-            strcmp(in->col_names[c] ? in->col_names[c] : "", st->spill_schema_names[c]) != 0) {
-            if (join_write_error(side, "join spill: input schema changed across batches") != TF_OK)
-                return TF_ERROR;
-            return TF_ERROR;
-        }
-    }
-    int left_ci = tf_batch_col_index(in, st->left_col);
-    if (left_ci < 0 || left_ci != st->spill_left_join_col) {
-        if (join_write_error(side, "join spill: left join column is missing or moved") != TF_OK)
-            return TF_ERROR;
-        return TF_ERROR;
-    }
-    return TF_OK;
-}
-
 static int join_spill_init_schema(join_state *st, const tf_batch *in, tf_side_channels *side) {
-    if (st->spill_has_schema) return join_spill_check_input_schema(st, in, side);
+    if (st->spill_has_schema) {
+        int frozen = st->left_runs.count != 0;
+        if (tf_batch_reconcile_schema(st->spill_left_buf, in, frozen) != TF_OK ||
+            (st->spill_out_buf && tf_batch_reconcile_schema(st->spill_out_buf, in, frozen) != TF_OK))
+            return TF_ERROR;
+        memcpy(st->spill_schema_types, in->col_types, in->n_cols * sizeof(tf_type));
+        return TF_OK;
+    }
     int left_ci = tf_batch_col_index(in, st->left_col);
     if (left_ci < 0) {
         if (join_write_error(side, "join spill: left join column not found") != TF_OK)
@@ -1220,39 +980,6 @@ static int join_spill_init_schema(join_state *st, const tf_batch *in, tf_side_ch
     return TF_OK;
 }
 
-static int join_spill_compare_batch_key(const tf_batch *b, size_t ca, size_t cb,
-                                        size_t ra, size_t rb) {
-    int null_a = tf_batch_is_null(b, ra, ca);
-    int null_b = tf_batch_is_null(b, rb, cb);
-    if (null_a && null_b) return 0;
-    if (null_a) return 1;
-    if (null_b) return -1;
-    switch (b->col_types[ca]) {
-        case TF_TYPE_BOOL:
-            return (int)tf_batch_get_bool(b, ra, ca) - (int)tf_batch_get_bool(b, rb, cb);
-        case TF_TYPE_INT64: {
-            int64_t a = tf_batch_get_int64(b, ra, ca), v = tf_batch_get_int64(b, rb, cb);
-            return (a > v) - (a < v);
-        }
-        case TF_TYPE_FLOAT64: {
-            double a = tf_batch_get_float64(b, ra, ca), v = tf_batch_get_float64(b, rb, cb);
-            return (a > v) - (a < v);
-        }
-        case TF_TYPE_STRING:
-            return strcmp(tf_batch_get_string(b, ra, ca), tf_batch_get_string(b, rb, cb));
-        case TF_TYPE_DATE: {
-            int32_t a = tf_batch_get_date(b, ra, ca), v = tf_batch_get_date(b, rb, cb);
-            return (a > v) - (a < v);
-        }
-        case TF_TYPE_TIMESTAMP: {
-            int64_t a = tf_batch_get_timestamp(b, ra, ca), v = tf_batch_get_timestamp(b, rb, cb);
-            return (a > v) - (a < v);
-        }
-        default:
-            return 0;
-    }
-}
-
 typedef struct {
     const join_state *st;
     const tf_batch *batch;
@@ -1271,7 +998,7 @@ static int join_spill_compare_indices(const void *ctx, size_t ra, size_t rb) {
         col = (sort->st->how < 2) ? (size_t)sort->st->spill_lookup_join_col : 0u;
     else
         col = (size_t)sort->st->spill_left_join_col;
-    int cmp = join_spill_compare_batch_key(sort->batch, col, col, ra, rb);
+    int cmp = tf_compare_batch_key(sort->batch, ra, rb, col, false);
     if (cmp != 0) return cmp;
     uint64_t oa = sort->ordinals[ra], ob = sort->ordinals[rb];
     return (oa > ob) - (oa < ob);
@@ -1288,100 +1015,14 @@ static size_t *join_spill_sorted_indices(const join_state *st, const tf_batch *b
     return idx;
 }
 
-static int join_spill_write_exact(FILE *f, const void *ptr, size_t len) {
-    return fwrite(ptr, 1, len, f) == len ? TF_OK : TF_ERROR;
-}
-
-static int join_spill_read_exact(FILE *f, void *ptr, size_t len) {
-    return fread(ptr, 1, len, f) == len ? TF_OK : TF_ERROR;
-}
-
-static int join_spill_write_cell(FILE *f, const tf_batch *b, size_t r, size_t c) {
-    uint8_t is_null = tf_batch_is_null(b, r, c) ? 1 : 0;
-    if (join_spill_write_exact(f, &is_null, sizeof(is_null)) != TF_OK) return TF_ERROR;
-    if (is_null) return TF_OK;
-    switch (b->col_types[c]) {
-        case TF_TYPE_BOOL: { uint8_t v = tf_batch_get_bool(b, r, c) ? 1 : 0; return join_spill_write_exact(f, &v, sizeof(v)); }
-        case TF_TYPE_INT64: { int64_t v = tf_batch_get_int64(b, r, c); return join_spill_write_exact(f, &v, sizeof(v)); }
-        case TF_TYPE_FLOAT64: { double v = tf_batch_get_float64(b, r, c); return join_spill_write_exact(f, &v, sizeof(v)); }
-        case TF_TYPE_STRING: {
-            const char *str = tf_batch_get_string(b, r, c);
-            uint64_t len = str ? (uint64_t)strlen(str) : 0;
-            if (join_spill_write_exact(f, &len, sizeof(len)) != TF_OK) return TF_ERROR;
-            return len ? join_spill_write_exact(f, str, (size_t)len) : TF_OK;
-        }
-        case TF_TYPE_DATE: { int32_t v = tf_batch_get_date(b, r, c); return join_spill_write_exact(f, &v, sizeof(v)); }
-        case TF_TYPE_TIMESTAMP: { int64_t v = tf_batch_get_timestamp(b, r, c); return join_spill_write_exact(f, &v, sizeof(v)); }
-        default: return TF_OK;
-    }
-}
-
-static int join_spill_append_path(char ***paths, size_t *n, size_t *cap, char *path) {
-    if (*n == *cap) {
-        size_t need = 0;
-        size_t new_cap = 0;
-        if (tf_size_add(*n, 1, &need) != TF_OK ||
-            tf_size_grow_pow2(*cap, need, 8, &new_cap) != TF_OK) {
-            return TF_ERROR;
-        }
-        char **tmp = tf_reallocarray_checked(*paths, new_cap, sizeof(char *));
-        if (!tmp) return TF_ERROR;
-        *paths = tmp;
-        *cap = new_cap;
-    }
-    (*paths)[(*n)++] = path;
-    return TF_OK;
-}
-
-static int join_spill_write_run(join_state *st, tf_batch *batch, const uint64_t *ordinals,
-                                const size_t *indices, size_t n, const char *kind) {
-    if (n == 0) return TF_OK;
-    char label[48];
-    snprintf(label, sizeof(label), "join-%s", kind ? kind : "run");
-    char *path = NULL;
-    FILE *f = tf_spill_open_run_file(st->spill, label, &path);
-    if (!f) return TF_ERROR;
-    for (size_t i = 0; i < n; i++) {
-        size_t r = indices[i];
-        uint64_t ordinal = ordinals[r];
-        if (join_spill_write_exact(f, &ordinal, sizeof(ordinal)) != TF_OK) goto fail;
-        for (size_t c = 0; c < batch->n_cols; c++) {
-            if (join_spill_write_cell(f, batch, r, c) != TF_OK) goto fail;
-        }
-    }
-    long pos = ftell(f);
-    if (pos > 0) st->spill_bytes += (size_t)pos;
-    if (fclose(f) != 0) {
-        tf_set_last_error("join spill: failed closing run file");
-        remove(path);
-        free(path);
-        return TF_ERROR;
-    }
-    int rc;
-    if (strcmp(kind, "left") == 0) {
-        rc = join_spill_append_path(&st->spill_left_run_paths, &st->spill_n_left_runs, &st->spill_cap_left_runs, path);
-    } else if (strcmp(kind, "lookup") == 0) {
-        rc = join_spill_append_path(&st->spill_lookup_run_paths, &st->spill_n_lookup_runs, &st->spill_cap_lookup_runs, path);
-    } else {
-        rc = join_spill_append_path(&st->spill_out_run_paths, &st->spill_n_out_runs, &st->spill_cap_out_runs, path);
-    }
-    if (rc != TF_OK) { remove(path); free(path); return TF_ERROR; }
-    st->spill_runs++;
-    return TF_OK;
-fail:
-    tf_set_last_error("join spill: failed writing run file");
-    fclose(f);
-    remove(path);
-    free(path);
-    return TF_ERROR;
-}
-
 static int join_spill_write_left_run(join_state *st) {
     if (!st->spill_left_buf || st->spill_left_buf->n_rows == 0) return TF_OK;
     size_t *idx = join_spill_sorted_indices(st, st->spill_left_buf, st->spill_left_ordinals, 0);
     if (!idx) return TF_ERROR;
-    int rc = join_spill_write_run(st, st->spill_left_buf, st->spill_left_ordinals, idx,
-                                  st->spill_left_buf->n_rows, "left");
+    int rc = tf_spill_write_run(&st->left_runs, st->spill, "join-left",
+                                st->spill_left_buf, st->spill_left_ordinals, idx,
+                                st->spill_left_buf->n_rows, &st->spill_bytes);
+    if (rc == TF_OK) st->spill_runs++;
     free(idx);
     if (rc != TF_OK) return TF_ERROR;
     tf_batch_free(st->spill_left_buf);
@@ -1396,8 +1037,10 @@ static int join_spill_write_lookup_run(join_state *st) {
     if (!st->spill_lookup_buf || st->spill_lookup_buf->n_rows == 0) return TF_OK;
     size_t *idx = join_spill_sorted_indices(st, st->spill_lookup_buf, st->spill_lookup_ordinals, 1);
     if (!idx) return TF_ERROR;
-    int rc = join_spill_write_run(st, st->spill_lookup_buf, st->spill_lookup_ordinals, idx,
-                                  st->spill_lookup_buf->n_rows, "lookup");
+    int rc = tf_spill_write_run(&st->lookup_runs, st->spill, "join-lookup",
+                                st->spill_lookup_buf, st->spill_lookup_ordinals, idx,
+                                st->spill_lookup_buf->n_rows, &st->spill_bytes);
+    if (rc == TF_OK) st->spill_runs++;
     free(idx);
     if (rc != TF_OK) return TF_ERROR;
     tf_batch_free(st->spill_lookup_buf);
@@ -1412,8 +1055,10 @@ static int join_spill_write_output_run(join_state *st) {
     if (!st->spill_out_buf || st->spill_out_buf->n_rows == 0) return TF_OK;
     size_t *idx = join_spill_sorted_indices(st, st->spill_out_buf, st->spill_out_ordinals, 2);
     if (!idx) return TF_ERROR;
-    int rc = join_spill_write_run(st, st->spill_out_buf, st->spill_out_ordinals, idx,
-                                  st->spill_out_buf->n_rows, "out");
+    int rc = tf_spill_write_run(&st->out_runs, st->spill, "join-out",
+                                st->spill_out_buf, st->spill_out_ordinals, idx,
+                                st->spill_out_buf->n_rows, &st->spill_bytes);
+    if (rc == TF_OK) st->spill_runs++;
     free(idx);
     if (rc != TF_OK) return TF_ERROR;
     tf_batch_free(st->spill_out_buf);
@@ -1424,198 +1069,22 @@ static int join_spill_write_output_run(join_state *st) {
     return st->spill_out_buf ? TF_OK : TF_ERROR;
 }
 
-static void join_spill_row_clear(join_spill_row *row, const tf_type *types, size_t n_cols) {
-    if (!row || !row->cells || !row->nulls) return;
-    for (size_t c = 0; c < n_cols; c++) {
-        if (!row->nulls[c] && types[c] == TF_TYPE_STRING) free(row->cells[c].str);
-        row->cells[c].str = NULL;
-        row->nulls[c] = 1;
-    }
+static int join_spill_compare_row_cell(const tf_spill_row *a, size_t ac, tf_type at,
+                                       const tf_spill_row *b, size_t bc, tf_type bt) {
+    return tf_compare_key_cells(at, a->nulls[ac], &a->cells[ac],
+                                bt, b->nulls[bc], &b->cells[bc]);
 }
 
-static int join_spill_row_init(join_spill_row *row, size_t n_cols) {
-    row->ordinal = 0;
-    row->nulls = tf_callocarray_checked(n_cols ? n_cols : 1, sizeof(uint8_t));
-    row->cells = tf_callocarray_checked(n_cols ? n_cols : 1, sizeof(join_key_data));
-    if (!row->nulls || !row->cells) {
-        free(row->nulls);
-        free(row->cells);
-        row->nulls = NULL;
-        row->cells = NULL;
-        return TF_ERROR;
-    }
-    for (size_t c = 0; c < n_cols; c++) row->nulls[c] = 1;
-    return TF_OK;
-}
-
-static void join_spill_row_free(join_spill_row *row, const tf_type *types, size_t n_cols) {
-    if (!row) return;
-    join_spill_row_clear(row, types, n_cols);
-    free(row->nulls);
-    free(row->cells);
-    row->nulls = NULL;
-    row->cells = NULL;
-}
-
-static int join_spill_read_cell_value(FILE *f, join_spill_row *row, const tf_type *types, size_t c) {
-    switch (types[c]) {
-        case TF_TYPE_BOOL: { uint8_t v = 0; if (join_spill_read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR; row->cells[c].b = v; return TF_OK; }
-        case TF_TYPE_INT64: { int64_t v = 0; if (join_spill_read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR; row->cells[c].i64 = v; return TF_OK; }
-        case TF_TYPE_FLOAT64: { double v = 0; if (join_spill_read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR; row->cells[c].f64 = v; return TF_OK; }
-        case TF_TYPE_STRING: {
-            uint64_t len = 0;
-            if (join_spill_read_exact(f, &len, sizeof(len)) != TF_OK) return TF_ERROR;
-            if (len > (uint64_t)SIZE_MAX - 1) return TF_ERROR;
-            char *str = malloc((size_t)len + 1);
-            if (!str) return TF_ERROR;
-            if (len && join_spill_read_exact(f, str, (size_t)len) != TF_OK) { free(str); return TF_ERROR; }
-            str[len] = '\0';
-            row->cells[c].str = str;
-            return TF_OK;
-        }
-        case TF_TYPE_DATE: { int32_t v = 0; if (join_spill_read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR; row->cells[c].date = v; return TF_OK; }
-        case TF_TYPE_TIMESTAMP: { int64_t v = 0; if (join_spill_read_exact(f, &v, sizeof(v)) != TF_OK) return TF_ERROR; row->cells[c].i64 = v; return TF_OK; }
-        default: return TF_OK;
-    }
-}
-
-static int join_spill_reader_advance(join_spill_reader *reader, const tf_type *types, size_t n_cols) {
-    if (!reader || !reader->file || reader->done) return 0;
-    join_spill_row_clear(&reader->row, types, n_cols);
-    if (fread(&reader->row.ordinal, sizeof(reader->row.ordinal), 1, reader->file) != 1) {
-        if (feof(reader->file)) {
-            reader->done = 1;
-            reader->has_row = 0;
-            return 0;
-        }
-        tf_set_last_error("join spill: failed reading run file");
-        return -1;
-    }
-    for (size_t c = 0; c < n_cols; c++) {
-        uint8_t is_null = 1;
-        if (join_spill_read_exact(reader->file, &is_null, sizeof(is_null)) != TF_OK) {
-            tf_set_last_error("join spill: corrupt run file");
-            return -1;
-        }
-        reader->row.nulls[c] = is_null ? 1 : 0;
-        if (!reader->row.nulls[c] && join_spill_read_cell_value(reader->file, &reader->row, types, c) != TF_OK) {
-            tf_set_last_error("join spill: corrupt run file");
-            return -1;
-        }
-    }
-    reader->has_row = 1;
-    return 1;
-}
-
-static const tf_type *join_spill_reader_types(const join_state *st, int kind, size_t *n_cols) {
-    if (kind == 1) {
-        if (st->how < 2) {
-            *n_cols = st->spill_lookup_n_cols;
-            return st->spill_lookup_schema_types;
-        }
-        *n_cols = 1;
-        return &st->lookup_key_type;
-    }
-    if (kind == 2 && st->how < 2) {
-        *n_cols = st->spill_output_n_cols;
-        return st->spill_output_schema_types;
-    }
-    *n_cols = st->spill_n_cols;
-    return st->spill_schema_types;
-}
-
-static void join_spill_close_readers(join_state *st, int kind) {
-    join_spill_reader **readers;
-    size_t *n_readers;
-    if (kind == 0) { readers = &st->spill_left_readers; n_readers = &st->spill_n_left_readers; }
-    else if (kind == 1) { readers = &st->spill_lookup_readers; n_readers = &st->spill_n_lookup_readers; }
-    else { readers = &st->spill_out_readers; n_readers = &st->spill_n_out_readers; }
-    if (!*readers) return;
-    size_t n_cols = 0;
-    const tf_type *types = join_spill_reader_types(st, kind, &n_cols);
-    for (size_t i = 0; i < *n_readers; i++) {
-        if ((*readers)[i].file) fclose((*readers)[i].file);
-        join_spill_row_free(&(*readers)[i].row, types, n_cols);
-    }
-    free(*readers);
-    *readers = NULL;
-    *n_readers = 0;
-}
-
-static void join_spill_remove_paths(char ***paths, size_t *n, size_t *cap) {
-    for (size_t i = 0; i < *n; i++) {
-        if ((*paths)[i]) {
-            remove((*paths)[i]);
-            free((*paths)[i]);
-            (*paths)[i] = NULL;
-        }
-    }
-    free(*paths);
-    *paths = NULL;
-    *n = 0;
-    *cap = 0;
-}
-
-static int join_spill_open_readers(join_state *st, int kind) {
-    char **paths;
-    size_t n_paths;
-    join_spill_reader **readers;
-    size_t *n_readers;
-    if (kind == 0) {
-        paths = st->spill_left_run_paths; n_paths = st->spill_n_left_runs;
-        readers = &st->spill_left_readers; n_readers = &st->spill_n_left_readers;
-    } else if (kind == 1) {
-        paths = st->spill_lookup_run_paths; n_paths = st->spill_n_lookup_runs;
-        readers = &st->spill_lookup_readers; n_readers = &st->spill_n_lookup_readers;
-    } else {
-        paths = st->spill_out_run_paths; n_paths = st->spill_n_out_runs;
-        readers = &st->spill_out_readers; n_readers = &st->spill_n_out_readers;
-    }
-    if (n_paths == 0) return TF_OK;
-    *readers = tf_callocarray_checked(n_paths, sizeof(join_spill_reader));
-    if (!*readers) return TF_ERROR;
-    *n_readers = n_paths;
-    size_t n_cols = 0;
-    const tf_type *types = join_spill_reader_types(st, kind, &n_cols);
-    for (size_t i = 0; i < n_paths; i++) {
-        (*readers)[i].file = fopen(paths[i], "rb");
-        if (!(*readers)[i].file) { tf_set_last_error("join spill: cannot reopen run file"); return TF_ERROR; }
-        if (join_spill_row_init(&(*readers)[i].row, n_cols) != TF_OK) return TF_ERROR;
-        int rc = join_spill_reader_advance(&(*readers)[i], types, n_cols);
-        if (rc < 0) return TF_ERROR;
-    }
-    return TF_OK;
-}
-
-static int join_spill_compare_row_cell(const join_spill_row *a, size_t ac, tf_type at,
-                                       const join_spill_row *b, size_t bc, tf_type bt) {
-    if (at != bt) return (int)at - (int)bt;
-    int null_a = a->nulls[ac] != 0;
-    int null_b = b->nulls[bc] != 0;
-    if (null_a && null_b) return 0;
-    if (null_a) return 1;
-    if (null_b) return -1;
-    switch (at) {
-        case TF_TYPE_BOOL: return (int)a->cells[ac].b - (int)b->cells[bc].b;
-        case TF_TYPE_INT64:
-        case TF_TYPE_TIMESTAMP: return (a->cells[ac].i64 > b->cells[bc].i64) - (a->cells[ac].i64 < b->cells[bc].i64);
-        case TF_TYPE_FLOAT64: return (a->cells[ac].f64 > b->cells[bc].f64) - (a->cells[ac].f64 < b->cells[bc].f64);
-        case TF_TYPE_STRING: return strcmp(a->cells[ac].str ? a->cells[ac].str : "", b->cells[bc].str ? b->cells[bc].str : "");
-        case TF_TYPE_DATE: return (a->cells[ac].date > b->cells[bc].date) - (a->cells[ac].date < b->cells[bc].date);
-        default: return 0;
-    }
-}
-
-static int join_spill_compare_left_rows(const join_state *st, const join_spill_row *a,
-                                        const join_spill_row *b) {
+static int join_spill_compare_left_rows(const join_state *st, const tf_spill_row *a,
+                                        const tf_spill_row *b) {
     size_t c = (size_t)st->spill_left_join_col;
     int cmp = join_spill_compare_row_cell(a, c, st->spill_schema_types[c], b, c, st->spill_schema_types[c]);
     if (cmp != 0) return cmp;
     return (a->ordinal > b->ordinal) - (a->ordinal < b->ordinal);
 }
 
-static int join_spill_compare_lookup_rows(const join_state *st, const join_spill_row *a,
-                                          const join_spill_row *b) {
+static int join_spill_compare_lookup_rows(const join_state *st, const tf_spill_row *a,
+                                          const tf_spill_row *b) {
     size_t c = (st->how < 2) ? (size_t)st->spill_lookup_join_col : 0u;
     tf_type t = (st->how < 2) ? st->spill_lookup_schema_types[c] : st->lookup_key_type;
     int cmp = join_spill_compare_row_cell(a, c, t, b, c, t);
@@ -1623,8 +1092,8 @@ static int join_spill_compare_lookup_rows(const join_state *st, const join_spill
     return (a->ordinal > b->ordinal) - (a->ordinal < b->ordinal);
 }
 
-static int join_spill_compare_lookup_to_left(const join_state *st, const join_spill_row *lookup,
-                                             const join_spill_row *left) {
+static int join_spill_compare_lookup_to_left(const join_state *st, const tf_spill_row *lookup,
+                                             const tf_spill_row *left) {
     size_t lc = (size_t)st->spill_left_join_col;
     size_t rc = (st->how < 2) ? (size_t)st->spill_lookup_join_col : 0u;
     tf_type rt = (st->how < 2) ? st->spill_lookup_schema_types[rc] : st->lookup_key_type;
@@ -1633,11 +1102,11 @@ static int join_spill_compare_lookup_to_left(const join_state *st, const join_sp
 
 static int join_spill_best_left_reader(const join_state *st) {
     int best = -1;
-    for (size_t i = 0; i < st->spill_n_left_readers; i++) {
-        const join_spill_reader *r = &st->spill_left_readers[i];
-        if (!r->has_row || r->done) continue;
+    for (size_t i = 0; i < st->left_runs.count; i++) {
+        const tf_spill_reader *r = &st->left_runs.readers[i];
+        if (!r->has_row) continue;
         if (best < 0) { best = (int)i; continue; }
-        int cmp = join_spill_compare_left_rows(st, &r->row, &st->spill_left_readers[best].row);
+        int cmp = join_spill_compare_left_rows(st, &r->row, &st->left_runs.readers[best].row);
         if (cmp < 0 || (cmp == 0 && i < (size_t)best)) best = (int)i;
     }
     return best;
@@ -1645,11 +1114,11 @@ static int join_spill_best_left_reader(const join_state *st) {
 
 static int join_spill_best_lookup_reader(const join_state *st) {
     int best = -1;
-    for (size_t i = 0; i < st->spill_n_lookup_readers; i++) {
-        const join_spill_reader *r = &st->spill_lookup_readers[i];
-        if (!r->has_row || r->done) continue;
+    for (size_t i = 0; i < st->lookup_runs.count; i++) {
+        const tf_spill_reader *r = &st->lookup_runs.readers[i];
+        if (!r->has_row) continue;
         if (best < 0) { best = (int)i; continue; }
-        int cmp = join_spill_compare_lookup_rows(st, &r->row, &st->spill_lookup_readers[best].row);
+        int cmp = join_spill_compare_lookup_rows(st, &r->row, &st->lookup_runs.readers[best].row);
         if (cmp < 0 || (cmp == 0 && i < (size_t)best)) best = (int)i;
     }
     return best;
@@ -1657,99 +1126,26 @@ static int join_spill_best_lookup_reader(const join_state *st) {
 
 static int join_spill_best_output_reader(const join_state *st) {
     int best = -1;
-    for (size_t i = 0; i < st->spill_n_out_readers; i++) {
-        const join_spill_reader *r = &st->spill_out_readers[i];
-        if (!r->has_row || r->done) continue;
+    for (size_t i = 0; i < st->out_runs.count; i++) {
+        const tf_spill_reader *r = &st->out_runs.readers[i];
+        if (!r->has_row) continue;
         if (best < 0) { best = (int)i; continue; }
         uint64_t a = r->row.ordinal;
-        uint64_t b = st->spill_out_readers[best].row.ordinal;
+        uint64_t b = st->out_runs.readers[best].row.ordinal;
         if (a < b || (a == b && i < (size_t)best)) best = (int)i;
     }
     return best;
 }
 
-static int join_spill_append_key_bytes(char **buf, size_t *len, size_t *cap, const void *src, size_t n) {
-    size_t need = 0;
-    if (tf_size_add(*len, n, &need) != TF_OK ||
-        tf_size_add(need, 1, &need) != TF_OK) {
-        return TF_ERROR;
-    }
-    if (need > *cap) {
-        size_t new_cap = 0;
-        if (tf_size_grow_pow2(*cap, need, 64, &new_cap) != TF_OK) return TF_ERROR;
-        char *tmp = tf_reallocarray_checked(*buf, new_cap, sizeof(char));
-        if (!tmp) return TF_ERROR;
-        *buf = tmp;
-        *cap = new_cap;
-    }
-    memcpy(*buf + *len, src, n);
-    *len += n;
-    (*buf)[*len] = '\0';
-    return TF_OK;
+static char *join_spill_build_key(const join_state *st, const tf_spill_row *row, int lookup_row) {
+    int c = lookup_row ? (st->how < 2 ? st->spill_lookup_join_col : 0) : st->spill_left_join_col;
+    const tf_type *types = lookup_row
+        ? (st->how < 2 ? st->spill_lookup_schema_types : &st->lookup_key_type)
+        : st->spill_schema_types;
+    return build_spill_group_key(types, row->cells, row->nulls, &c, 1);
 }
 
-static int join_spill_append_key_str(char **buf, size_t *len, size_t *cap, const char *str) {
-    return join_spill_append_key_bytes(buf, len, cap, str, strlen(str));
-}
-
-static char *join_spill_build_key(const join_state *st, const join_spill_row *row, int lookup_row) {
-    size_t c;
-    tf_type type;
-    if (lookup_row) {
-        c = (st->how < 2) ? (size_t)st->spill_lookup_join_col : 0u;
-        type = (st->how < 2) ? st->spill_lookup_schema_types[c] : st->lookup_key_type;
-    } else {
-        c = (size_t)st->spill_left_join_col;
-        type = st->spill_schema_types[c];
-    }
-    char *buf = NULL;
-    size_t len = 0, cap = 0;
-    char tmp[96];
-    if (row->nulls[c]) {
-        snprintf(tmp, sizeof(tmp), "N:%d", (int)type);
-        if (join_spill_append_key_str(&buf, &len, &cap, tmp) != TF_OK) goto fail;
-    } else {
-        switch (type) {
-            case TF_TYPE_BOOL:
-                if (join_spill_append_key_str(&buf, &len, &cap, row->cells[c].b ? "B:1" : "B:0") != TF_OK) goto fail;
-                break;
-            case TF_TYPE_INT64:
-                snprintf(tmp, sizeof(tmp), "I:%lld", (long long)row->cells[c].i64);
-                if (join_spill_append_key_str(&buf, &len, &cap, tmp) != TF_OK) goto fail;
-                break;
-            case TF_TYPE_FLOAT64: {
-                int n = snprintf(tmp, sizeof(tmp), "F:%.17g", tf_float_key(row->cells[c].f64));
-                if (n < 0 || join_spill_append_key_bytes(&buf, &len, &cap, tmp, (size_t)n) != TF_OK) goto fail;
-                break;
-            }
-            case TF_TYPE_STRING: {
-                const char *str = row->cells[c].str ? row->cells[c].str : "";
-                int n = snprintf(tmp, sizeof(tmp), "S:%zu:", strlen(str));
-                if (n < 0 || join_spill_append_key_bytes(&buf, &len, &cap, tmp, (size_t)n) != TF_OK) goto fail;
-                if (join_spill_append_key_str(&buf, &len, &cap, str) != TF_OK) goto fail;
-                break;
-            }
-            case TF_TYPE_DATE:
-                snprintf(tmp, sizeof(tmp), "D:%lld", (long long)row->cells[c].date);
-                if (join_spill_append_key_str(&buf, &len, &cap, tmp) != TF_OK) goto fail;
-                break;
-            case TF_TYPE_TIMESTAMP:
-                snprintf(tmp, sizeof(tmp), "T:%lld", (long long)row->cells[c].i64);
-                if (join_spill_append_key_str(&buf, &len, &cap, tmp) != TF_OK) goto fail;
-                break;
-            default:
-                if (join_spill_append_key_str(&buf, &len, &cap, "U") != TF_OK) goto fail;
-                break;
-        }
-    }
-    if (!buf) buf = strdup("");
-    return buf;
-fail:
-    free(buf);
-    return NULL;
-}
-
-static int join_spill_count_lookup_key(join_state *st, const join_spill_row *row, tf_side_channels *side) {
+static int join_spill_count_lookup_key(join_state *st, const tf_spill_row *row, tf_side_channels *side) {
     char *key = join_spill_build_key(st, row, 1);
     if (!key) return TF_ERROR;
     if (!st->spill_last_lookup_key || strcmp(st->spill_last_lookup_key, key) != 0) {
@@ -1779,7 +1175,7 @@ static int join_spill_count_lookup_key(join_state *st, const join_spill_row *row
 }
 
 static int join_spill_set_batch_cell(tf_batch *out, size_t dst_row, size_t dst_col,
-                                     const join_spill_row *row, size_t src_col,
+                                     const tf_spill_row *row, size_t src_col,
                                      const tf_type *types) {
     tf_type type = types[src_col];
     return tf_batch_set_owned_cell_value(out, dst_row, dst_col, type,
@@ -1787,7 +1183,7 @@ static int join_spill_set_batch_cell(tf_batch *out, size_t dst_row, size_t dst_c
 }
 
 static int join_spill_row_to_batch_typed(tf_batch *out, size_t dst_row,
-                                         const join_spill_row *row,
+                                         const tf_spill_row *row,
                                          const tf_type *types, size_t n_cols) {
     if (tf_batch_ensure_capacity(out, dst_row + 1) != TF_OK) return TF_ERROR;
     for (size_t c = 0; c < n_cols; c++) {
@@ -1797,12 +1193,12 @@ static int join_spill_row_to_batch_typed(tf_batch *out, size_t dst_row,
 }
 
 static int join_spill_row_to_batch(const join_state *st, tf_batch *out, size_t dst_row,
-                                   const join_spill_row *row) {
+                                   const tf_spill_row *row) {
     return join_spill_row_to_batch_typed(out, dst_row, row,
                                          st->spill_schema_types, st->spill_n_cols);
 }
 
-static int join_spill_append_selected_row(join_state *st, const join_spill_row *row,
+static int join_spill_append_selected_row(join_state *st, const tf_spill_row *row,
                                           tf_side_channels *side) {
     if (!join_reserve_output_row(st, side)) return TF_ERROR;
     size_t dst = st->spill_out_buf->n_rows;
@@ -1829,14 +1225,15 @@ static int join_spill_capture_lookup_schema(join_state *st, const tf_batch *batc
                 return TF_ERROR;
             return TF_ERROR;
         }
-        for (size_t c = 0; c < batch->n_cols; c++) {
-            if (batch->col_types[c] != st->spill_lookup_schema_types[c] ||
-                strcmp(batch->col_names[c] ? batch->col_names[c] : "",
-                       st->spill_lookup_schema_names[c] ? st->spill_lookup_schema_names[c] : "") != 0) {
-                if (join_write_error(side, "join spill: lookup schema changed across batches") != TF_OK)
-                    return TF_ERROR;
-                return TF_ERROR;
-            }
+        if (tf_batch_reconcile_schema(st->spill_lookup_buf, batch, st->lookup_runs.count != 0) != TF_OK)
+            return TF_ERROR;
+        memcpy(st->spill_lookup_schema_types, batch->col_types, batch->n_cols * sizeof(tf_type));
+        st->lookup_key_type = batch->col_types[lookup_ci];
+        for (size_t k = 0; k < st->n_lookup_out; ++k) {
+            size_t oc = st->spill_n_cols + k;
+            tf_type type = batch->col_types[st->lookup_out_cols[k]];
+            if (tf_batch_reconcile_column(st->spill_out_buf, oc, type, 0) != TF_OK) return TF_ERROR;
+            st->spill_output_schema_types[oc] = type;
         }
         return TF_OK;
     }
@@ -1893,7 +1290,7 @@ static int join_spill_process_lookup_batch(join_state *st, const tf_batch *batch
             return TF_ERROR;
         return TF_ERROR;
     }
-    if (batch->col_types[lookup_ci] != st->spill_schema_types[st->spill_left_join_col]) {
+    if (!tf_key_types_compatible(batch->col_types[lookup_ci], st->spill_schema_types[st->spill_left_join_col])) {
         if (join_write_error(side, "join spill: left and lookup join key types differ") != TF_OK)
             return TF_ERROR;
         return TF_ERROR;
@@ -1905,6 +1302,10 @@ static int join_spill_process_lookup_batch(join_state *st, const tf_batch *batch
         st->have_lookup_key_type = 1;
         st->spill_lookup_buf = join_spill_create_lookup_batch(st, st->run_rows);
         if (!st->spill_lookup_buf) return TF_ERROR;
+    } else if (st->lookup_key_type != batch->col_types[lookup_ci]) {
+        if (tf_batch_reconcile_column(st->spill_lookup_buf, 0, batch->col_types[lookup_ci],
+                                      st->lookup_runs.count != 0) != TF_OK) return TF_ERROR;
+        st->lookup_key_type = batch->col_types[lookup_ci];
     }
     for (size_t r = 0; r < batch->n_rows; r++) {
         if (st->max_lookup_rows > 0 && st->lookup_rows >= st->max_lookup_rows) {
@@ -2029,7 +1430,7 @@ static int join_spill_output_ordinal(join_state *st, uint64_t left_ordinal,
     return TF_OK;
 }
 
-static int join_spill_append_joined_row(join_state *st, const join_spill_row *left,
+static int join_spill_append_joined_row(join_state *st, const tf_spill_row *left,
                                         const tf_batch *lookup_run, size_t match_idx,
                                         tf_side_channels *side) {
     if (!st->spill_out_buf) {
@@ -2072,27 +1473,27 @@ static int join_spill_append_joined_row(join_state *st, const join_spill_row *le
     return TF_OK;
 }
 
-static int join_spill_drain_lookup_before_left(join_state *st, const join_spill_row *left,
+static int join_spill_drain_lookup_before_left(join_state *st, const tf_spill_row *left,
                                                tf_side_channels *side) {
     for (;;) {
         int lookup_idx = join_spill_best_lookup_reader(st);
         if (lookup_idx < 0) return TF_OK;
-        join_spill_reader *lookup = &st->spill_lookup_readers[lookup_idx];
+        tf_spill_reader *lookup = &st->lookup_runs.readers[lookup_idx];
         if (join_spill_count_lookup_key(st, &lookup->row, side) != TF_OK) return TF_ERROR;
         int cmp = join_spill_compare_lookup_to_left(st, &lookup->row, left);
         if (cmp >= 0) return TF_OK;
-        int adv = join_spill_reader_advance(lookup, st->spill_lookup_schema_types, st->spill_lookup_n_cols);
+        int adv = tf_spill_reader_advance(lookup);
         if (adv < 0) return TF_ERROR;
     }
 }
 
-static int join_spill_collect_lookup_run(join_state *st, const join_spill_row *left,
+static int join_spill_collect_lookup_run(join_state *st, const tf_spill_row *left,
                                          tf_batch **run_out, tf_side_channels *side) {
     *run_out = NULL;
     if (join_spill_drain_lookup_before_left(st, left, side) != TF_OK) return TF_ERROR;
     int lookup_idx = join_spill_best_lookup_reader(st);
     if (lookup_idx < 0) return TF_OK;
-    join_spill_reader *lookup = &st->spill_lookup_readers[lookup_idx];
+    tf_spill_reader *lookup = &st->lookup_runs.readers[lookup_idx];
     if (join_spill_count_lookup_key(st, &lookup->row, side) != TF_OK) return TF_ERROR;
     if (join_spill_compare_lookup_to_left(st, &lookup->row, left) != 0) return TF_OK;
 
@@ -2103,7 +1504,7 @@ static int join_spill_collect_lookup_run(join_state *st, const join_spill_row *l
     for (;;) {
         lookup_idx = join_spill_best_lookup_reader(st);
         if (lookup_idx < 0) break;
-        lookup = &st->spill_lookup_readers[lookup_idx];
+        lookup = &st->lookup_runs.readers[lookup_idx];
         int cmp = join_spill_compare_lookup_to_left(st, &lookup->row, left);
         if (cmp != 0) break;
         if (join_spill_count_lookup_key(st, &lookup->row, side) != TF_OK) { tf_batch_free(run); return TF_ERROR; }
@@ -2127,7 +1528,7 @@ static int join_spill_collect_lookup_run(join_state *st, const join_spill_row *l
             tf_batch_free(run);
             return TF_ERROR;
         }
-        int adv = join_spill_reader_advance(lookup, st->spill_lookup_schema_types, st->spill_lookup_n_cols);
+        int adv = tf_spill_reader_advance(lookup);
         if (adv < 0) { tf_batch_free(run); return TF_ERROR; }
     }
     *run_out = run;
@@ -2146,13 +1547,13 @@ static int join_spill_produce_mutating_output_runs(join_state *st, tf_side_chann
             return TF_ERROR;
         return TF_ERROR;
     }
-    if (join_spill_open_readers(st, 0) != TF_OK) return TF_ERROR;
-    if (join_spill_open_readers(st, 1) != TF_OK) return TF_ERROR;
+    if (tf_spill_open_readers(&st->left_runs) != TF_OK) return TF_ERROR;
+    if (tf_spill_open_readers(&st->lookup_runs) != TF_OK) return TF_ERROR;
 
     for (;;) {
         int left_idx = join_spill_best_left_reader(st);
         if (left_idx < 0) break;
-        join_spill_reader *left = &st->spill_left_readers[left_idx];
+        tf_spill_reader *left = &st->left_runs.readers[left_idx];
         char *left_key = join_spill_build_key(st, &left->row, 0);
         if (!left_key) return TF_ERROR;
 
@@ -2165,7 +1566,7 @@ static int join_spill_produce_mutating_output_runs(join_state *st, tf_side_chann
         for (;;) {
             left_idx = join_spill_best_left_reader(st);
             if (left_idx < 0) break;
-            left = &st->spill_left_readers[left_idx];
+            left = &st->left_runs.readers[left_idx];
             char *cur_key = join_spill_build_key(st, &left->row, 0);
             if (!cur_key) { free(left_key); tf_batch_free(lookup_run); return TF_ERROR; }
             int same_key = strcmp(cur_key, left_key) == 0;
@@ -2188,7 +1589,7 @@ static int join_spill_produce_mutating_output_runs(join_state *st, tf_side_chann
                 }
             }
 
-            int adv_left = join_spill_reader_advance(left, st->spill_schema_types, st->spill_n_cols);
+            int adv_left = tf_spill_reader_advance(left);
             if (adv_left < 0) { free(left_key); tf_batch_free(lookup_run); return TF_ERROR; }
         }
 
@@ -2199,17 +1600,15 @@ static int join_spill_produce_mutating_output_runs(join_state *st, tf_side_chann
     for (;;) {
         int lookup_idx = join_spill_best_lookup_reader(st);
         if (lookup_idx < 0) break;
-        join_spill_reader *lookup = &st->spill_lookup_readers[lookup_idx];
+        tf_spill_reader *lookup = &st->lookup_runs.readers[lookup_idx];
         if (join_spill_count_lookup_key(st, &lookup->row, side) != TF_OK) return TF_ERROR;
-        int adv = join_spill_reader_advance(lookup, st->spill_lookup_schema_types, st->spill_lookup_n_cols);
+        int adv = tf_spill_reader_advance(lookup);
         if (adv < 0) return TF_ERROR;
     }
     if (st->spill_out_buf && st->spill_out_buf->n_rows > 0 && join_spill_write_output_run(st) != TF_OK)
         return TF_ERROR;
-    join_spill_close_readers(st, 0);
-    join_spill_close_readers(st, 1);
-    join_spill_remove_paths(&st->spill_left_run_paths, &st->spill_n_left_runs, &st->spill_cap_left_runs);
-    join_spill_remove_paths(&st->spill_lookup_run_paths, &st->spill_n_lookup_runs, &st->spill_cap_lookup_runs);
+    tf_spill_runs_free(&st->left_runs);
+    tf_spill_runs_free(&st->lookup_runs);
     return TF_OK;
 }
 
@@ -2231,48 +1630,46 @@ static int join_spill_produce_output_runs(join_state *st, tf_side_channels *side
     free(st->spill_left_ordinals); st->spill_left_ordinals = NULL; st->spill_left_ordinal_cap = 0;
 
     if (join_spill_load_lookup_runs(st, side) != TF_OK) return TF_ERROR;
-    if (join_spill_open_readers(st, 0) != TF_OK) return TF_ERROR;
-    if (join_spill_open_readers(st, 1) != TF_OK) return TF_ERROR;
+    if (tf_spill_open_readers(&st->left_runs) != TF_OK) return TF_ERROR;
+    if (tf_spill_open_readers(&st->lookup_runs) != TF_OK) return TF_ERROR;
 
     for (;;) {
         int left_idx = join_spill_best_left_reader(st);
         if (left_idx < 0) break;
-        join_spill_reader *left = &st->spill_left_readers[left_idx];
+        tf_spill_reader *left = &st->left_runs.readers[left_idx];
         int lookup_idx = join_spill_best_lookup_reader(st);
         while (lookup_idx >= 0) {
-            join_spill_reader *lookup = &st->spill_lookup_readers[lookup_idx];
+            tf_spill_reader *lookup = &st->lookup_runs.readers[lookup_idx];
             if (join_spill_count_lookup_key(st, &lookup->row, side) != TF_OK) return TF_ERROR;
             int cmp = join_spill_compare_lookup_to_left(st, &lookup->row, &left->row);
             if (cmp >= 0) break;
-            int adv = join_spill_reader_advance(lookup, &st->lookup_key_type, 1);
+            int adv = tf_spill_reader_advance(lookup);
             if (adv < 0) return TF_ERROR;
             lookup_idx = join_spill_best_lookup_reader(st);
         }
         int has_match = 0;
         if (lookup_idx >= 0) {
-            join_spill_reader *lookup = &st->spill_lookup_readers[lookup_idx];
+            tf_spill_reader *lookup = &st->lookup_runs.readers[lookup_idx];
             if (join_spill_count_lookup_key(st, &lookup->row, side) != TF_OK) return TF_ERROR;
             has_match = join_spill_compare_lookup_to_left(st, &lookup->row, &left->row) == 0;
         }
         int keep = (st->how == 2) ? has_match : !has_match;
         if (keep && join_spill_append_selected_row(st, &left->row, side) != TF_OK) return TF_ERROR;
-        int adv_left = join_spill_reader_advance(left, st->spill_schema_types, st->spill_n_cols);
+        int adv_left = tf_spill_reader_advance(left);
         if (adv_left < 0) return TF_ERROR;
     }
     for (;;) {
         int lookup_idx = join_spill_best_lookup_reader(st);
         if (lookup_idx < 0) break;
-        join_spill_reader *lookup = &st->spill_lookup_readers[lookup_idx];
+        tf_spill_reader *lookup = &st->lookup_runs.readers[lookup_idx];
         if (join_spill_count_lookup_key(st, &lookup->row, side) != TF_OK) return TF_ERROR;
-        int adv = join_spill_reader_advance(lookup, &st->lookup_key_type, 1);
+        int adv = tf_spill_reader_advance(lookup);
         if (adv < 0) return TF_ERROR;
     }
     if (st->spill_out_buf && st->spill_out_buf->n_rows > 0 && join_spill_write_output_run(st) != TF_OK)
         return TF_ERROR;
-    join_spill_close_readers(st, 0);
-    join_spill_close_readers(st, 1);
-    join_spill_remove_paths(&st->spill_left_run_paths, &st->spill_n_left_runs, &st->spill_cap_left_runs);
-    join_spill_remove_paths(&st->spill_lookup_run_paths, &st->spill_n_lookup_runs, &st->spill_cap_lookup_runs);
+    tf_spill_runs_free(&st->left_runs);
+    tf_spill_runs_free(&st->lookup_runs);
     st->spill_key_merge_done = 1;
     return TF_OK;
 }
@@ -2282,13 +1679,13 @@ static int join_spill_begin_output_merge(join_state *st) {
     st->spill_output_merge_started = 1;
     if (st->spill_out_buf) { tf_batch_free(st->spill_out_buf); st->spill_out_buf = NULL; }
     free(st->spill_out_ordinals); st->spill_out_ordinals = NULL; st->spill_out_ordinal_cap = 0;
-    if (st->spill_n_out_runs == 0) {
+    if (st->out_runs.count == 0) {
         tf_spill_cleanup(st->spill);
         st->spill = NULL;
         st->spill_output_merge_done = 1;
         return TF_OK;
     }
-    return join_spill_open_readers(st, 2);
+    return tf_spill_open_readers(&st->out_runs);
 }
 
 static int join_spill_output_next_batch(join_state *st, tf_batch **out, tf_side_channels *side) {
@@ -2299,15 +1696,13 @@ static int join_spill_output_next_batch(join_state *st, tf_batch **out, tf_side_
 
     tf_batch *ob = join_spill_create_output_batch(st, st->output_batch_rows);
     if (!ob) return TF_ERROR;
-    size_t out_n_cols = 0;
-    const tf_type *out_types = join_spill_reader_types(st, 2, &out_n_cols);
     while (ob->n_rows < st->output_batch_rows) {
         int best = join_spill_best_output_reader(st);
         if (best < 0) break;
-        join_spill_reader *reader = &st->spill_out_readers[best];
+        tf_spill_reader *reader = &st->out_runs.readers[best];
         size_t out_row = ob->n_rows;
         if (join_spill_row_to_batch_typed(ob, out_row, &reader->row,
-                                          out_types, out_n_cols) != TF_OK) {
+                                          st->out_runs.types, st->out_runs.n_cols) != TF_OK) {
             tf_batch_free(ob);
             return TF_ERROR;
         }
@@ -2315,13 +1710,12 @@ static int join_spill_output_next_batch(join_state *st, tf_batch **out, tf_side_
             tf_batch_free(ob);
             return TF_ERROR;
         }
-        int adv = join_spill_reader_advance(reader, out_types, out_n_cols);
+        int adv = tf_spill_reader_advance(reader);
         if (adv < 0) { tf_batch_free(ob); return TF_ERROR; }
     }
     if (ob->n_rows == 0) {
         tf_batch_free(ob);
-        join_spill_close_readers(st, 2);
-        join_spill_remove_paths(&st->spill_out_run_paths, &st->spill_n_out_runs, &st->spill_cap_out_runs);
+        tf_spill_runs_free(&st->out_runs);
         tf_spill_cleanup(st->spill);
         st->spill = NULL;
         st->spill_output_merge_done = 1;
@@ -2357,9 +1751,9 @@ static size_t join_spill_retained_state_bytes(const join_state *st) {
     total += st->spill_left_ordinal_cap * sizeof(uint64_t);
     total += st->spill_lookup_ordinal_cap * sizeof(uint64_t);
     total += st->spill_out_ordinal_cap * sizeof(uint64_t);
-    total += st->spill_n_left_readers * sizeof(join_spill_reader);
-    total += st->spill_n_lookup_readers * sizeof(join_spill_reader);
-    total += st->spill_n_out_readers * sizeof(join_spill_reader);
+    total += st->left_runs.count * sizeof(tf_spill_reader);
+    total += st->lookup_runs.count * sizeof(tf_spill_reader);
+    total += st->out_runs.count * sizeof(tf_spill_reader);
     total += st->spill_last_lookup_key ? strlen(st->spill_last_lookup_key) + 1 : 0;
     return total;
 }
@@ -2482,7 +1876,7 @@ static int join_process(tf_step *self, tf_batch *in, tf_batch **out,
 
     int left_ci = tf_batch_col_index(in, st->left_col);
     if (left_ci < 0) return TF_ERROR;
-    if (st->have_lookup_key_type && in->col_types[left_ci] != st->lookup_key_type) {
+    if (st->have_lookup_key_type && !tf_key_types_compatible(in->col_types[left_ci], st->lookup_key_type)) {
         if (join_write_error(side, "join: left and lookup join key types differ") != TF_OK)
             return TF_ERROR;
         return TF_ERROR;
@@ -2508,7 +1902,7 @@ static int join_process(tf_step *self, tf_batch *in, tf_batch **out,
     }
 
     for (size_t r = 0; r < in->n_rows; r++) {
-        char *key = format_join_key(in, r, left_ci);
+        char *key = build_group_key(in, r, &left_ci, 1);
         if (!key) {
             tf_batch_free(ob);
             return TF_ERROR;
@@ -2643,7 +2037,7 @@ static int join_check_unsorted_state_bytes(const join_state *st,
     return TF_ERROR;
 }
 
-static size_t join_key_value_retained_bytes(const join_key_value *v) {
+static size_t join_retained_key_bytes(const tf_key_value *v) {
     if (!v || !v->valid || v->is_null) return 0;
     if (v->type == TF_TYPE_STRING) return v->v.str ? strlen(v->v.str) + 1 : 0;
     switch (v->type) {
@@ -2659,9 +2053,9 @@ static size_t join_key_value_retained_bytes(const join_key_value *v) {
 static size_t join_sorted_retained_state_bytes(const join_state *st) {
     if (!st) return 0;
     size_t total = join_batch_storage_bytes(st->right_run);
-    total += join_key_value_retained_bytes(&st->right_run_key);
-    total += join_key_value_retained_bytes(&st->prev_lookup_key);
-    total += join_key_value_retained_bytes(&st->prev_left_key);
+    total += join_retained_key_bytes(&st->right_run_key);
+    total += join_retained_key_bytes(&st->prev_lookup_key);
+    total += join_retained_key_bytes(&st->prev_left_key);
     total += st->n_lookup_out * sizeof(int);
     total += st->n_lookup_schema_cols * (sizeof(char *) + sizeof(tf_type));
     for (size_t i = 0; i < st->n_lookup_schema_cols; i++) {
@@ -2686,7 +2080,7 @@ static int join_append_stats(tf_step *self, tf_buffer *out) {
         retained = join_spill_retained_state_bytes(st);
     } else if (st->sorted) {
         lookup_keys = st->have_right_run ? 1u : 0u;
-        lookup_key_bytes = join_key_value_retained_bytes(&st->right_run_key);
+        lookup_key_bytes = join_retained_key_bytes(&st->right_run_key);
         lookup_row_refs = st->right_run ? st->right_run->capacity : 0u;
         lookup_batch_bytes = join_batch_storage_bytes(st->right_run);
         retained = join_sorted_retained_state_bytes(st);
@@ -2728,8 +2122,8 @@ static void join_state_free(join_state *st) {
     if (st->lookup) tf_batch_free(st->lookup);
     sorted_join_close(st);
     sorted_join_clear_right_run(st);
-    join_key_value_clear(&st->prev_lookup_key);
-    join_key_value_clear(&st->prev_left_key);
+    tf_key_value_clear(&st->prev_lookup_key);
+    tf_key_value_clear(&st->prev_left_key);
     sorted_join_free_schema(st);
     free(st->lookup_out_cols);
     map_free(&st->map);
@@ -2739,12 +2133,9 @@ static void join_state_free(join_state *st) {
     free(st->spill_left_ordinals);
     free(st->spill_lookup_ordinals);
     free(st->spill_out_ordinals);
-    join_spill_close_readers(st, 0);
-    join_spill_close_readers(st, 1);
-    join_spill_close_readers(st, 2);
-    join_spill_remove_paths(&st->spill_left_run_paths, &st->spill_n_left_runs, &st->spill_cap_left_runs);
-    join_spill_remove_paths(&st->spill_lookup_run_paths, &st->spill_n_lookup_runs, &st->spill_cap_lookup_runs);
-    join_spill_remove_paths(&st->spill_out_run_paths, &st->spill_n_out_runs, &st->spill_cap_out_runs);
+    tf_spill_runs_free(&st->left_runs);
+    tf_spill_runs_free(&st->lookup_runs);
+    tf_spill_runs_free(&st->out_runs);
     for (size_t i = 0; i < st->spill_n_cols; i++) free(st->spill_schema_names ? st->spill_schema_names[i] : NULL);
     free(st->spill_schema_names);
     free(st->spill_schema_types);

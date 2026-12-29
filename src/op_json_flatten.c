@@ -1,5 +1,5 @@
 /*
- * op_json_flatten.c -- Append declared JSON path fields as columns per row.
+ * op_json_flatten.c -- json-extract and json-flatten append declared JSON path fields as columns per row.
  *
  * Config: {"column":"_line", "fields":[{"path":"/user/id", "name":"user_id", "type":"int"}]}
  * This is a bounded row-local flatten: output columns must be declared up front.
@@ -8,8 +8,6 @@
 #include "internal.h"
 #include "op_options.h"
 #include "cJSON.h"
-#include <ctype.h>
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,86 +23,28 @@ typedef struct {
     size_t              n_fields;
 } json_flatten_state;
 
-static int parse_strict_int64(const char *s, int64_t *out) {
-    if (!s) return 0;
-    errno = 0;
-    char *end = NULL;
-    long long v = strtoll(s, &end, 10);
-    if (errno != 0 || end == s) return 0;
-    while (*end && isspace((unsigned char)*end)) end++;
-    if (*end != '\0') return 0;
-    *out = (int64_t)v;
-    return 1;
-}
-
-static int parse_strict_double(const char *s, double *out) {
-    if (!s) return 0;
-    errno = 0;
-    char *end = NULL;
-    double v = strtod(s, &end);
-    if (errno != 0 || end == s) return 0;
-    while (*end && isspace((unsigned char)*end)) end++;
-    if (*end != '\0') return 0;
-    *out = v;
-    return 1;
-}
-
-static int str_eq_ci(const char *a, const char *b) {
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
-        a++; b++;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-static int parse_bool_string(const char *s, int *out) {
-    if (!s) return 0;
-    if (str_eq_ci(s, "true") || strcmp(s, "1") == 0) { *out = 1; return 1; }
-    if (str_eq_ci(s, "false") || strcmp(s, "0") == 0) { *out = 0; return 1; }
-    return 0;
-}
-
 static int set_flattened_value(tf_batch *ob, size_t row, size_t col,
                                tf_type type, const cJSON *val) {
     if (!val || cJSON_IsNull(val)) {
         return tf_batch_set_null(ob, row, col);
     }
 
-    switch (type) {
-        case TF_TYPE_STRING: {
-            if (cJSON_IsString(val)) {
-                return tf_batch_set_string(ob, row, col, val->valuestring ? val->valuestring : "");
-            }
-            char *printed = cJSON_PrintUnformatted((cJSON *)val);
-            if (!printed) return tf_batch_set_null(ob, row, col);
-            int rc = tf_batch_set_string(ob, row, col, printed);
-            free(printed);
-            return rc;
-        }
-        case TF_TYPE_INT64: {
-            int64_t out = 0;
-            if (cJSON_IsNumber(val)) return tf_batch_set_int64(ob, row, col, (int64_t)val->valuedouble);
-            if (cJSON_IsBool(val)) return tf_batch_set_int64(ob, row, col, cJSON_IsTrue(val) ? 1 : 0);
-            if (cJSON_IsString(val) && parse_strict_int64(val->valuestring, &out)) return tf_batch_set_int64(ob, row, col, out);
-            return tf_batch_set_null(ob, row, col);
-        }
-        case TF_TYPE_FLOAT64: {
-            double out = 0.0;
-            if (cJSON_IsNumber(val)) return tf_batch_set_float64(ob, row, col, val->valuedouble);
-            if (cJSON_IsBool(val)) return tf_batch_set_float64(ob, row, col, cJSON_IsTrue(val) ? 1.0 : 0.0);
-            if (cJSON_IsString(val) && parse_strict_double(val->valuestring, &out)) return tf_batch_set_float64(ob, row, col, out);
-            return tf_batch_set_null(ob, row, col);
-        }
-        case TF_TYPE_BOOL: {
-            int out = 0;
-            if (cJSON_IsBool(val)) return tf_batch_set_bool(ob, row, col, cJSON_IsTrue(val));
-            if (cJSON_IsNumber(val)) return tf_batch_set_bool(ob, row, col, val->valuedouble != 0.0);
-            if (cJSON_IsString(val) && parse_bool_string(val->valuestring, &out)) return tf_batch_set_bool(ob, row, col, out != 0);
-            return tf_batch_set_null(ob, row, col);
-        }
-        default:
-            return tf_batch_set_null(ob, row, col);
+    if (type == TF_TYPE_STRING) {
+        if (cJSON_IsString(val) || (cJSON_IsNumber(val) && val->valuestring))
+            return tf_batch_set_string(ob, row, col, val->valuestring);
+        char *printed = cJSON_PrintUnformatted(val);
+        if (!printed) return TF_ERROR;
+        int rc = tf_batch_set_string(ob, row, col, printed);
+        cJSON_free(printed);
+        return rc;
     }
+    int64_t i;
+    double d;
+    int b;
+    if (type == TF_TYPE_INT64 && tf_json_to_int64(val, &i)) return tf_batch_set_int64(ob, row, col, i);
+    if (type == TF_TYPE_FLOAT64 && tf_json_to_double(val, &d)) return tf_batch_set_float64(ob, row, col, d);
+    if (type == TF_TYPE_BOOL && tf_json_to_bool(val, &b)) return tf_batch_set_bool(ob, row, col, b);
+    return tf_batch_set_null(ob, row, col);
 }
 
 static int json_flatten_process(tf_step *self, tf_batch *in, tf_batch **out,
@@ -152,8 +92,10 @@ static int json_flatten_process(tf_step *self, tf_batch *in, tf_batch **out,
         cJSON *root = NULL;
         if (can_parse && !tf_batch_is_null(in, r, (size_t)ci)) {
             const char *json = tf_batch_get_string(in, r, (size_t)ci);
-            if (json && json[0] != '\0') root = cJSON_Parse(json);
-            if (!root && cJSON_ParseHadAllocationFailure()) goto fail;
+            if (json && *json) {
+                root = cJSON_ParseData(json, strlen(json));
+                if (!root && cJSON_ParseHadAllocationFailure()) goto fail;
+            }
         }
         if (root) {
             for (size_t i = 0; i < st->n_fields; i++) {
@@ -226,18 +168,18 @@ static int parse_field_spec(const char *spec, char **path, char **name, tf_type 
     return *path && *name;
 }
 
-static int init_field_from_json(const cJSON *item, json_flatten_field *field) {
+static int init_field_from_json(const cJSON *item, json_flatten_field *field, int extract) {
     memset(field, 0, sizeof(*field));
     if (cJSON_IsString(item)) {
         return parse_field_spec(item->valuestring, &field->path, &field->name, &field->type);
     }
     if (!cJSON_IsObject(item)) return 0;
     cJSON *path_j = cJSON_GetObjectItemCaseSensitive(item, "path");
-    cJSON *name_j = cJSON_GetObjectItemCaseSensitive(item, "name");
+    cJSON *name_j = extract ? NULL : cJSON_GetObjectItemCaseSensitive(item, "name");
     if (!cJSON_IsString(name_j)) name_j = cJSON_GetObjectItemCaseSensitive(item, "result");
     tf_type type = tf_json_field_type(item);
     if (!cJSON_IsString(path_j) || !cJSON_IsString(name_j) ||
-        path_j->valuestring[0] == '\0' || name_j->valuestring[0] == '\0' ||
+        (!extract && !path_j->valuestring[0]) || !name_j->valuestring[0] ||
         type == TF_TYPE_NULL) return 0;
     if (tf_json_path_validate(path_j->valuestring) != TF_OK) return 0;
     field->path = strdup(path_j->valuestring);
@@ -246,26 +188,27 @@ static int init_field_from_json(const cJSON *item, json_flatten_field *field) {
     return field->path && field->name;
 }
 
-tf_step *tf_json_flatten_create(const cJSON *args) {
-    if (!args) return NULL;
-    cJSON *fields_j = cJSON_GetObjectItemCaseSensitive(args, "fields");
-    if (!cJSON_IsArray(fields_j) || cJSON_GetArraySize(fields_j) <= 0) return NULL;
+/* json-extract is the single-field form, also accepting the root pointer. */
+static tf_step *create_projection(const cJSON *args, int extract) {
+    if (!cJSON_IsObject(args)) return NULL;
+    const cJSON *fields = cJSON_GetObjectItemCaseSensitive(args, "fields");
+    if (!extract && (!cJSON_IsArray(fields) || !fields->child)) return NULL;
 
     cJSON *column_j = cJSON_GetObjectItemCaseSensitive(args, "column");
     const char *column = cJSON_IsString(column_j) && column_j->valuestring[0] != '\0'
         ? column_j->valuestring : "_line";
 
-    int n_fields = cJSON_GetArraySize(fields_j);
+    int n_fields = extract ? 1 : cJSON_GetArraySize(fields);
     json_flatten_state *st = calloc(1, sizeof(json_flatten_state));
     if (!st) return NULL;
     st->column = strdup(column);
     st->fields = calloc((size_t)n_fields, sizeof(json_flatten_field));
-    st->n_fields = (size_t)n_fields;
     if (!st->column || !st->fields) { json_flatten_state_free(st); return NULL; }
+    st->n_fields = (size_t)n_fields;
 
-    for (int i = 0; i < n_fields; i++) {
-        cJSON *item = cJSON_GetArrayItem(fields_j, i);
-        if (!init_field_from_json(item, &st->fields[i])) {
+    const cJSON *item = extract ? args : fields->child;
+    for (int i = 0; i < n_fields; i++, item = item->next) {
+        if (!init_field_from_json(item, &st->fields[i], extract)) {
             json_flatten_state_free(st);
             return NULL;
         }
@@ -278,4 +221,12 @@ tf_step *tf_json_flatten_create(const cJSON *args) {
     step->destroy = json_flatten_destroy;
     step->state = st;
     return step;
+}
+
+tf_step *tf_json_extract_create(const cJSON *args) {
+    return create_projection(args, 1);
+}
+
+tf_step *tf_json_flatten_create(const cJSON *args) {
+    return create_projection(args, 0);
 }

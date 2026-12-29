@@ -13,6 +13,7 @@
 #include "codec_options.h"
 #include "date_utils.h"
 #include "cJSON.h"
+#include "utf8.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -74,8 +75,8 @@ typedef struct {
 static tf_type json_to_type(const cJSON *val) {
     if (cJSON_IsRaw(val)) return TF_TYPE_INT64;
     if (cJSON_IsNumber(val)) {
-        /* Check if integer */
         double d = val->valuedouble;
+        if (d == 0.0 && signbit(d)) return TF_TYPE_FLOAT64;
         if (d >= -9007199254740992.0 && d <= 9007199254740992.0 && d == (double)(int64_t)d)
             return TF_TYPE_INT64;
         return TF_TYPE_FLOAT64;
@@ -131,9 +132,7 @@ static int jsonl_convert_batch_column(tf_batch *batch, size_t col, tf_type new_t
                 s = ((uint8_t *)batch->columns[col])[r] ? "true" : "false";
                 break;
             case TF_TYPE_INT64:
-                snprintf(numbuf, sizeof(numbuf), "%lld",
-                         (long long)((int64_t *)batch->columns[col])[r]);
-                s = numbuf;
+                s = tf_decimal_integer(numbuf + sizeof(numbuf), tf_batch_get_int64(batch, r, col));
                 break;
             case TF_TYPE_FLOAT64:
                 if (tf_format_float64(numbuf, sizeof(numbuf),
@@ -492,19 +491,13 @@ static int jsonl_space(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-/* cJSON owns structural parsing. Check the original bytes for invalid lexemes
- * and retain the digits of integer fields beyond exact binary64 precision.
- * Top-level commas advance in member order, including duplicate keys. */
-static int jsonl_valid_lexemes(const char *text, size_t n, cJSON *obj) {
+/* cJSON parses structure and numbers. Reject strings and control bytes
+ * that cannot be represented faithfully by the table's UTF-8 C strings. */
+static int jsonl_valid_strings(const char *text, size_t n) {
     const unsigned char *s = (const unsigned char *)text;
-    cJSON *field = obj->child;
-    size_t depth = 0;
     for (size_t i = 0; i < n;) {
         unsigned char c = s[i++];
-        if (c == '[' || c == '{') depth++;
-        else if (c == ']' || c == '}') depth--;
-        else if (c == ',' && depth == 1 && field) field = field->next;
-        else if (c == '"') {
+        if (c == '"') {
             int closed = 0;
             while (i < n) {
                 c = s[i++];
@@ -526,69 +519,13 @@ static int jsonl_valid_lexemes(const char *text, size_t n, cJSON *obj) {
                         if (!value) return 0;
                     } else if (!strchr("\"\\/bfnrt", c)) return 0;
                 } else if (c >= 0x80) {
-                    unsigned value, minimum;
-                    size_t extra;
-                    if (c >= 0xc2 && c <= 0xdf) { value = c & 31; extra = 1; minimum = 0x80; }
-                    else if (c >= 0xe0 && c <= 0xef) { value = c & 15; extra = 2; minimum = 0x800; }
-                    else if (c >= 0xf0 && c <= 0xf4) { value = c & 7; extra = 3; minimum = 0x10000; }
-                    else return 0;
-                    if (n - i < extra) return 0;
-                    while (extra--) {
-                        if ((s[i] & 0xc0) != 0x80) return 0;
-                        value = (value << 6) | (s[i++] & 63);
-                    }
-                    if (value < minimum || value > 0x10ffff ||
-                        (value >= 0xd800 && value <= 0xdfff)) return 0;
+                    size_t width = tf_utf8_scalar_bytes(s + i - 1, n - i + 1);
+                    if (!width) return 0;
+                    i += width - 1;
                 }
             }
             if (!closed) return 0;
-        } else if (c == '-' || (c >= '0' && c <= '9')) {
-            i--;
-            size_t begin = i;
-            if (s[i] == '-' && ++i == n) return 0;
-            if (s[i] == '0') i++;
-            else {
-                if (s[i] < '1' || s[i] > '9') return 0;
-                do { i++; } while (i < n && s[i] >= '0' && s[i] <= '9');
-            }
-            size_t integer_end = i;
-            if (i < n && s[i] == '.') {
-                i++;
-                size_t start = i;
-                while (i < n && s[i] >= '0' && s[i] <= '9') i++;
-                if (i == start) return 0;
-            }
-            if (i < n && (s[i] == 'e' || s[i] == 'E')) {
-                i++;
-                if (i < n && (s[i] == '+' || s[i] == '-')) i++;
-                size_t start = i;
-                while (i < n && s[i] >= '0' && s[i] <= '9') i++;
-                if (i == start) return 0;
-            }
-            if (i < n && !jsonl_space(s[i]) && s[i] != ',' && s[i] != ']' && s[i] != '}')
-                return 0;
-            if (depth == 1 && integer_end == i && cJSON_IsNumber(field) &&
-                fabs(field->valuedouble) >= 9007199254740992.0) {
-                char *digits = cJSON_malloc(i - begin + 1);
-                if (!digits) return -1;
-                memcpy(digits, s + begin, i - begin);
-                digits[i - begin] = '\0';
-                errno = 0;
-                (void)strtoll(digits, NULL, 10);
-                /* Raw stores exact int64 text until the typed setter. Values
-                 * beyond int64 use the string path without rounding. */
-                field->type = errno == ERANGE ? cJSON_String : cJSON_Raw;
-                field->valuestring = digits;
-            }
         } else if (c >= 0x80 || (c < 0x20 && !jsonl_space(c))) return 0;
-    }
-    return 1;
-}
-
-static int jsonl_finite_values(const cJSON *obj) {
-    for (const cJSON *v = obj; v; v = v->next) {
-        if (cJSON_IsNumber(v) && !isfinite(v->valuedouble)) return 0;
-        if (v->child && !jsonl_finite_values(v->child)) return 0;
     }
     return 1;
 }
@@ -603,27 +540,27 @@ static int process_jsonl_line(jsonl_decoder_state *st, const char *line, size_t 
     /* Skip empty lines */
     if (len == 0) return TF_OK;
 
-    const char *end = NULL;
-    cJSON *obj = cJSON_ParseWithLengthOpts(line, len, &end, 0);
-    if (!obj && cJSON_ParseHadAllocationFailure()) {
-        return TF_ERROR;
-    }
-    while (end && end < line + len && jsonl_space((unsigned char)*end)) end++;
-    if (obj && (end != line + len || !jsonl_finite_values(obj))) {
-        cJSON_Delete(obj);
-        return handle_jsonl_malformed(st, line, len, line_no, "invalid JSON", side);
-    }
+    cJSON *obj = cJSON_ParseData(line, len);
+    if (!obj && cJSON_ParseHadAllocationFailure()) return TF_ERROR;
     if (!obj || !cJSON_IsObject(obj)) {
         const char *reason = obj ? "JSONL record is not an object" : "invalid JSON";
         cJSON_Delete(obj);
         return handle_jsonl_malformed(st, line, len, line_no, reason, side);
     }
 
-    int valid = jsonl_valid_lexemes(line, len, obj);
-    if (valid <= 0) {
+    if (!jsonl_valid_strings(line, len)) {
         cJSON_Delete(obj);
-        if (valid < 0) return TF_ERROR;
         return handle_jsonl_malformed(st, line, len, line_no, "invalid JSON", side);
+    }
+    /* Raw carries exact int64 digits until the typed setter. Values beyond
+     * int64 stay strings. Nested numbers keep their tokens in the data tree. */
+    for (cJSON *v = obj->child; v; v = v->next) {
+        if (cJSON_IsNumber(v) && fabs(v->valuedouble) >= 0x1p53
+            && !strpbrk(v->valuestring, ".eE")) {
+            errno = 0;
+            (void)strtoll(v->valuestring, NULL, 10);
+            v->type = errno == ERANGE ? cJSON_String : cJSON_Raw;
+        }
     }
     if (!st->schema_ready) {
         /* Discover schema from first object */
@@ -1048,17 +985,14 @@ static int jsonl_encode(tf_encoder *self, tf_batch *in, tf_buffer *out) {
                 case TF_TYPE_BOOL:
                     JSONL_WRITE(tf_buffer_write_str(out, tf_batch_get_bool(in, r, c) ? "true" : "false"));
                     break;
-                case TF_TYPE_INT64:
-                    snprintf(numbuf, sizeof(numbuf), "%lld",
-                             (long long)tf_batch_get_int64(in, r, c));
-                    /* JS consumers cannot represent every int64 as a Number.
-                     * Preserve wide values as decimal strings only when requested. */
-                    if (st->safe_integers &&
-                        (tf_batch_get_int64(in, r, c) > 9007199254740991LL ||
-                         tf_batch_get_int64(in, r, c) < -9007199254740991LL))
-                        JSONL_WRITE(jsonl_write_escaped_string(out, numbuf));
-                    else JSONL_WRITE(tf_buffer_write_str(out, numbuf));
+                case TF_TYPE_INT64: {
+                    int64_t value = tf_batch_get_int64(in, r, c);
+                    const char *digits = tf_decimal_integer(numbuf + sizeof(numbuf), value);
+                    if (st->safe_integers && !tf_int64_is_safe(value))
+                        JSONL_WRITE(jsonl_write_escaped_string(out, digits));
+                    else JSONL_WRITE(tf_buffer_write_str(out, digits));
                     break;
+                }
                 case TF_TYPE_FLOAT64:
                     if (!isfinite(tf_batch_get_float64(in, r, c))) {
                         tf_set_last_error("jsonl cannot encode nonfinite numbers");

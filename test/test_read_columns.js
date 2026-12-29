@@ -216,3 +216,34 @@ for (const engine of ['native', 'wasm']) {
     })
   })
 }
+
+test('collected CSV preserves integer IDs and checks optional strict decimal promotion', async () => {
+  for (const tf of [native, await createWasm()]) {
+    const ids = '9007199254740992\n9007199254740993\n'
+    const t = await tf.readColumns('id\n' + ids + '-0\n')
+    assert.deepEqual([...t.columns[0].data], [9007199254740992n, 9007199254740993n, 0n])
+    const split = 'id\n9007199254740992\n2.5\n' + '1\n'.repeat(1022) + '9007199254740993\n'
+    await assert.rejects(tf.readColumns(split, { inferBatches: true }), /unsafe integer.*row 1025/)
+    const exact = 'id\n' + '1.5\n'.repeat(1024) + '10000000000000002\n'
+    const table = await tf.readColumns(exact, { inferBatches: true })
+    assert.equal(table.columns[0].data[1024], 1e16 + 2)
+    await assert.rejects(tf.readColumns(exact, { inferBatches: true, safeIntegers: true }), /unsafe integer/)
+    for (const csv of ['id\n' + ids + '1\n'.repeat(1022) + '-0\n',
+      'id\n-0\n' + '1\n'.repeat(1023) + ids]) {
+      const col = (await tf.readColumns(csv, { inferBatches: true })).columns[0]
+      assert.deepEqual([...col.data], csv.trim().split('\n').slice(1).map(BigInt))
+      const mixed = csv.replace('-0\n', '1.5\n')
+      for (const inferBatches of [false, true]) {
+        if (mixed.startsWith('id\n1.5\n')) {
+          const decimals = await tf.readColumns(mixed, { inferBatches })
+          assert.equal(decimals.schema[0].dtype, 'float64')
+          assert.deepEqual([...decimals.columns[0].data], mixed.trim().split('\n').slice(1).map(Number))
+        } else {
+          await assert.rejects(tf.readColumns(mixed, { inferBatches }), /unsafe integer.*row 2/)
+        }
+        await assert.rejects(tf.readColumns(mixed, { inferBatches, safeIntegers: true }),
+          /unsafe integer|integer.*exact/i)
+      }
+    }
+  }
+})

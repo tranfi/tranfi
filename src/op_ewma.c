@@ -5,22 +5,12 @@
  */
 
 #include "internal.h"
+#include "op_options.h"
 #include "cJSON.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
-
-typedef enum {
-    EWMA_MISSING_ERROR,
-    EWMA_MISSING_NULL,
-    EWMA_MISSING_IGNORE,
-} ewma_missing_policy;
-
-typedef enum {
-    EWMA_TYPE_FAIL,
-    EWMA_TYPE_NULL,
-} ewma_type_policy;
 
 typedef struct {
     char   *column;
@@ -28,8 +18,8 @@ typedef struct {
     double  alpha;
     double  ewma;
     int     initialized;
-    ewma_missing_policy missing;
-    ewma_type_policy on_type_error;
+    tf_missing_policy missing;
+    tf_type_policy on_type_error;
 } ewma_state;
 
 static double ewma_get_numeric(const tf_batch *b, size_t r, int ci) {
@@ -43,62 +33,6 @@ static void ewma_set_col_error(const char *column, const char *suffix) {
     tf_set_last_error(msg);
 }
 
-static int ewma_parse_missing_policy(const cJSON *args, ewma_missing_policy *out) {
-    *out = EWMA_MISSING_ERROR;
-    const cJSON *j = cJSON_GetObjectItemCaseSensitive(args, "missing");
-    if (!j) return TF_OK;
-    if (!cJSON_IsString(j)) {
-        tf_set_last_error("ewma: missing must be error, null, or ignore");
-        return TF_ERROR;
-    }
-    if (strcmp(j->valuestring, "error") == 0) *out = EWMA_MISSING_ERROR;
-    else if (strcmp(j->valuestring, "null") == 0) *out = EWMA_MISSING_NULL;
-    else if (strcmp(j->valuestring, "ignore") == 0) *out = EWMA_MISSING_IGNORE;
-    else {
-        tf_set_last_error("ewma: missing must be error, null, or ignore");
-        return TF_ERROR;
-    }
-    return TF_OK;
-}
-
-static int ewma_parse_type_policy(const cJSON *args, ewma_type_policy *out) {
-    *out = EWMA_TYPE_FAIL;
-    const cJSON *j = cJSON_GetObjectItemCaseSensitive(args, "on_type_error");
-    if (!j) return TF_OK;
-    if (!cJSON_IsString(j)) {
-        tf_set_last_error("ewma: on_type_error must be fail or null");
-        return TF_ERROR;
-    }
-    if (strcmp(j->valuestring, "fail") == 0) *out = EWMA_TYPE_FAIL;
-    else if (strcmp(j->valuestring, "null") == 0) *out = EWMA_TYPE_NULL;
-    else {
-        tf_set_last_error("ewma: on_type_error must be fail or null");
-        return TF_ERROR;
-    }
-    return TF_OK;
-}
-
-static int ewma_passthrough(tf_batch *in, tf_batch **out) {
-    tf_batch *ob = tf_batch_create(in->n_cols, in->n_rows);
-    if (!ob) return TF_ERROR;
-    if (tf_batch_clone_schema(ob, in) != TF_OK) {
-        tf_batch_free(ob);
-        return TF_ERROR;
-    }
-    for (size_t r = 0; r < in->n_rows; r++) {
-        if (tf_batch_copy_row(ob, r, in, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-        if (tf_batch_expose_row(ob, r) != TF_OK) {
-            tf_batch_free(ob);
-            return TF_ERROR;
-        }
-    }
-    *out = ob;
-    return TF_OK;
-}
-
 static int ewma_process(tf_step *self, tf_batch *in, tf_batch **out,
                         tf_side_channels *side) {
     (void)side;
@@ -108,14 +42,14 @@ static int ewma_process(tf_step *self, tf_batch *in, tf_batch **out,
     int ci = tf_batch_col_index(in, st->column);
     int force_null = 0;
     if (ci < 0) {
-        if (st->missing == EWMA_MISSING_ERROR) {
+        if (st->missing == TF_NUM_MISSING_ERROR) {
             ewma_set_col_error(st->column, "not found");
             return TF_ERROR;
         }
-        if (st->missing == EWMA_MISSING_IGNORE) return ewma_passthrough(in, out);
+        if (st->missing == TF_NUM_MISSING_IGNORE) return tf_batch_clone(in, out);
         force_null = 1;
     } else if (!tf_type_numeric_or_null(in->col_types[ci])) {
-        if (st->on_type_error == EWMA_TYPE_FAIL) {
+        if (st->on_type_error == TF_NUM_TYPE_FAIL) {
             ewma_set_col_error(st->column, "must be numeric");
             return TF_ERROR;
         }
@@ -193,8 +127,7 @@ tf_step *tf_ewma_create(const cJSON *args) {
     st->column = tf_strdup_checked(col_j->valuestring);
     st->alpha = alpha;
     if (!st->column) { free(st); return NULL; }
-    if (ewma_parse_missing_policy(args, &st->missing) != TF_OK ||
-        ewma_parse_type_policy(args, &st->on_type_error) != TF_OK) {
+    if (tf_numeric_options(args, "ewma", &st->missing, &st->on_type_error) != TF_OK) {
         free(st->column);
         free(st);
         return NULL;

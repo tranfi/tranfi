@@ -124,12 +124,12 @@ def validate_sqrt_case(case: Any) -> None:
 def validate_recipe(name: str, recipe: Any) -> int:
     require(isinstance(recipe, dict), f"recipe {name}: object required")
     require(set(recipe) == {
-        "columns", "format", "outputDtype", "policyVersion",
+        "columns", "format", "outputDtype",
         "semanticLimits", "version",
     }, f"recipe {name}: wrong top-level keys")
     require(recipe["format"] == "tranfi.transform-recipe", f"recipe {name}: format")
     require(recipe["outputDtype"] == "float64", f"recipe {name}: output dtype")
-    require(recipe["policyVersion"] == 1 and recipe["version"] == 1,
+    require(recipe["version"] == 1,
             f"recipe {name}: version")
     require(recipe["semanticLimits"] == {
         "maxOutputColumns": 65536,
@@ -409,8 +409,8 @@ def validate_semantic_vectors(document: dict[str, Any]) -> tuple[int, int, int]:
         "infer-none-all-missing-resolves-numeric",
         "infer-third-distinct-becomes-numeric",
         "infer-two-distinct-becomes-categorical",
-        "infer-categorical-defers-unused-numeric-overflow",
-        "infer-late-numeric-surfaces-deferred-overflow",
+        "infer-categorical-preserves-extremes",
+        "infer-late-numeric-cancels-extremes",
         "infer-one-distinct-becomes-numeric",
         "infer-all-missing-becomes-numeric",
         "infer-noninteger-becomes-numeric",
@@ -423,7 +423,7 @@ def validate_semantic_vectors(document: dict[str, Any]) -> tuple[int, int, int]:
     return len(semantic_cases), len(validation_cases), len(sqrt_cases)
 
 
-def tftr(payload: bytes, *, version: int = 1, flags: int = 0,
+def tftr(payload: bytes, *, version: int = 2, flags: int = 0,
          header_length: int = 52, payload_length: int | None = None,
          digest: bytes | None = None, magic: bytes = b"TFTR") -> bytes:
     if payload_length is None:
@@ -451,8 +451,8 @@ def mutate_payload(base: dict[str, Any], mutation: str) -> bytes:
         value["recipeSha256"] = "0" * 64
     elif mutation == "step_source_mismatch_canonical_rehashed":
         value["steps"][0]["sourceId"] = "x1"
-    elif mutation == "plan_version_2_canonical_rehashed":
-        value["version"] = 2
+    elif mutation == "plan_version_1_canonical_rehashed":
+        value["version"] = 1
     else:
         raise AssertionError(f"unknown canonical mutation {mutation}")
     return canonical_bytes(value)
@@ -464,8 +464,8 @@ def mutate_tftr(base_object: dict[str, Any], base_bytes: bytes, mutation: str) -
         return base_bytes
     if mutation == "bad_magic":
         return b"XFTR" + base_bytes[4:]
-    if mutation == "envelope_version_2":
-        return tftr(payload, version=2)
+    if mutation == "envelope_version_1":
+        return tftr(payload, version=1)
     if mutation == "envelope_flags_1":
         return tftr(payload, flags=1)
     if mutation == "header_length_51":
@@ -494,7 +494,7 @@ def mutate_tftr(base_object: dict[str, Any], base_bytes: bytes, mutation: str) -
         require(altered != payload, "alternate escape mutation did not apply")
         return tftr(altered)
     if mutation == "duplicate_top_key_rehashed":
-        return tftr(payload[:-1] + b',"version":1}')
+        return tftr(payload[:-1] + b',"version":2}')
     if mutation.endswith("_canonical_rehashed"):
         return tftr(mutate_payload(base_object, mutation))
     raise AssertionError(f"unknown TFTR mutation {mutation}")
@@ -513,7 +513,6 @@ def validate_tftr_vectors(document: dict[str, Any]) -> int:
     payload_object = copy.deepcopy(base["canonicalPayload"])
     recipe_fingerprint_object = {
         "inputSchema": payload_object["inputSchema"],
-        "policyVersion": 1,
         "recipe": payload_object["recipe"],
     }
     recipe_sha = hashlib.sha256(canonical_bytes(recipe_fingerprint_object)).hexdigest()
@@ -530,7 +529,7 @@ def validate_tftr_vectors(document: dict[str, Any]) -> int:
     expected_by_mutation = {
         "none": OK,
         "bad_magic": CORRUPT_PLAN,
-        "envelope_version_2": UNSUPPORTED_VERSION,
+        "envelope_version_1": UNSUPPORTED_VERSION,
         "envelope_flags_1": UNSUPPORTED_VERSION,
         "header_length_51": CORRUPT_PLAN,
         "payload_length_max": CORRUPT_PLAN,
@@ -545,7 +544,7 @@ def validate_tftr_vectors(document: dict[str, Any]) -> int:
         "nonfinite_scale_canonical_rehashed": CORRUPT_PLAN,
         "recipe_sha_mismatch_canonical_rehashed": CORRUPT_PLAN,
         "step_source_mismatch_canonical_rehashed": CORRUPT_PLAN,
-        "plan_version_2_canonical_rehashed": UNSUPPORTED_VERSION,
+        "plan_version_1_canonical_rehashed": UNSUPPORTED_VERSION,
     }
     noncanonical_equivalents = {
         "reordered_top_level_rehashed",

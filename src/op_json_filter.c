@@ -6,8 +6,6 @@
 
 #include "internal.h"
 #include "cJSON.h"
-#include <ctype.h>
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,69 +40,6 @@ typedef struct {
     json_filter_op    op;
     json_filter_type  type;
 } json_filter_state;
-
-static int str_eq_ci(const char *a, const char *b) {
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
-        a++; b++;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-static int parse_strict_double(const char *s, double *out) {
-    if (!s) return 0;
-    errno = 0;
-    char *end = NULL;
-    double v = strtod(s, &end);
-    if (errno != 0 || end == s) return 0;
-    while (*end && isspace((unsigned char)*end)) end++;
-    if (*end != '\0') return 0;
-    *out = v;
-    return 1;
-}
-
-static int parse_strict_int64(const char *s, int64_t *out) {
-    if (!s) return 0;
-    errno = 0;
-    char *end = NULL;
-    long long v = strtoll(s, &end, 10);
-    if (errno != 0 || end == s) return 0;
-    while (*end && isspace((unsigned char)*end)) end++;
-    if (*end != '\0') return 0;
-    *out = (int64_t)v;
-    return 1;
-}
-
-static int parse_bool_string(const char *s, int *out) {
-    if (!s) return 0;
-    if (str_eq_ci(s, "true") || strcmp(s, "1") == 0) { *out = 1; return 1; }
-    if (str_eq_ci(s, "false") || strcmp(s, "0") == 0) { *out = 0; return 1; }
-    return 0;
-}
-
-static int json_value_to_double(const cJSON *val, double *out) {
-    if (!val || cJSON_IsNull(val)) return 0;
-    if (cJSON_IsNumber(val)) { *out = val->valuedouble; return 1; }
-    if (cJSON_IsBool(val)) { *out = cJSON_IsTrue(val) ? 1.0 : 0.0; return 1; }
-    if (cJSON_IsString(val)) return parse_strict_double(val->valuestring, out);
-    return 0;
-}
-
-static int json_value_to_int64(const cJSON *val, int64_t *out) {
-    if (!val || cJSON_IsNull(val)) return 0;
-    if (cJSON_IsNumber(val)) { *out = (int64_t)val->valuedouble; return 1; }
-    if (cJSON_IsBool(val)) { *out = cJSON_IsTrue(val) ? 1 : 0; return 1; }
-    if (cJSON_IsString(val)) return parse_strict_int64(val->valuestring, out);
-    return 0;
-}
-
-static int json_value_to_bool(const cJSON *val, int *out) {
-    if (!val || cJSON_IsNull(val)) return 0;
-    if (cJSON_IsBool(val)) { *out = cJSON_IsTrue(val) ? 1 : 0; return 1; }
-    if (cJSON_IsNumber(val)) { *out = val->valuedouble != 0.0; return 1; }
-    if (cJSON_IsString(val)) return parse_bool_string(val->valuestring, out);
-    return 0;
-}
 
 static const char *json_value_to_string(const cJSON *val, char **owned) {
     *owned = NULL;
@@ -181,20 +116,21 @@ static int eval_filter(const json_filter_state *st, const cJSON *val) {
     }
 
     if (!st->value) return 0;
+    const cJSON rhs = { .type = cJSON_String, .valuestring = st->value };
 
     if (st->type == JSON_FILTER_TYPE_INT) {
         int64_t a = 0, b = 0;
-        if (!json_value_to_int64(val, &a) || !parse_strict_int64(st->value, &b)) return 0;
-        return compare_numeric((double)a, (double)b, st->op);
+        if (!tf_json_to_int64(val, &a) || !tf_json_to_int64(&rhs, &b)) return 0;
+        return compare_numeric((a > b) - (a < b), 0, st->op);
     }
     if (st->type == JSON_FILTER_TYPE_FLOAT) {
         double a = 0.0, b = 0.0;
-        if (!json_value_to_double(val, &a) || !parse_strict_double(st->value, &b)) return 0;
+        if (!tf_json_to_double(val, &a) || !tf_json_to_double(&rhs, &b)) return 0;
         return compare_numeric(a, b, st->op);
     }
     if (st->type == JSON_FILTER_TYPE_BOOL) {
         int a = 0, b = 0;
-        if (!json_value_to_bool(val, &a) || !parse_bool_string(st->value, &b)) return 0;
+        if (!tf_json_to_bool(val, &a) || !tf_json_to_bool(&rhs, &b)) return 0;
         return compare_bool(a, b, st->op);
     }
     if (st->type == JSON_FILTER_TYPE_STRING) {
@@ -205,21 +141,40 @@ static int eval_filter(const json_filter_state *st, const cJSON *val) {
         return ok;
     }
 
+    /* Auto comparisons of plain integers can also exceed int64. Compare
+     * canonical magnitudes, leaving decimal and exponent forms to float. */
+    if (cJSON_IsNumber(val) && val->valuestring && !strpbrk(val->valuestring, ".eE")
+        && st->op >= JSON_FILTER_EQ && st->op <= JSON_FILTER_LE) {
+        const char *a = val->valuestring, *b = st->value;
+        int na = *a == '-';
+        int nb = *b == '-';
+        a += na;
+        if (nb || *b == '+') ++b;
+        if (*b && b[strspn(b, "0123456789")] == 0) {
+            while (*b == '0' && b[1]) ++b;
+            na &= *a != '0';
+            nb &= *b != '0';
+            size_t la = strlen(a), lb = strlen(b);
+            int cmp = la == lb ? strcmp(a, b) : (la > lb ? 1 : -1);
+            return compare_numeric(na != nb ? nb - na : (na ? -(double)cmp : cmp), 0, st->op);
+        }
+    }
+
     if (st->op == JSON_FILTER_GT || st->op == JSON_FILTER_GE ||
         st->op == JSON_FILTER_LT || st->op == JSON_FILTER_LE) {
         double a = 0.0, b = 0.0;
-        if (!json_value_to_double(val, &a) || !parse_strict_double(st->value, &b)) return 0;
+        if (!tf_json_to_double(val, &a) || !tf_json_to_double(&rhs, &b)) return 0;
         return compare_numeric(a, b, st->op);
     }
 
     if (cJSON_IsBool(val)) {
         int a = 0, b = 0;
-        if (json_value_to_bool(val, &a) && parse_bool_string(st->value, &b))
+        if (tf_json_to_bool(val, &a) && tf_json_to_bool(&rhs, &b))
             return compare_bool(a, b, st->op);
     }
     if (cJSON_IsNumber(val)) {
         double b = 0.0;
-        if (parse_strict_double(st->value, &b)) return compare_numeric(val->valuedouble, b, st->op);
+        if (tf_json_to_double(&rhs, &b)) return compare_numeric(val->valuedouble, b, st->op);
     }
 
     char *owned = NULL;
@@ -252,7 +207,7 @@ static int json_filter_process(tf_step *self, tf_batch *in, tf_batch **out,
         if (can_parse && !tf_batch_is_null(in, r, (size_t)ci)) {
             const char *json = tf_batch_get_string(in, r, (size_t)ci);
             if (json && json[0] != '\0') {
-                root = cJSON_Parse(json);
+                root = cJSON_ParseData(json, strlen(json));
                 if (root) val = tf_json_path_resolve(root, st->path);
                 else if (cJSON_ParseHadAllocationFailure()) {
                     tf_batch_free(ob);

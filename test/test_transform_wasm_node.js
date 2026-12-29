@@ -128,10 +128,51 @@ function testObjectRecipePreflight(tf) {
   }), error => error.code === 104)
 }
 
+function precisePlan(backend, values) {
+  const spec = vectors.recipes.numeric_mean_standard
+  const recipe = backend.TransformRecipe.fromJSON(spec)
+  const analyzer = recipe.analyzer(schema64)
+  let plan
+  try {
+    for (const value of values) analyzer.push(table([value]))
+    plan = analyzer.finalize()
+    assert.equal(plan.recipeSha256(), recipe.sha256(schema64))
+    return Buffer.from(plan.toBytes())
+  } finally {
+    closeAll(recipe, analyzer, plan)
+  }
+}
+
 async function main() {
   const wasm = await createTranfi()
   assert.deepEqual(require("./fixed_transform").check(wasm), require("./fixed_transform").check(native))
   assert.deepEqual(require('./robust_transform').check(wasm), require('./robust_transform').check(native))
+  for (const values of [[1e16, 1, -1e16, NaN], [0, 1, 2, 3, 4].map(i => 2 ** 52 + i),
+    [-1e308, 0, 1e308], [-1e-280, 0, 1e-280]]) {
+    const bytes = precisePlan(wasm, values)
+    assert.deepEqual(bytes, precisePlan(native, values))
+    const loaded = wasm.TransformPlan.fromBytes(bytes)
+    try {
+      assert.deepEqual(Buffer.from(loaded.toBytes()), bytes)
+    } finally {
+      loaded.close()
+    }
+  }
+  for (const values of [[1e16, 1e16 + 2], [0, Number.MIN_VALUE], [-1e16, -1e16 + 2]]) {
+    const bytes = precisePlan(wasm, values)
+    assert.deepEqual(bytes, precisePlan(native, values))
+    for (const backend of [native, wasm]) {
+      const plan = backend.TransformPlan.fromBytes(bytes)
+      const apply = plan.apply(schema64)
+      try {
+        assert.deepEqual([...apply.run(table(values)).data], [-1, 1])
+        assert.deepEqual([...apply.runCSR(table(values)).data], [-1, 1])
+        assert.deepEqual(Buffer.from(plan.toBytes()), bytes)
+      } finally {
+        closeAll(plan, apply)
+      }
+    }
+  }
   testObjectRecipePreflight(wasm)
   function assertAllocationFailureClean(failAt, action) {
     const raw = wasm._wasm
@@ -318,7 +359,7 @@ async function main() {
       if (item.recipe === 'numeric_none_none' && inputDtype === 'float64') {
         assert.equal(
           plan.recipeSha256(),
-          '12d0bfe06b5ceb8cdd63e857eff568b2ed0fbde4f1153490656b21558c621fda'
+          '36ac3b895d115e555f2be125976788d4e2a3325b644cc4024b3beb0558d22cb9'
         )
       }
       if (item.expectedPlan.outputIds) {
@@ -375,39 +416,6 @@ async function main() {
         `${item.id}: independently fitted native/WASM TFTR bytes`
       )
       closeAll(nativeRecipe, nativeAnalyzer, nativePlan)
-    }
-  }
-
-  {
-    const item = vectors.semanticCases.find((entry) =>
-      entry.id === 'infer-late-numeric-surfaces-deferred-overflow'
-    )
-    const values = item.analyze.rows.map((row) => doubleFromBits(row[0]))
-    for (const split of item.analyze.chunkSplits) {
-      const recipe = wasm.TransformRecipe.fromJSON(vectors.recipes[item.recipe])
-      const analyzer = recipe.analyzer(schema64)
-      let offset = 0
-      for (let index = 0; index < split.length; ++index) {
-        const count = split[index]
-        const input = table(values.slice(offset, offset + count))
-        offset += count
-        if (index + 1 === split.length) {
-          assert.throws(
-            () => analyzer.push(input),
-            (error) => error instanceof native.TranfiTransformError
-              && error.code === item.expectedError.code
-          )
-          assert.throws(
-            () => analyzer.push(input),
-            (error) => error instanceof native.TranfiTransformError
-              && error.code === 112
-          )
-        } else {
-          analyzer.push(input)
-        }
-      }
-      assert.equal(offset, values.length)
-      closeAll(recipe, analyzer)
     }
   }
 
@@ -798,7 +806,7 @@ async function main() {
       vectors.recipes.numeric_median_none
     )
     const analyzer = recipe.analyzer(schema64, {
-      limits: { maxAllocationsPerSession: 9 }
+      limits: { maxAllocationsPerSession: 8 }
     })
     assert.throws(
       () => analyzer.push(table([1])),

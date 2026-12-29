@@ -3,6 +3,7 @@
 from array import array
 import ctypes
 import importlib
+from fractions import Fraction
 from itertools import permutations
 import json
 import math
@@ -213,8 +214,8 @@ def test_semantic_vectors_chunk_plan_and_apply_parity(case):
                     if (case['recipe'] == 'numeric_none_none' and
                             input_dtype == 'float64'):
                         assert plan.recipe_sha256() == (
-                            '12d0bfe06b5ceb8cdd63e857eff568b2e'
-                            'd0fbde4f1153490656b21558c621fda')
+                            '36ac3b895d115e555f2be125976788d4'
+                            'e2a3325b644cc4024b3beb0558d22cb9')
                     with tranfi.TransformPlan.from_bytes(blob) as imported:
                         assert imported.recipe_sha256() == plan.recipe_sha256()
                     if case['expectedPlan'].get('outputIds'):
@@ -255,31 +256,16 @@ def test_semantic_vectors_chunk_plan_and_apply_parity(case):
         assert loaded.to_bytes() == reference_blob
 
 
-def test_inference_deferred_numeric_domain_error_is_terminal():
-    case = next(
-        item for item in VECTORS['semanticCases']
-        if item['id'] == 'infer-late-numeric-surfaces-deferred-overflow')
-    values = [double_from_bits(row[0]) for row in case['analyze']['rows']]
-    for split in case['analyze']['chunkSplits']:
-        with tranfi.TransformRecipe.from_json(
-                recipe_text(case['recipe'])) as recipe:
-            with recipe.analyzer(SCHEMA64) as analyzer:
-                offset = 0
-                for index, count in enumerate(split):
-                    input_table = make_table(values[offset:offset + count])
-                    offset += count
-                    if index + 1 == len(split):
-                        with pytest.raises(
-                                tranfi.TranfiTransformError) as caught:
-                            analyzer.push(input_table)
-                        assert caught.value.code == case['expectedError']['code']
-                        with pytest.raises(
-                                tranfi.TranfiTransformError) as terminal:
-                            analyzer.push(input_table)
-                        assert terminal.value.code == 112
-                    else:
-                        analyzer.push(input_table)
-                assert offset == len(values)
+def test_invalid_input_after_inference_is_terminal():
+    with tranfi.TransformRecipe.from_json(recipe_text('infer_two_categories')) as recipe:
+        with recipe.analyzer(SCHEMA64) as analyzer:
+            analyzer.push(make_table([sys.float_info.max, -sys.float_info.max]))
+            with pytest.raises(tranfi.TranfiTransformError) as caught:
+                analyzer.push(make_table([math.inf]))
+            assert caught.value.code == 107
+            with pytest.raises(tranfi.TranfiTransformError) as terminal:
+                analyzer.push(make_table([1.]))
+            assert terminal.value.code == 112
 
 
 def test_empty_analysis_preserves_insufficient_data_code():
@@ -577,7 +563,7 @@ def test_median_errors_and_retained_state_limits():
                 analyzer.finalize()
             assert caught.value.code == case['expectedError']['code']
 
-        limits = tranfi.TransformLimits(max_allocations_per_session=9)
+        limits = tranfi.TransformLimits(max_allocations_per_session=8)
         with recipe.analyzer(SCHEMA64, limits=limits) as analyzer:
             with pytest.raises(tranfi.TranfiTransformError) as caught:
                 analyzer.push(make_table([1.0]))
@@ -1366,6 +1352,155 @@ def test_recipe_fingerprint_before_fit():
                 assert fingerprint == plan.recipe_sha256()
         with pytest.raises(tranfi.TranfiTransformError):
             recipe.sha256(schema, limits=tranfi.TransformLimits(max_allocations_per_session=9))
+
+
+def standard_reference(values, ddof=0, probe=None):
+    # Subtract with rational arithmetic before rounding. NumPy's ordinary
+    # float64 mean also rounds away the midpoint of adjacent large values.
+    from decimal import Decimal, localcontext
+
+    observed = [Fraction(x) for x in values if not math.isnan(x)]
+    fill = Fraction(float(sum(observed) / len(observed)))
+    logical = [fill if math.isnan(x) else Fraction(x) for x in values]
+    center = sum(logical) / len(logical)
+    offsets = [x - center for x in logical]
+    variance = sum(x*x for x in offsets) / (len(logical) - ddof)
+    if probe is not None:
+        offsets = [(fill if math.isnan(x) else Fraction(x)) - center for x in probe]
+    if not variance:
+        return list(map(float, offsets))
+    with localcontext() as ctx:
+        ctx.prec = 100
+        scale = (Decimal(variance.numerator) / Decimal(variance.denominator)).sqrt()
+        return [float(Decimal(x.numerator) / Decimal(x.denominator) / scale)
+                for x in offsets]
+
+
+def check_standard_output(plan, values, ddof, probe=None):
+    expected = standard_reference(values, ddof, probe)
+    with plan.apply(SCHEMA64) as apply:
+        data = make_table(values if probe is None else probe)
+        dense = list(apply.run(data).data)
+        assert dense == pytest.approx(expected, rel=2e-14, abs=0)
+        csr = apply.run_csr(data)
+        assert [csr.data[start] if start != end else 0.
+                for start, end in zip(csr.indptr, csr.indptr[1:])] == dense
+
+
+@pytest.mark.parametrize('ddof', [0, 1])
+@pytest.mark.parametrize('start', [1e16, -1e16, 2.**900, -2.**-960, 0., 1e-310])
+def test_standard_adjacent_values(start, ddof):
+    config = json.loads(recipe_text('numeric_mean_standard'))
+    config['columns'][0]['numeric']['normalize']['ddof'] = ddof
+    other = math.nextafter(start, math.inf)
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        for values in ([start, other], [other, start], [start, other, math.nan]):
+            blobs = []
+            for chunk in (1, len(values)):
+                with recipe.analyzer(SCHEMA64) as analyzer:
+                    for i in range(0, len(values), chunk):
+                        analyzer.push(make_table(values[i:i+chunk]))
+                    with analyzer.finalize() as plan:
+                        check_standard_output(plan, values, ddof)
+                        blobs.append(plan.to_bytes())
+            assert blobs[0] == blobs[1]
+            with tranfi.TransformPlan.from_bytes(blobs[0]) as plan:
+                assert plan.to_bytes() == blobs[0]
+                check_standard_output(plan, values, ddof)
+
+
+@pytest.mark.parametrize('ddof', [0, 1])
+def test_standard_train_and_holdout(ddof):
+    config = json.loads(recipe_text('numeric_mean_standard'))
+    config['columns'][0]['numeric']['normalize']['ddof'] = ddof
+    cases = [[-sys.float_info.max, sys.float_info.max], [1e16, 1e16+2]]
+    for power in (-1074, -1022, -980, -520, 0, 53, 900, 1022):
+        x = math.ldexp(1., power)
+        cases.append([x + k * math.ulp(x) for k in (3, -7, 0, 1, 0, 6)] + [math.nan])
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        for values in cases:
+            with recipe.analyzer(SCHEMA64) as analyzer:
+                analyzer.push(make_table(values))
+                with analyzer.finalize() as plan:
+                    blob = plan.to_bytes()
+            with tranfi.TransformPlan.from_bytes(blob) as plan:
+                check_standard_output(plan, values, ddof)
+                probe = [math.nan, math.nextafter(values[0], 0.)]
+                check_standard_output(plan, values, ddof, probe)
+
+
+def test_standard_validates_center_state():
+    import hashlib
+    config = json.loads(recipe_text('numeric_mean_standard'))
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        with recipe.analyzer(SCHEMA64) as analyzer:
+            analyzer.push(make_table([1e16, 1e16+2]))
+            with analyzer.finalize() as plan:
+                blob = plan.to_bytes()
+    assert int.from_bytes(blob[4:6], 'little') == 2
+    with pytest.raises(tranfi.TranfiTransformError) as error:
+        tranfi.TransformPlan.from_bytes(blob[:4] + b'\x01\x00' + blob[6:])
+    assert error.value.code == 105
+    for key, invalid in [('locationResidual', None), ('locationResidual', {'t': 'f64', 'v': double_bits(4)}),
+                         ('scaleExponent', -2000), ('scaleExponent', 1.5)]:
+        obj = json.loads(blob[52:])
+        step = obj['steps'][0]
+        norm = step['numeric']['normalize']
+        assert norm['locationResidual']['v'] == double_bits(1)
+        if invalid is None:
+            del norm[key]
+        else:
+            norm[key] = invalid
+        payload = json.dumps(obj, sort_keys=True, separators=(',', ':')).encode()
+        corrupt = blob[:12] + struct.pack('<Q', len(payload)) + hashlib.sha256(payload).digest() + payload
+        with pytest.raises(tranfi.TranfiTransformError) as error:
+            tranfi.TransformPlan.from_bytes(corrupt)
+        assert error.value.code == 106
+
+
+def test_standard_extreme_apply():
+    config = json.loads(recipe_text('numeric_mean_standard'))
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        with recipe.analyzer(SCHEMA64) as analyzer:
+            analyzer.push(make_table([-1.5e308, -5e307]))
+            with analyzer.finalize() as plan:
+                with plan.apply(SCHEMA64) as apply:
+                    probe = make_table([1e308])
+                    assert list(apply.run(probe).data) == pytest.approx([4.])
+                    assert list(apply.run_csr(probe).data) == pytest.approx([4.])
+
+
+@pytest.mark.parametrize('values,mean,scale', [
+    ([1e16, 1e16+2, math.nan], 1e16, math.sqrt(8/9)),
+    ([1e16, 1., -1e16, math.nan], 1/3, math.sqrt(5e31)),
+    ([2**52+i for i in range(5)], 2**52+2, math.sqrt(2)),
+    ([-1e308, 0., 1e308], 0., math.sqrt(2/3)*1e308),
+    ([-1e-280, 0., 1e-280], 0., math.sqrt(2/3)*1e-280),
+])
+def test_standard_coefficients_and_outputs(values, mean, scale):
+    config = json.loads(recipe_text('numeric_mean_standard'))
+    with tranfi.TransformRecipe.from_json(json.dumps(config)) as recipe:
+        fingerprint = recipe.sha256(SCHEMA64)
+        blobs = []
+        for batch in (1, len(values)):
+            with recipe.analyzer(SCHEMA64) as analyzer:
+                for i in range(0, len(values), batch):
+                    analyzer.push(make_table(values[i:i+batch]))
+                with analyzer.finalize() as plan:
+                    blobs.append(plan.to_bytes())
+        assert blobs[0] == blobs[1]
+    with tranfi.TransformPlan.from_bytes(blobs[0]) as plan:
+        assert plan.to_bytes() == blobs[0]
+        assert plan.recipe_sha256() == fingerprint
+        payload = json.loads(blobs[0][52:])
+        assert payload['recipe'] == config
+        state = payload['steps'][0]['numeric']
+        assert double_from_bits(state['impute']['value']['v']) == mean
+        assert double_from_bits(state['normalize']['location']['v']) == mean
+        assert double_from_bits(state['normalize']['scale']['v']) == \
+            pytest.approx(scale, rel=1e-14, abs=0)
+        check_standard_output(plan, values, 0)
+        check_standard_output(plan, values, 0, [math.nan])
 
 
 def test_robust_constant_zero_keeps_canonical_scale():

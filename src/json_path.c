@@ -9,6 +9,7 @@
 #include "internal.h"
 #include "cJSON.h"
 #include <ctype.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -207,4 +208,75 @@ const cJSON *tf_json_path_resolve(const cJSON *root, const char *path) {
     if (!path) return NULL;
     if (path[0] == '\0' || path[0] == '/') return resolve_json_pointer(root, path);
     return resolve_simple_path(root, path);
+}
+
+/* Shared coercions for extracting, flattening and filtering selected values.
+ * Integer tokens must reach int64 without passing through binary64. */
+static int str_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int parse_strict_double(const char *s, double *out) {
+    if (!s) return 0;
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (errno != 0 || end == s) return 0;
+    while (*end && isspace((unsigned char)*end)) end++;
+    if (*end != '\0') return 0;
+    *out = v;
+    return 1;
+}
+
+static int parse_strict_int64(const char *s, int64_t *out) {
+    if (!s) return 0;
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (errno != 0 || end == s) return 0;
+    while (*end && isspace((unsigned char)*end)) end++;
+    if (*end != '\0') return 0;
+    *out = (int64_t)v;
+    return 1;
+}
+
+static int parse_bool_string(const char *s, int *out) {
+    if (!s) return 0;
+    if (str_eq_ci(s, "true") || strcmp(s, "1") == 0) { *out = 1; return 1; }
+    if (str_eq_ci(s, "false") || strcmp(s, "0") == 0) { *out = 0; return 1; }
+    return 0;
+}
+
+int tf_json_to_double(const cJSON *val, double *out) {
+    if (!val || cJSON_IsNull(val)) return 0;
+    if (cJSON_IsNumber(val)) { *out = val->valuedouble; return 1; }
+    if (cJSON_IsBool(val)) { *out = cJSON_IsTrue(val) ? 1.0 : 0.0; return 1; }
+    if (cJSON_IsString(val)) return parse_strict_double(val->valuestring, out);
+    return 0;
+}
+
+int tf_json_to_int64(const cJSON *val, int64_t *out) {
+    if (!val || cJSON_IsNull(val)) return 0;
+    if (cJSON_IsNumber(val)) {
+        if (val->valuestring && !strpbrk(val->valuestring, ".eE"))
+            return parse_strict_int64(val->valuestring, out);
+        if (!(val->valuedouble >= -0x1p63 && val->valuedouble < 0x1p63)) return 0;
+        *out = (int64_t)val->valuedouble;
+        return 1;
+    }
+    if (cJSON_IsBool(val)) { *out = cJSON_IsTrue(val) ? 1 : 0; return 1; }
+    if (cJSON_IsString(val)) return parse_strict_int64(val->valuestring, out);
+    return 0;
+}
+
+int tf_json_to_bool(const cJSON *val, int *out) {
+    if (!val || cJSON_IsNull(val)) return 0;
+    if (cJSON_IsBool(val)) { *out = cJSON_IsTrue(val) ? 1 : 0; return 1; }
+    if (cJSON_IsNumber(val)) { *out = val->valuedouble != 0.0; return 1; }
+    if (cJSON_IsString(val)) return parse_bool_string(val->valuestring, out);
+    return 0;
 }

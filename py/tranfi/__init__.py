@@ -24,7 +24,7 @@ from .transform import (CSRResult, DenseResult, TranfiTransformError, TransformA
                         TransformPlan, TransformRecipe, safe_transform_limits)
 from . import _ffi
 
-__version__ = '0.2.6'
+__version__ = '0.3.0'
 
 
 def recipes():
@@ -53,7 +53,7 @@ class codec:
             skip_empty_rows=False, skip_repeated_header=False, skip=0, n_max=None, max_rows=None, audit=False, audit_limit=None,
             audit_include_row=None, audit_columns=None, audit_redact=None,
             audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None,
-            infer=True, type_errors='null', infer_batches=False, safe_integers=False):
+            infer=True, type_errors='error', infer_batches=False, safe_integers=False, string_columns=None):
         """CSV codec. Use encode=True for encoding (output), False for decoding (input)."""
         args = {}
         if delimiter != ',':
@@ -67,11 +67,13 @@ class codec:
         if not encode:
             if not infer:
                 args['infer'] = False
+            if string_columns is not None:
+                args['string_columns'] = string_columns
             if infer_batches:
                 args['infer_batches'] = True
             if safe_integers:
                 args['safe_integers'] = True
-            if type_errors != 'null':
+            if type_errors != 'error':
                 args['type_errors'] = type_errors
             if mode is not None:
                 args['mode'] = mode
@@ -127,7 +129,7 @@ class codec:
                    skip_empty_rows=False, skip_repeated_header=False, skip=0, n_max=None, max_rows=None, audit=False, audit_limit=None,
                    audit_include_row=None, audit_columns=None, audit_redact=None,
                    audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None,
-                   infer=True, type_errors='null', infer_batches=False, safe_integers=False):
+                   infer=True, type_errors='error', infer_batches=False, safe_integers=False, string_columns=None):
         """CSV decoder."""
         return codec.csv(delimiter=delimiter, header=header, batch_size=batch_size,
                          encode=False, nulls=nulls, quoted_nulls=quoted_nulls,
@@ -140,7 +142,7 @@ class codec:
                          audit_redact=audit_redact, audit_hash_columns=audit_hash_columns,
                          audit_max_bytes=audit_max_bytes, audit_max_cell_bytes=audit_max_cell_bytes,
                          infer=infer, type_errors=type_errors, infer_batches=infer_batches,
-                         safe_integers=safe_integers)
+                         safe_integers=safe_integers, string_columns=string_columns)
 
     @staticmethod
     def csv_encode(delimiter=','):
@@ -319,19 +321,23 @@ class ops:
         return {'op': 'across', 'args': args}
 
     @staticmethod
-    def stats(stats_list=None):
+    def stats(stats_list=None, *, exact_limit=None):
         """Compute column statistics. Example: tf.ops.stats(['count', 'avg', 'min', 'max'])"""
         args = {}
         if stats_list is not None:
             args['stats'] = stats_list
+        if exact_limit is not None:
+            args['exact_limit'] = exact_limit
         return {'op': 'stats', 'args': args}
 
     @staticmethod
-    def scan(stats_list=None):
+    def scan(stats_list=None, *, exact_limit=None):
         """Stream a bounded per-column profile. Example: tf.ops.scan()"""
         args = {}
         if stats_list is not None:
             args['stats'] = stats_list
+        if exact_limit is not None:
+            args['exact_limit'] = exact_limit
         return {'op': 'scan', 'args': args}
 
     @staticmethod

@@ -333,6 +333,7 @@ typedef struct
     size_t poll_bytes;
     size_t poll_iterations;
     cJSON_bool poll_failed;
+    cJSON_bool data_numbers;
 } parse_buffer;
 
 static cJSON_bool parse_poll_progress(
@@ -517,8 +518,27 @@ loop_end:
     item->type = cJSON_Number;
 
     input_buffer->offset += (size_t)(after_end - number_c_string);
-    /* free the temporary buffer */
-    input_buffer->hooks.deallocate(number_c_string);
+    if (input_buffer->data_numbers)
+    {
+        /* Data trees are read-only. Reuse the token already allocated for
+         * strtod so printing nested numbers needs no binary64 round trip.
+         * strtod also accepts leading zeroes, .1, 1. and 1.e2. JSON does not. */
+        const unsigned char *digits = number_c_string + (number_c_string[0] == '-');
+        char *dot = has_decimal_point ? strchr((char *)number_c_string, decimal_point) : NULL;
+        if (*after_end || !isfinite(number) || *digits == decimal_point ||
+            (digits[0] == '0' && digits[1] >= '0' && digits[1] <= '9') ||
+            (dot && (dot[1] < '0' || dot[1] > '9')))
+        {
+            input_buffer->hooks.deallocate(number_c_string);
+            return false;
+        }
+        if (dot) *dot = '.';
+        item->valuestring = (char *)number_c_string;
+    }
+    else
+    {
+        input_buffer->hooks.deallocate(number_c_string);
+    }
     return true;
 }
 
@@ -723,7 +743,7 @@ static cJSON_bool print_number(const cJSON * const item, printbuffer * const out
     {
         length = sprintf((char*)number_buffer, "null");
     }
-    else if(d == (double)item->valueint)
+    else if(d == (double)item->valueint && !(d == 0 && signbit(d)))
     {
         length = sprintf((char*)number_buffer, "%d", item->valueint);
     }
@@ -733,7 +753,7 @@ static cJSON_bool print_number(const cJSON * const item, printbuffer * const out
         length = sprintf((char*)number_buffer, "%1.15g", d);
 
         /* Check whether the original double can be recovered */
-        if ((sscanf((char*)number_buffer, "%lg", &test) != 1) || !compare_double((double)test, d))
+        if ((sscanf((char*)number_buffer, "%lg", &test) != 1) || test != d)
         {
             /* If not, print with 17 decimal places of precision */
             length = sprintf((char*)number_buffer, "%1.17g", d);
@@ -1283,7 +1303,7 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseWithOpts(const char *value, const char **return
 static cJSON *cJSON_ParseWithLengthOptsInternal(
     const char *value, size_t buffer_length, const char **return_parse_end,
     cJSON_bool require_null_terminated, cJSON_ParsePollFn poll,
-    void *poll_user_data, size_t byte_interval, size_t iteration_interval)
+    void *poll_user_data, size_t byte_interval, size_t iteration_interval, cJSON_bool data_numbers)
 {
     parse_buffer buffer = { 0 };
     cJSON *item = NULL;
@@ -1304,6 +1324,7 @@ static cJSON *cJSON_ParseWithLengthOptsInternal(
     buffer.offset = 0;
     buffer.hooks = global_hooks;
     buffer.poll = poll;
+    buffer.data_numbers = data_numbers;
     buffer.poll_user_data = poll_user_data;
     buffer.poll_byte_interval = byte_interval == 0 ? SIZE_MAX : byte_interval;
     buffer.poll_iteration_interval = iteration_interval == 0
@@ -1387,7 +1408,23 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseWithLengthOpts(const char *value, size_t buffer
 {
     return cJSON_ParseWithLengthOptsInternal(
         value, buffer_length, return_parse_end, require_null_terminated,
-        NULL, NULL, 0, 0);
+        NULL, NULL, 0, 0, false);
+}
+
+CJSON_PUBLIC(cJSON *) cJSON_ParseData(const char *text, size_t length)
+{
+    const char *end = NULL;
+    cJSON *item = cJSON_ParseWithLengthOptsInternal(
+        text, length, &end, false, NULL, NULL, 0, 0, true);
+    if (!item) return NULL;
+    while (end < text + length && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n'))
+        ++end;
+    if (end != text + length)
+    {
+        cJSON_Delete(item);
+        return NULL;
+    }
+    return item;
 }
 
 CJSON_PUBLIC(cJSON *) cJSON_ParseWithLengthOptsAndPoll(
@@ -1397,7 +1434,7 @@ CJSON_PUBLIC(cJSON *) cJSON_ParseWithLengthOptsAndPoll(
 {
     return cJSON_ParseWithLengthOptsInternal(
         value, buffer_length, return_parse_end, require_null_terminated,
-        poll, poll_user_data, byte_interval, iteration_interval);
+        poll, poll_user_data, byte_interval, iteration_interval, false);
 }
 
 /* Default options for cJSON_Parse */
@@ -1641,7 +1678,8 @@ static cJSON_bool print_value(const cJSON * const item, printbuffer * const outp
             return true;
 
         case cJSON_Number:
-            return print_number(item, output_buffer);
+            if (!item->valuestring) return print_number(item, output_buffer);
+            /* fall through */
 
         case cJSON_Raw:
         {

@@ -233,7 +233,7 @@ static void test_prepared_transform_raw_wasm_abi(void) {
         "\"impute\":{\"allMissing\":\"zero\",\"constant\":null,\"op\":\"mean\"},"
         "\"normalize\":{\"ddof\":0,\"op\":\"standard\"}},\"sourceId\":\"x0\"}],"
         "\"format\":\"tranfi.transform-recipe\",\"outputDtype\":\"float64\","
-        "\"policyVersion\":1,\"semanticLimits\":{\"maxOutputColumns\":65536,"
+        "\"semanticLimits\":{\"maxOutputColumns\":65536,"
         "\"maxOutputElementsPerApply\":134217728},\"version\":1}";
     raw_heap heap = {0};
     tf_transform_limits_v1 safe;
@@ -699,7 +699,7 @@ static void test_prepared_transform_raw_wasm_onehot(void) {
         "\"maxCategories\":null,\"op\":\"declared\",\"rule\":null,"
         "\"value\":\"categorical\"},\"numeric\":null,\"sourceId\":\"x0\"}],"
         "\"format\":\"tranfi.transform-recipe\",\"outputDtype\":\"float64\","
-        "\"policyVersion\":1,\"semanticLimits\":{\"maxOutputColumns\":64,"
+        "\"semanticLimits\":{\"maxOutputColumns\":64,"
         "\"maxOutputElementsPerApply\":1024},\"version\":1}";
     const float analyze_values[] = {
         -0x1p-149f, -0.0f, 0.0f, 0x1p-149f, 0x1p-149f
@@ -895,7 +895,7 @@ static void test_prepared_transform_raw_wasm_inference(void) {
         "\"constant\":null,\"op\":\"mean\"},\"normalize\":{\"ddof\":null,"
         "\"op\":\"none\"}},\"sourceId\":\"x0\"}],\"format\":"
         "\"tranfi.transform-recipe\",\"outputDtype\":\"float64\","
-        "\"policyVersion\":1,\"semanticLimits\":{\"maxOutputColumns\":64,"
+        "\"semanticLimits\":{\"maxOutputColumns\":64,"
         "\"maxOutputElementsPerApply\":1024},\"version\":1}";
     const double analyze_values[] = {0.0, 1.0, 2.0};
     const double apply_values[] = {NAN, 3.0};

@@ -291,7 +291,7 @@ function testSharedSemanticVectors() {
       if (item.recipe === 'numeric_none_none' && inputDtype === 'float64') {
         assert.equal(
           plan.recipeSha256(),
-          '12d0bfe06b5ceb8cdd63e857eff568b2ed0fbde4f1153490656b21558c621fda'
+          '36ac3b895d115e555f2be125976788d4e2a3325b644cc4024b3beb0558d22cb9'
         )
       }
       const imported = tf.TransformPlan.fromBytes(bytes)
@@ -363,38 +363,6 @@ function testSharedSemanticVectors() {
         (error) => error instanceof tf.TranfiTransformError && error.code === 106
       )
     }
-  }
-}
-
-function testInferenceDeferredNumericDomain() {
-  const item = vectors.semanticCases.find((entry) =>
-    entry.id === 'infer-late-numeric-surfaces-deferred-overflow'
-  )
-  const values = item.analyze.rows.map((row) => doubleFromBits(row[0]))
-  for (const split of item.analyze.chunkSplits) {
-    const recipe = tf.TransformRecipe.fromJSON(vectors.recipes[item.recipe])
-    const analyzer = recipe.analyzer(schema64)
-    let offset = 0
-    for (let index = 0; index < split.length; ++index) {
-      const count = split[index]
-      const input = table(values.slice(offset, offset + count))
-      offset += count
-      if (index + 1 === split.length) {
-        assert.throws(
-          () => analyzer.push(input),
-          (error) => error instanceof tf.TranfiTransformError
-            && error.code === item.expectedError.code
-        )
-        assert.throws(
-          () => analyzer.push(input),
-          (error) => error instanceof tf.TranfiTransformError && error.code === 112
-        )
-      } else {
-        analyzer.push(input)
-      }
-    }
-    assert.equal(offset, values.length)
-    closeAll(recipe, analyzer)
   }
 }
 
@@ -722,7 +690,7 @@ function testMedianErrorsAndLimits() {
 
   const recipe = tf.TransformRecipe.fromJSON(vectors.recipes.numeric_median_none)
   const analyzer = recipe.analyzer(schema64, {
-    limits: { maxAllocationsPerSession: 9 }
+    limits: { maxAllocationsPerSession: 8 }
   })
   assert.throws(
     () => analyzer.push(table([1])),
@@ -1236,7 +1204,6 @@ async function main() {
   testObjectRecipePreflight(tf)
   testSafeLimits()
   testSharedSemanticVectors()
-  testInferenceDeferredNumericDomain()
   testMedianErrorsAndLimits()
   testReservedRuntimeOptions()
   testCategoricalModeErrorsLimitsAndFloat32()

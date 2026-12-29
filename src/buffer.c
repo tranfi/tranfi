@@ -40,6 +40,18 @@ int tf_buffer_write(tf_buffer *b, const uint8_t *data, size_t len) {
     return TF_OK;
 }
 
+/* Write backwards into at least 21 bytes. Unsigned negation covers INT64_MIN. */
+char *tf_decimal_integer(char *end, int64_t value) {
+    uint64_t n = value < 0 ? 0 - (uint64_t)value : (uint64_t)value;
+    *--end = '\0';
+    do {
+        *--end = (char)('0' + n % 10);
+        n /= 10;
+    } while (n);
+    if (value < 0) *--end = '-';
+    return end;
+}
+
 int tf_buffer_write_str(tf_buffer *b, const char *s) {
     return tf_buffer_write(b, (const uint8_t *)s, strlen(s));
 }

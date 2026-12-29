@@ -13,7 +13,7 @@ function rowsToCsv(rows, columns, { delimiter = ',', header = true } = {}) {
 function formatDuckValue(value) {
   if (typeof value !== 'number') return String(value)
   if (!Number.isFinite(value)) return String(value)
-  if (Object.is(value, -0)) return '-0'
+  if (Object.is(value, -0)) return '-0.0'
   if (value === 0) return '0'
   const sign = value < 0 ? '-' : ''
   // Omitting fractionDigits requests shortest roundtrip digits, not a precision.

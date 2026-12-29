@@ -3,6 +3,14 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdint.h>
+
+/* Type-7 rank without multiplying a potentially large row count by 3. */
+static inline uint64_t tf_quarter_rank(uint64_t count, unsigned quarter, unsigned *fraction) {
+    unsigned remainder = (unsigned)((count - 1) % 4) * quarter;
+    *fraction = remainder % 4;
+    return ((count - 1) / 4) * quarter + remainder / 4;
+}
 
 /* Interpolate in quarters. Scaling the weights to integers before the final
  * division avoids rounding subnormal contributions to zero independently.

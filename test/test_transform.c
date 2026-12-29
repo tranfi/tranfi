@@ -555,7 +555,7 @@ static void test_numeric_lifecycle_and_schema(void) {
         plan, &limits, recipe_sha256, &error) == TF_TRANSFORM_OK);
     assert(strcmp(
         (const char *)recipe_sha256,
-        "f4a516d2060f8c044a85e50bcf9428f0dd529f2d47274546b6822cd3361194a6")
+        "027c74dcdafb4aabbc1b6eeb024c62a9273bdad53eb01e3e0bf2cf0daddc6293")
         == 0);
 
     assert(tf_transform_apply_create(plan, &schema, NULL, &apply, &error)
@@ -981,7 +981,7 @@ static void test_runtime_safe_points_and_parser_limits(void) {
     payload[payload_len - 1] = '}';
     tf_transform_sha256(payload, payload_len, digest);
     memcpy(tftr, "TFTR", 4);
-    write_u16_le_test(tftr + 4, 1);
+    write_u16_le_test(tftr + 4, 2);
     write_u16_le_test(tftr + 6, 0);
     write_u32_le_test(tftr + 8, 52);
     write_u64_le_test(tftr + 12, payload_len);
@@ -1166,7 +1166,7 @@ static void test_session_allocation_limits(void) {
     make_x0_schema(TF_VIEW_FLOAT64, &field, &schema);
     assert(tf_transform_limits_init_safe_v1(&limits, sizeof(limits))
            == TF_TRANSFORM_OK);
-    limits.max_allocations_per_session = 6;
+    limits.max_allocations_per_session = 5;
     memset(&runtime, 0, sizeof(runtime));
     runtime.abi_version = 1;
     runtime.struct_size = (uint32_t)sizeof(runtime);
@@ -1177,14 +1177,14 @@ static void test_session_allocation_limits(void) {
     assert(analyzer == NULL);
     tf_transform_error_destroy(&error);
 
-    limits.max_allocations_per_session = 7;
+    limits.max_allocations_per_session = 6;
     assert(tf_transform_analyzer_create(
         recipe, &schema, &runtime, &analyzer, &error)
         == TF_TRANSFORM_OK);
-    assert(analyzer != NULL && analyzer->allocation_count == 7);
+    assert(analyzer != NULL && analyzer->allocation_count == 6);
     tf_transform_analyzer_destroy(&analyzer);
 
-    limits.max_allocations_per_session = 15;
+    limits.max_allocations_per_session = 14;
     assert(tf_transform_analyzer_create(
         recipe, &schema, &runtime, &analyzer, &error)
         == TF_TRANSFORM_OK);
@@ -1197,7 +1197,7 @@ static void test_session_allocation_limits(void) {
     tf_transform_error_destroy(&error);
     tf_transform_analyzer_destroy(&analyzer);
 
-    limits.max_allocations_per_session = 16;
+    limits.max_allocations_per_session = 15;
     assert(tf_transform_analyzer_create(
         recipe, &schema, &runtime, &analyzer, &error)
         == TF_TRANSFORM_OK);
@@ -1205,7 +1205,7 @@ static void test_session_allocation_limits(void) {
         == TF_TRANSFORM_OK);
     assert(tf_transform_analyzer_finalize(analyzer, &plan, &error)
         == TF_TRANSFORM_OK);
-    assert(plan != NULL && analyzer->allocation_count == 16);
+    assert(plan != NULL && analyzer->allocation_count == 15);
     tf_transform_analyzer_destroy(&analyzer);
     tf_transform_plan_destroy(&plan);
 
@@ -2234,7 +2234,7 @@ static void test_median_blocks_limits_and_cancellation(void) {
         recipe, &schema, NULL, &analyzer, &error) == TF_TRANSFORM_OK);
     base_resident = analyzer->resident_state_bytes;
     base_allocations = analyzer->allocation_count;
-    assert(analyzer->median_stores != NULL && base_allocations == 8);
+    assert(analyzer->median_stores != NULL && base_allocations == 7);
     tf_transform_analyzer_destroy(&analyzer);
 
     assert(tf_transform_limits_init_safe_v1(&limits, sizeof(limits))
@@ -3101,7 +3101,7 @@ static void test_tftr_baseline_and_malformed(void) {
         == TF_TRANSFORM_CORRUPT_PLAN);
     tf_transform_error_destroy(&error);
     memcpy(mutated, expected, expected_len);
-    mutated[4] = 2;
+    mutated[4] = 1;
     assert(tf_transform_plan_import(
         mutated, expected_len, NULL, &imported, &error)
         == TF_TRANSFORM_UNSUPPORTED_VERSION);
@@ -3210,7 +3210,7 @@ static void test_duplicate_plan_key_rejected(void) {
     tf_transform_plan *plan = NULL;
     tf_transform_error *error = NULL;
     uint8_t *bytes = wrap_tftr_test((const uint8_t *)payload, strlen(payload),
-        1, 0, 52, strlen(payload), "TFTR", &len);
+        2, 0, 52, strlen(payload), "TFTR", &len);
     assert(tf_transform_plan_import(bytes, len, NULL, &plan, &error) == TF_TRANSFORM_CORRUPT_PLAN);
     const uint8_t *message = tf_transform_error_message(error, &message_len);
     assert(plan == NULL && message && message_len == strlen(expected));
@@ -3261,7 +3261,7 @@ static void test_median_negative_zero_import_rejected(void) {
         root, &limits, &payload, &payload_len, &error) == TF_TRANSFORM_OK);
     assert(error == NULL && payload != NULL);
     mutated = wrap_tftr_test(
-        payload, payload_len, 1, 0, 52, payload_len,
+        payload, payload_len, 2, 0, 52, payload_len,
         "TFTR", &mutated_len);
     assert(tf_transform_plan_import(
         mutated, mutated_len, NULL, &imported, &error)
@@ -3295,7 +3295,7 @@ static void assert_categorical_root_import_code(
         root, &print_limits, &payload, &payload_len, &error) == TF_TRANSFORM_OK);
     assert(error == NULL && payload != NULL);
     tftr = wrap_tftr_test(
-        payload, payload_len, 1, 0, 52, payload_len, "TFTR", &tftr_len);
+        payload, payload_len, 2, 0, 52, payload_len, "TFTR", &tftr_len);
     memset(&runtime, 0, sizeof(runtime));
     runtime.abi_version = 1;
     runtime.struct_size = (uint32_t)sizeof(runtime);
@@ -3343,7 +3343,6 @@ static void update_recipe_fingerprint_for_test(cJSON *root) {
     assert(object != NULL && input_schema != NULL && recipe != NULL
            && cJSON_IsString(fingerprint));
     assert(cJSON_AddItemToObject(object, "inputSchema", input_schema));
-    assert(cJSON_AddNumberToObject(object, "policyVersion", 1) != NULL);
     assert(cJSON_AddItemToObject(object, "recipe", recipe));
     assert(tf_transform_limits_init_safe_v1(&limits, sizeof(limits))
            == TF_TRANSFORM_OK);
@@ -4927,7 +4926,7 @@ static void test_oversized_tagged_state_is_bounded(void) {
         copy, &limits, &payload, &payload_len, &error) == TF_TRANSFORM_OK);
     assert(payload != NULL && error == NULL);
     tftr = wrap_tftr_test(
-        payload, payload_len, 1, 0, 52, payload_len, "TFTR", &tftr_len);
+        payload, payload_len, 2, 0, 52, payload_len, "TFTR", &tftr_len);
     memset(&runtime, 0, sizeof(runtime));
     runtime.abi_version = 1;
     runtime.struct_size = (uint32_t)sizeof(runtime);
@@ -5027,9 +5026,9 @@ static uint8_t *canonical_mutation_payload_test(
         assert(cJSON_SetValuestring(
             cJSON_GetObjectItemCaseSensitive(step, "sourceId"), "x1") != NULL);
     } else {
-        assert(strcmp(mutation, "plan_version_2_canonical_rehashed") == 0);
+        assert(strcmp(mutation, "plan_version_1_canonical_rehashed") == 0);
         cJSON_SetNumberValue(
-            cJSON_GetObjectItemCaseSensitive(copy, "version"), 2);
+            cJSON_GetObjectItemCaseSensitive(copy, "version"), 1);
     }
     assert(tf_transform_limits_init_safe_v1(&limits, sizeof(limits))
            == TF_TRANSFORM_OK);
@@ -5098,13 +5097,13 @@ static void test_shared_tftr_case_table(void) {
             memcpy(mutated, base_bytes, base_len);
             mutated[0] = 'X';
             mutated_len = base_len;
-        } else if (strcmp(mutation, "envelope_version_2") == 0
+        } else if (strcmp(mutation, "envelope_version_1") == 0
                    || strcmp(mutation, "envelope_flags_1") == 0
                    || strcmp(mutation, "header_length_51") == 0
                    || strcmp(mutation, "payload_length_max") == 0) {
             mutated = wrap_tftr_test(
                 base_payload, base_payload_len,
-                strcmp(mutation, "envelope_version_2") == 0 ? 2 : 1,
+                strcmp(mutation, "envelope_version_1") == 0 ? 1 : 2,
                 strcmp(mutation, "envelope_flags_1") == 0 ? 1 : 0,
                 strcmp(mutation, "header_length_51") == 0 ? 51 : 52,
                 strcmp(mutation, "payload_length_max") == 0
@@ -5164,7 +5163,7 @@ static void test_shared_tftr_case_table(void) {
                            base_payload_len - prefix - sizeof(needle));
                 }
             } else if (strcmp(mutation, "duplicate_top_key_rehashed") == 0) {
-                static const uint8_t suffix[] = ",\"version\":1}";
+                static const uint8_t suffix[] = ",\"version\":2}";
                 payload_len = base_payload_len - 1 + sizeof(suffix) - 1;
                 payload = (uint8_t *)malloc(payload_len);
                 assert(payload != NULL);
@@ -5175,7 +5174,7 @@ static void test_shared_tftr_case_table(void) {
                     base_payload_json, mutation, &payload_len);
             }
             mutated = wrap_tftr_test(
-                payload, payload_len, 1, 0, 52, payload_len,
+                payload, payload_len, 2, 0, 52, payload_len,
                 "TFTR", &mutated_len);
             free(payload);
         }
@@ -5208,7 +5207,7 @@ static void test_shared_tftr_case_table(void) {
 }
 
 static void test_fixed_dictionary_lifecycle(void) {
-    const char *json = "{\"columns\":[{\"categorical\":{\"encode\":{\"categories\":[{\"t\":\"f64\",\"v\":\"0000000000000000\"},{\"t\":\"f64\",\"v\":\"4000000000000000\"},{\"t\":\"f64\",\"v\":\"4014000000000000\"}],\"op\":\"label\",\"sentinelLabel\":-1,\"unknown\":\"sentinel\"},\"impute\":{\"allMissing\":\"error\",\"constant\":null,\"op\":\"mode\"}},\"kind\":{\"maxCategories\":null,\"op\":\"declared\",\"rule\":null,\"value\":\"categorical\"},\"numeric\":null,\"sourceId\":\"x0\"}],\"format\":\"tranfi.transform-recipe\",\"outputDtype\":\"float64\",\"policyVersion\":1,\"semanticLimits\":{\"maxOutputColumns\":65536,\"maxOutputElementsPerApply\":134217728},\"version\":1}";
+    const char *json = "{\"columns\":[{\"categorical\":{\"encode\":{\"categories\":[{\"t\":\"f64\",\"v\":\"0000000000000000\"},{\"t\":\"f64\",\"v\":\"4000000000000000\"},{\"t\":\"f64\",\"v\":\"4014000000000000\"}],\"op\":\"label\",\"sentinelLabel\":-1,\"unknown\":\"sentinel\"},\"impute\":{\"allMissing\":\"error\",\"constant\":null,\"op\":\"mode\"}},\"kind\":{\"maxCategories\":null,\"op\":\"declared\",\"rule\":null,\"value\":\"categorical\"},\"numeric\":null,\"sourceId\":\"x0\"}],\"format\":\"tranfi.transform-recipe\",\"outputDtype\":\"float64\",\"semanticLimits\":{\"maxOutputColumns\":65536,\"maxOutputElementsPerApply\":134217728},\"version\":1}";
     const double values[] = {2, 2, 99, 5};
     const double apply_values[] = {0, 2, 5, 99, tf_transform_double_from_bits(UINT64_C(0x7ff8000000000000))};
     const uint64_t expected[] = {0, UINT64_C(0x3ff0000000000000),
