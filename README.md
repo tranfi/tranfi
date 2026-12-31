@@ -3,7 +3,7 @@
 Tranfi reads CSV, JSON Lines and plain text. The same pipeline runs on the
 command line, in [Python](py/), in [Node.js or a browser](js/) and in C.
 
-- **Get started** · [Install](#install) · [Quick start](#quick-start) · [Examples](#examples)
+- **Get started** · [Install](#install) · [Quick start](#quick-start) · [Shell pipes](#shell-pipes-and-quoted-pipelines) · [Examples](#examples)
 - **Process data** · [Streaming and memory](#streaming-and-memory) · [Prepared transforms](#prepared-reusable-transforms) · [DuckDB](#duckdb-engine)
 - **Develop** · [Build](#build) · [Testing](#testing) · [Benchmarks](#benchmarks)
 - **API reference** · [CLI](#cli-reference) · [Pipe DSL](#pipe-dsl) · [Codecs](#codecs) · [Transforms](#transforms) · [Expressions](#expressions) · [C](#c-api)
@@ -73,15 +73,31 @@ console.log(result.outputText.trimEnd())
 These commands assume `data.csv` has the columns used by each pipeline.
 
 For a single operation, pass the operation and its arguments as shell words.
-Tranfi reads the format from the filename or samples piped input. A shell pipe
-starts another Tranfi process. Use a quoted DSL string to run several stages
-in one process.
+Tranfi reads the format from the filename or samples piped input.
 
 ```bash
 tranfi -q -i data.csv head 1
 tranfi -q head 1 < data.csv | tranfi -q jsonl
 tranfi -q --allow-blocking 'head 5 | table' < data.csv
 ```
+
+### Shell pipes and quoted pipelines
+
+Find the ten oldest people over 25 and keep only their names and ages.
+The shell streams CSV from one process to the next.
+
+```bash
+tranfi -q -i data.csv filter 'age > 25' | tranfi -q select name,age | tranfi -q top-k 10 age
+```
+
+Put the pipes inside quotes to run all three steps in one process. Tranfi
+then parses the CSV once and passes typed rows between steps.
+
+```bash
+tranfi -q 'csv | filter "age > 25" | select name,age | top-k 10 age | csv' < data.csv
+```
+
+### Group, join and convert files
 
 To total sales by city, multiply each price by its quantity before grouping.
 

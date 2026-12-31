@@ -4,7 +4,7 @@ Use Tranfi to filter, combine and summarize CSV, JSON Lines or text. The
 [command-line guide](https://github.com/tranfi/tranfi#readme) and the
 [Python guide](https://github.com/tranfi/tranfi/tree/main/py) use the same pipeline language.
 
-- **Get started** · [Install](#install) · [Quick start](#quick-start) · [Build a pipeline](#build-a-pipeline) · [CLI](#cli)
+- **Get started** · [Install](#install) · [Quick start](#quick-start) · [Build a pipeline](#build-a-pipeline) · [CLI](#cli) · [Shell pipes](#shell-pipes-and-quoted-pipelines)
 - **Process files** · [Streaming](#running-pipelines) · [Memory and files](#memory-policy) · [Browsers](#browsers-and-workers)
 - **Reuse work** · [Prepared transforms](#prepared-reusable-transforms) · [DuckDB](#duckdb-engine) · [Edit and save pipelines](#edit-and-save-pipelines)
 - **API reference** · [Pipelines](#api-reference) · [Codecs](#codecs) · [Operators](#operators) · [Expressions](#expressions) · [Recipes](#recipes) · [Prepared transforms](#prepared-transform-api) · [Tables](#table-api) · [Wasm](#webassembly-api)
@@ -97,6 +97,22 @@ Use `--from` or `--to` to specify a format.
 ```bash
 tranfi -q head 1 < data.csv | tranfi -q jsonl
 tranfi -q -i data.csv -o output.csv select name,age
+```
+
+### Shell pipes and quoted pipelines
+
+Find the ten oldest people over 25 and keep only their names and ages.
+The shell streams CSV from one process to the next.
+
+```bash
+tranfi -q -i data.csv filter 'age > 25' | tranfi -q select name,age | tranfi -q top-k 10 age
+```
+
+Put the pipes inside quotes to run all three steps in one process. Tranfi
+then parses the CSV once and passes typed rows between steps.
+
+```bash
+tranfi -q 'csv | filter "age > 25" | select name,age | top-k 10 age | csv' < data.csv
 ```
 
 See `tranfi -h` for flags and the [CLI reference](https://github.com/tranfi/tranfi#cli-reference)
