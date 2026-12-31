@@ -21,14 +21,18 @@ setuptools 77 or newer. See [Building from source](#building-from-source).
 
 ## Quick start
 
-Keep people older than 25. The first `csv` reads the rows. The last `csv`
-writes the result.
+Keep people older than 25. Pass a list of steps to `tf.pipeline`.
+`csv()` reads the rows and `csv_encode()` writes the result.
 
 ```python
 import tranfi as tf
 
 people = b"name,age\nAlice,30\nBob,25\n"
-over25 = tf.pipeline('csv | filter "age > 25" | csv')
+over25 = tf.pipeline([
+    tf.codec.csv(),
+    tf.ops.filter("age > 25"),
+    tf.codec.csv_encode(),
+])
 result = over25.run(input=people)
 print(result.output_text, end="")
 ```
@@ -38,29 +42,35 @@ name,age
 Alice,30
 ```
 
+You can also define `over25` with a single string.
+
+<!-- readme-test: python-api -->
+```python
+over25 = tf.pipeline('csv | filter "age > 25" | csv')
+```
+
 ## Build a pipeline
 
-Keep scores of 80 or more, assign a grade, then take the ten highest scores.
-You can write the steps as a single string or assemble them in code. Both
-versions below run on the same input.
+Drop scores below 80. Assign an A to scores of 90 or more and a B to the
+rest. Set `limit` to the number of top scores to keep.
 
 ```python
 import tranfi as tf
 
-students = b"name,score\nAlice,95\nBob,78\nCharlie,85\n"
-query = tf.pipeline(
-    """csv | filter "score >= 80" | derive grade=if(col(score)>=90,'A','B') | top-k 10 score | csv"""
-)
-steps = tf.pipeline([
-    tf.codec.csv(),
-    tf.ops.filter(tf.expr("score >= 80")),
-    tf.ops.derive({"grade": tf.expr("if(col(score)>=90,'A','B')")}),
-    tf.ops.top_k(10, "score"),
-    tf.codec.csv_encode(),
-])
 
-result = steps.run(input=students)
-assert result.output == query.run(input=students).output
+def grade_report(limit):
+    return tf.pipeline([
+        tf.codec.csv(),
+        tf.ops.filter("score >= 80"),
+        tf.ops.derive({"grade": "if(score >= 90, 'A', 'B')"}),
+        tf.ops.top_k(limit, "score"),
+        tf.codec.csv_encode(),
+    ])
+
+
+students = b"name,score\nCharlie,85\nBob,78\nAlice,95\nDana,82\n"
+report = grade_report(2)
+result = report.run(input=students)
 print(result.output_text, end="")
 ```
 
@@ -69,9 +79,6 @@ name,score,grade
 Alice,95,A
 Charlie,85,B
 ```
-
-The DSL accepts `mutate` for `derive`, `summarise` or `summarize` for
-`group-agg`, `distinct` for `unique` and `arrange` for `sort`.
 
 ## CLI
 
@@ -662,6 +669,9 @@ as text to preserve its spelling. Use `type=int` in the DSL only for signed
 [Join and compare](#joins-and-set-operations) · [Validate](#validation-and-side-channels) ·
 [Windows](#sequential-and-window-operations) · [Preprocess](#numeric-and-categorical-data) ·
 [Reshape](#reshape) · [Dates](#date-and-time) · [JSON](#json)
+
+The DSL accepts `mutate` for `derive`, `summarise` or `summarize` for
+`group-agg`, `distinct` for `unique` and `arrange` for `sort`.
 
 Each `ops` call builds a step for `pipeline`. The last column lists optional
 keyword arguments. For example, `tf.ops.sample(20, seed=7)` sets the seed.

@@ -48,9 +48,20 @@ Alice,30
 import tranfi as tf
 
 people = b"name,age\nAlice,30\nBob,25\n"
-over25 = tf.pipeline('csv | filter "age > 25" | csv')
+over25 = tf.pipeline([
+    tf.codec.csv(),
+    tf.ops.filter("age > 25"),
+    tf.codec.csv_encode(),
+])
 result = over25.run(input=people)
 print(result.output_text, end="")
+```
+
+You can also define `over25` with a single string.
+
+<!-- readme-test: python-api -->
+```python
+over25 = tf.pipeline('csv | filter "age > 25" | csv')
 ```
 
 ### Node.js
@@ -58,12 +69,23 @@ print(result.output_text, end="")
 Save the example as a `.mjs` file and run it with Node.
 
 ```js
-import tranfi from 'tranfi'
+import { codec, ops, pipeline } from 'tranfi'
 
 const people = 'name,age\nAlice,30\nBob,25\n'
-const over25 = tranfi.pipeline('csv | filter "age > 25" | csv')
+const over25 = pipeline([
+  codec.csv(),
+  ops.filter('age > 25'),
+  codec.csvEncode()
+])
 const result = await over25.run({ input: people })
 console.log(result.outputText.trimEnd())
+```
+
+You can also define `over25` with a single string.
+
+<!-- readme-test: js-api -->
+```js
+const over25 = pipeline('csv | filter "age > 25" | csv')
 ```
 
 ## Examples

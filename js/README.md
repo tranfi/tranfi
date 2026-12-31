@@ -21,14 +21,19 @@ for platform support and build options.
 
 ## Quick start
 
-Keep people older than 25. The first `csv` reads the rows. The last `csv`
-writes the result. Run this example as a Node.js `.mjs` file.
+Keep people older than 25. Pass an array of steps to `pipeline`.
+`csv()` reads the rows and `csvEncode()` writes the result.
+Run this example as a Node.js `.mjs` file.
 
 ```js
-import tranfi from 'tranfi'
+import { codec, ops, pipeline } from 'tranfi'
 
 const people = 'name,age\nAlice,30\nBob,25\n'
-const over25 = tranfi.pipeline('csv | filter "age > 25" | csv')
+const over25 = pipeline([
+  codec.csv(),
+  ops.filter('age > 25'),
+  codec.csvEncode()
+])
 const result = await over25.run({ input: people })
 console.log(result.outputText.trimEnd())
 ```
@@ -38,30 +43,34 @@ name,age
 Alice,30
 ```
 
+You can also define `over25` with a single string.
+
+<!-- readme-test: js-api -->
+```js
+const over25 = pipeline('csv | filter "age > 25" | csv')
+```
+
 ## Build a pipeline
 
-Keep scores of 80 or more, assign a grade, then take the ten highest scores.
-You can write the steps as a single string or assemble them in code. Both
-versions below run on the same input.
+Drop scores below 80. Assign an A to scores of 90 or more and a B to the
+rest. Set `limit` to the number of top scores to keep.
 
 ```js
-import assert from 'node:assert/strict'
-import { pipeline, codec, ops, expr } from 'tranfi'
+import { codec, ops, pipeline } from 'tranfi'
 
-const input = 'name,score\nAlice,95\nBob,78\nCharlie,85\n'
-const query = pipeline(
-  `csv | filter "score >= 80" | derive grade=if(col(score)>=90,'A','B') | top-k 10 score | csv`
-)
-const steps = pipeline([
-  codec.csv(),
-  ops.filter(expr('score >= 80')),
-  ops.derive({ grade: expr("if(col(score)>=90,'A','B')") }),
-  ops.topK(10, 'score'),
-  codec.csvEncode()
-])
+function gradeReport(limit) {
+  return pipeline([
+    codec.csv(),
+    ops.filter('score >= 80'),
+    ops.derive({ grade: "if(score >= 90, 'A', 'B')" }),
+    ops.topK(limit, 'score'),
+    codec.csvEncode()
+  ])
+}
 
-const result = await steps.run({ input })
-assert.equal(result.outputText, (await query.run({ input })).outputText)
+const students = 'name,score\nCharlie,85\nBob,78\nAlice,95\nDana,82\n'
+const report = gradeReport(2)
+const result = await report.run({ input: students })
 console.log(result.outputText.trimEnd())
 ```
 
@@ -70,9 +79,6 @@ name,score,grade
 Alice,95,A
 Charlie,85,B
 ```
-
-The DSL accepts `mutate` for `derive`, `summarise` or `summarize` for
-`group-agg`, `distinct` for `unique` and `arrange` for `sort`.
 
 ## CLI
 
@@ -834,6 +840,9 @@ as text to preserve its spelling. Use `type=int` in the DSL only for signed
 [Join and compare](#joins-and-set-operations) · [Validate](#validation-and-side-channels) ·
 [Windows](#sequential-and-window-operations) · [Preprocess](#numeric-and-categorical-data) ·
 [Reshape](#reshape) · [Dates](#date-and-time) · [JSON](#json)
+
+The DSL accepts `mutate` for `derive`, `summarise` or `summarize` for
+`group-agg`, `distinct` for `unique` and `arrange` for `sort`.
 
 Each `ops` call builds a step for `pipeline`. Brackets indicate optional
 arguments. Pass the options in the last column as a single object, for
