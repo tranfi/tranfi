@@ -1,46 +1,13 @@
-# tranfi (Node.js / WASM)
+# Tranfi for JavaScript
 
-This package contains the Tranfi engine and processing CLI. The interactive app
-is StatSim Transform, distributed separately and hosted by JSEE. `tranfi serve`
-is no longer included.
+Use Tranfi to filter, combine and summarize CSV, JSON Lines or text. The
+[command-line guide](https://github.com/tranfi/tranfi#readme) and the
+[Python guide](https://github.com/tranfi/tranfi/tree/main/py) use the same pipeline language.
 
-Tranfi transforms CSV, JSON Lines and plain text as streams. In Node.js it runs
-on a native C core; in the browser it runs on WebAssembly. Data flows through in
-chunks, so most pipelines use a small, fixed amount of memory however large the
-input is. Operations that need the whole input, such as `sort`, must be allowed
-explicitly. Tranfi works on byte streams; it is not an in-memory DataFrame
-library.
-
-Save this example as `quickstart.mjs`:
-
-```js
-import tranfi from 'tranfi'
-
-const { pipeline, codec, ops, expr } = tranfi
-
-const result = await pipeline([
-  codec.csv(),
-  ops.filter(expr("col('age') > 25")),
-  ops.top(100, 'age'),
-  ops.derive({ label: expr("if(col('age')>30, 'senior', 'junior')") }),
-  ops.select(['name', 'age', 'label']),
-  codec.csvEncode(),
-]).run({ input: 'name,age\nAlice,30\nBob,25\nCharlie,35\nDiana,28\n' })
-
-console.log(result.outputText)
-// name,age,label
-// Charlie,35,senior
-// Alice,30,junior
-// Diana,28,junior
-```
-
-Or use the pipe DSL for one-liners:
-
-<!-- readme-test: js-api -->
-```js
-const result = await pipeline('csv | filter "col(age) > 25" | top-k 100 age | csv')
-  .run({ inputFile: 'data.csv' })
-```
+- **Get started** · [Install](#install) · [Quick start](#quick-start) · [Build a pipeline](#build-a-pipeline) · [CLI](#cli)
+- **Process files** · [Streaming](#running-pipelines) · [Memory and files](#memory-policy) · [Browsers](#browsers-and-workers)
+- **Reuse work** · [Prepared transforms](#prepared-reusable-transforms) · [DuckDB](#duckdb-engine) · [Edit and save pipelines](#edit-and-save-pipelines)
+- **API reference** · [Pipelines](#api-reference) · [Codecs](#codecs) · [Operators](#operators) · [Expressions](#expressions) · [Recipes](#recipes) · [Prepared transforms](#prepared-transform-api) · [Tables](#table-api) · [Wasm](#webassembly-api)
 
 ## Install
 
@@ -48,40 +15,72 @@ const result = await pipeline('csv | filter "col(age) > 25" | top-k 100 age | cs
 npm install tranfi
 ```
 
-On Linux x64 with glibc 2.28 or newer and Node-API 8 or newer, the installer
-checks that the bundled native addon loads. If the addon is unavailable or
-fails that check, Linux and macOS try a local build. Windows and systems
-without a working compiler can use the bundled WebAssembly runtime.
+Node loads the native addon when available and falls back to WebAssembly.
+Use `tranfi/wasm` in a browser. See [Runtime selection](#runtime-selection)
+for platform support and build options.
 
-For a Wasm-only install, set `TRANFI_SKIP_NATIVE_BUILD=1`. This skips both the
-prebuilt addon and compilation. To compile from source instead, set
-`npm_config_build_from_source=true`. The build uses up to eight jobs by
-default, subject to CPU and memory limits. Set `JOBS` to choose a different
-limit. Use `npm install --foreground-scripts tranfi` to see build output.
+## Quick start
 
-The root `tranfi` entry automatically falls back for ordinary pipelines. Its
-synchronous prepared-transform classes still need native support; check
-`hasNativePreparedTransforms()` before using them. For portable prepared
-transforms, use `await require('tranfi/wasm')()`. The same WASM entry works in
-browsers.
+Keep people older than 25. The first `csv` reads the rows. The last `csv`
+writes the result. Run this example as a Node.js `.mjs` file.
 
-| | Linux | Windows | macOS |
-|---|---|---|---|
-| Native addon | Tested | Not supported; use WASM | Not tested |
-| WebAssembly (`tranfi/wasm`) | Tested in Node.js and Chromium | Tested in Node.js | Not tested |
+```js
+import tranfi from 'tranfi'
 
-Use `pipeline(...)` for byte-stream ETL. The separate
-`TransformRecipe -> TransformAnalyzer -> TransformPlan -> TransformApply`
-lifecycle is for typed batches whose learned state must be frozen and reused.
-Calling `.run()` collects output for convenience; use `writeTo()` or
-`toReadable()` for large outputs.
+const people = 'name,age\nAlice,30\nBob,25\n'
+const over25 = tranfi.pipeline('csv | filter "age > 25" | csv')
+const result = await over25.run({ input: people })
+console.log(result.outputText.trimEnd())
+```
+
+```text
+name,age
+Alice,30
+```
+
+## Build a pipeline
+
+Keep scores of 80 or more, assign a grade, then take the ten highest scores.
+You can write the steps as a single string or assemble them in code. Both
+versions below run on the same input.
+
+```js
+import assert from 'node:assert/strict'
+import { pipeline, codec, ops, expr } from 'tranfi'
+
+const input = 'name,score\nAlice,95\nBob,78\nCharlie,85\n'
+const query = pipeline(
+  `csv | filter "score >= 80" | derive grade=if(col(score)>=90,'A','B') | top-k 10 score | csv`
+)
+const steps = pipeline([
+  codec.csv(),
+  ops.filter(expr('score >= 80')),
+  ops.derive({ grade: expr("if(col(score)>=90,'A','B')") }),
+  ops.topK(10, 'score'),
+  codec.csvEncode()
+])
+
+const result = await steps.run({ input })
+assert.equal(result.outputText, (await query.run({ input })).outputText)
+console.log(result.outputText.trimEnd())
+```
+
+```text
+name,score,grade
+Alice,95,A
+Charlie,85,B
+```
+
+The DSL accepts `mutate` for `derive`, `summarise` or `summarize` for
+`group-agg`, `distinct` for `unique` and `arrange` for `sort`.
 
 ## CLI
 
-Installing the package also provides the `tranfi` command:
+Run the local command with `npx tranfi`. A global install puts `tranfi` on
+your path. The file examples use a CSV with `name` and `age` columns.
 
 ```bash
-# Via npx (no install)
+# Local install
 printf 'name,age\nAlice,30\nBob,25\n' | npx tranfi -q 'csv | filter "age > 25" | csv'
 
 # Or install globally
@@ -91,114 +90,160 @@ tranfi profile < data.csv
 tranfi -R  # list recipes
 ```
 
-A single operation can take normal shell arguments. Files select their format
-by extension. Piped data is sampled for CSV, TSV, or JSON Lines. Output uses the
-input format unless an encoder, `--to`, or an output filename selects another.
-Use `--from text` for plain lines and `jsonl` for one JSON object per line.
-Put options before the operation. For CSV headers that resemble JSON, use
-`--from csv`. Use distinct output and stats files, separate from the input and
-pipeline. Check the exit status for write failures. `--to jsonl schema` emits
-one `{"column":"name"}` record per column. Use `sniff` for profiling.
+Put options before a shorthand operation such as `head` or `select`.
+Tranfi detects the format from the filename or a sample of piped input.
+Use `--from` or `--to` to specify a format.
 
 ```bash
 tranfi -q head 1 < data.csv | tranfi -q jsonl
 tranfi -q -i data.csv -o output.csv select name,age
 ```
 
-Run `tranfi -h` for the npm CLI options. Use `--allow-blocking` for known-small
-full-input operations, `--memory max:64MB` for a memory policy, and
-`--spill-dir DIR` for an existing private spill directory. `--stats-json FILE`
-writes the stats channel; `--target json|sql` compiles without executing.
-The detailed `--explain` report requires the standalone C CLI built from source.
+See `tranfi -h` for flags and the [CLI reference](https://github.com/tranfi/tranfi#cli-reference)
+for differences between the packaged commands and the standalone C executable.
 
-## Quick start
+## Running pipelines
 
-### Two APIs
+### Stream a file
 
-**Builder API** -- composable, structured, and IDE-friendly:
+For `data.csv` with `name` and `age` columns, write one JSON object per row.
+`run` collects the main output by default, even with a streaming input.
 
-<!-- readme-test: js-api -->
-```js
-const p = pipeline([
-  codec.csv(),
-  ops.filter(expr("col('score') >= 80")),
-  ops.derive({ grade: expr("if(col('score')>=90, 'A', 'B')") }),
-  ops.top(10, 'score'),
-  codec.csvEncode(),
-])
-const result = await p.run({ inputFile: 'students.csv' })
-```
-
-**DSL strings** -- compact, suitable for CLI-like use:
-
-<!-- readme-test: js-api -->
-```js
-const p = pipeline('csv | filter "col(score) >= 80" | top-k 10 score | csv')
-const result = await p.run({ inputFile: 'students.csv' })
-```
-
-Both produce identical pipelines under the hood.
-
-Dataframe-style DSL aliases are accepted and normalize to canonical ops: `mutate` -> `derive`, `summarise`/`summarize` -> `group-agg`, `distinct` -> `unique`, and `arrange` -> `sort`.
-
-### Running pipelines
-
-<!-- readme-test: js-pipeline -->
-```js
-// From string or Buffer
-const result = await p.run({ input: 'name,age\nAlice,30\n' })
-
-// From file (streamed in 64 KB chunks)
-const fileResult = await p.run({ inputFile: 'data.csv' })
-
-// Access results
-result.output         // Buffer
-result.outputText     // string (UTF-8 decoded)
-result.errors         // Buffer (error channel)
-result.stats          // Buffer (pipeline stats)
-result.statsText      // string
-result.samples        // Buffer (sample channel)
-```
-
-For large outputs, drain chunks instead of collecting `result.output`:
-
-<!-- readme-test: js-pipeline -->
 ```js
 import { createReadStream, createWriteStream } from 'node:fs'
+import { pipeline } from 'tranfi'
 
-// Write to a Node Writable and wait for `drain` when the sink applies backpressure.
-const out = createWriteStream("out.csv")
-const result = await p.writeTo(out, { inputFile: "data.csv" })
-
-// Or consume Tranfi output as a Node Readable.
-for await (const chunk of p.toReadable({ inputFile: "data.csv" })) {
-  // process each output chunk
-}
-
-// Existing input streams can feed the native pipeline without readFile() materialization.
-const result2 = await p.run({ inputStream: createReadStream("data.csv") })
-
-// .gz input files are decompressed as streaming sources by default.
-const events = pipeline('jsonl | jsonl')
-const gz = await events.run({ inputFile: "events.jsonl.gz" })
-const streamGz = await events.run({ inputStream: createReadStream("events.jsonl.gz"), compression: "gzip" })
-
-// Each file starts with the same header.
-const shards = pipeline('csv skip_repeated_header=true | csv')
-const inputFiles = ["part-a.csv", "part-b.csv"]
-const combined = await shards.run({ inputFiles, sourceColumn: "src" })
-
-// Low-level async iteration is still available.
-for await (const chunk of shards.iterChunks({ inputFiles, sourceColumn: "src" })) {
-  // process each output chunk
-}
+const convert = pipeline('csv | select name,age | jsonl')
+const result = await convert.writeTo(createWriteStream('out.jsonl'), {
+  inputStream: createReadStream('data.csv')
+})
+console.log(result.statsText)
 ```
 
-`sourceColumn` appends the path for each input row without preloading file contents. Tranfi flushes decoder input at each file boundary so an unterminated final record belongs to the correct source file. By default Tranfi treats a repeated header as data, which can cause a type conflict. Use `codec.csv({ skipRepeatedHeader: true })` to skip the first non-comment record of each later file when it matches the original header exactly. Matching rows inside a file remain data.
+`writeTo` waits for the destination to drain and closes it by default. Use
+`toReadable` for a Node stream, or iterate over buffers with `iterChunks`.
 
-Standalone WASM exposes the same non-collecting shape for in-memory data: `tf.run(dsl, data, { onOutput, collectOutput: false })` and `tf.iterChunks(dsl, data)`.
+### Combine files
 
-For browser UI work, keep Worker placement outside the core pipeline and use the optional WASM Worker adapter:
+Each file below has the same header. `skip_repeated_header=true` skips a
+matching header at the start of each subsequent file. A matching row
+inside a file remains data. The `src` column records each row's file path.
+
+```js
+import { pipeline } from 'tranfi'
+
+const shards = pipeline('csv skip_repeated_header=true | csv')
+const inputFiles = ['part-a.csv', 'part-b.csv']
+let bytes = 0
+for await (const chunk of shards.iterChunks({ inputFiles, sourceColumn: 'src' })) {
+  bytes += chunk.length
+}
+console.log(bytes)
+```
+
+Tranfi finishes the last record of a file even if it lacks a final newline.
+Paths ending in `.gz` are decompressed automatically.
+
+```js
+import { createReadStream } from 'node:fs'
+import { pipeline } from 'tranfi'
+
+const events = pipeline('jsonl | head 10 | jsonl')
+const preview = await events.run({ inputFile: 'events.jsonl.gz' })
+const streamPreview = await events.run({
+  inputStream: createReadStream('events.jsonl.gz'),
+  compression: 'gzip'
+})
+```
+
+### Selected columns and typed batch scanning
+
+For `observations.csv` with numeric `x` and text `label`, collect two columns.
+A value of `NA` in `x` is missing and a label of `001` stays a string.
+
+```js
+import tranfi from 'tranfi' // native first, WASM fallback in Node
+import { createReadStream } from 'node:fs'
+const file = createReadStream('observations.csv')
+const table = await tranfi.readColumns(file, {
+  columns: ['x', 'label'],
+  stringColumns: ['label'], // preserve labels such as 001
+  columnNulls: { x: ['', 'NA'] },
+  inferBatches: true, // collected tables reconcile empty/int/float batches
+  safeIntegers: true, // reject integer tokens that would lose precision
+  maxCells: 2_000_000, // optional additional consumer constraint
+  maxBytes: 64 * 1024 * 1024
+})
+console.log(table.rows, table.schema)
+```
+
+For inputs larger than the collection budget, use `scan` to consume batches.
+See the [table API](#table-api) for types and limits.
+
+## Memory policy
+
+A full sort, an unrestricted pivot, normalization, autocorrelation and
+Markdown table output may buffer the entire input. Allow this explicitly
+for small files. For keyed operations, a memory budget checks the estimated
+state before execution. It does not cap total process memory.
+
+```js
+import { pipeline } from 'tranfi'
+
+await pipeline('csv | sort age | csv').run({ inputFile: 'small.csv', allowBlocking: true })
+await pipeline('csv | unique city max_keys=10000 | csv').run({
+  inputFile: 'data.csv', memory: '64MB'
+})
+```
+
+For a large sort or keyed operation, set `spillDir` to an existing private
+directory. Native execution can spill sorts, capped pivots, deduplication,
+grouping, joins and set operations. See [Spilling to disk](https://github.com/tranfi/tranfi#spilling-to-disk)
+for the supported modes and required caps. Wasm has no disk spill.
+
+- Use `allowFs: true` for trusted lookup files in joins, sets and `stack`.
+- For `validate rules_file=...`, also set `allowRulesFile: true`.
+- Use `workspaceRoot` to restrict file paths inside a plan. The caller
+  supplies `inputFile`, `inputFiles` and `spillDir` separately.
+- With DuckDB, `memory` sets `memory_limit` and `spillDir` sets `temp_directory`.
+
+## Browsers and workers
+
+Import `tranfi/wasm` from a bundler. For a small CSV, pass a string to
+`tf.run`. For a `File` or `Blob`, `tf.stream` reads bytes as the consumer
+advances. Keep one decoder across chunks so a split UTF-8 character survives.
+
+```js
+import createTranfi from 'tranfi/wasm'
+
+const tf = await createTranfi()
+const file = new Blob(['name,age\nAlice,30\nBob,15\n'])
+const decoder = new TextDecoder()
+let output = ''
+for await (const { channel, data } of tf.stream('csv | filter "age >= 18" | csv', file.stream())) {
+  if (channel === 'output') output += decoder.decode(data, { stream: true })
+}
+console.log(output + decoder.decode())
+```
+
+The example collects a short result for display. For a large result, await
+a write to a file or another sink inside the loop.
+
+`tf.stream(plan, chunks, options)` accepts DSL, a `{ steps }` object or a
+step array. It yields `Uint8Array` data on four channels, `output`, `errors`,
+`stats` and `samples`. Cancellation, exceptions and early exit free the
+pipeline. Options include `signal`, `chunkSize` (default 65,536) and the
+memory and file options of `run`.
+
+Row snapshots from `tee` and audit channels encode dates/timestamps as ISO
+strings and int64 values outside JavaScript's safe integer range as decimal
+strings. Redacted and hashed columns still follow their explicit audit policy.
+
+### Use a Web Worker
+
+The main thread supplies the selected `file`, a writable `downloadSink`, an
+`updateProgress` callback and an `AbortController` named `abortController`.
+Put the server import and call in a separate worker module.
 
 <!-- readme-test: browser -->
 ```js
@@ -219,43 +264,24 @@ import { runWorkerServer } from 'tranfi/wasm/worker'
 runWorkerServer()
 ```
 
-The Worker protocol streams chunks with transferable buffers and sends progress, stats, errors, and cancellation messages around the same WASM `create/push/pull/finish/free` API; it is not a separate IR target.
+The client transfers chunks to the worker and receives output, progress
+and errors. Call `client.dispose()` when the application is finished.
 
-The separate `@statsim/transform` app provides the JSEE interface; the engine package contains no dashboard.
+## Prepared reusable transforms
 
-For an existing browser worker, `tf.stream(plan, chunks, options)` consumes an
-async iterable of `Uint8Array` chunks without creating another worker. `plan` is
-a DSL string, a structured `{steps}` plan, or a step array. It yields
-`{channel, data}` where channel is `output`, `errors`, `stats`, or `samples` and
-data is a `Uint8Array`. Await storage writes inside the loop: the generator does
-not read more input until the consumer advances it. It drains all four channels
-after each push and finish step. Cancellation, exceptions and early loop exit
-free the pipeline. Options include `signal`, `chunkSize` (default 65536), and the
-same explicit blocking/memory/host policy options as `run`.
+Fit a plan when later batches should use the same imputation, scaling or
+category mapping. A recipe describes the columns. The analyzer learns from
+one or more batches. Finalizing freezes a plan you can save and apply to new
+data, including in another binding.
 
-Row snapshots from `tee` and audit channels encode dates/timestamps as ISO
-strings and int64 values outside JavaScript's safe integer range as decimal
-strings. Redacted and hashed columns still follow their explicit audit policy.
+The example fills a missing value with the mean of 1 and 3, then scales
+all three values using the population standard deviation. It reloads the
+plan and applies it to a new batch. Inputs are `float32`, `float64` or
+`utf8` columns.
 
-```js
-import createTranfi from 'tranfi/wasm'
-
-const tf = await createTranfi()
-const file = new Blob(['name,age\nAlice,30\nBob,15\n'])
-for await (const { channel, data } of tf.stream('csv | filter "age >= 18" | csv', file.stream())) {
-  if (channel === 'output') console.log(new TextDecoder().decode(data))
-}
-```
-
-### Prepared reusable transforms
-
-Learn imputation, scaling or category mappings from reference data, then apply
-the same plan to new batches. Analyze the reference batches, finalize the plan,
-and apply it. Replaying the reference data through that plan gives a second-pass
-`fit_transform` workflow.
-
-Inputs are typed `float32`/`float64` or `utf8` columns. This example learns mean imputation
-and standard scaling, applies them to the reference batch, and exports the plan:
+In Node, this example uses the native addon. For Wasm, replace the first
+import with `import createTranfi from 'tranfi/wasm'` and initialize
+`const tf = await createTranfi()`.
 
 ```js
 import tf from 'tranfi'
@@ -281,24 +307,33 @@ const recipeSpec = {
 const schema = [{ id: 'x0', dtype: 'float64' }]
 
 const recipe = tf.TransformRecipe.fromJSON(recipeSpec)
-const expectedHash = recipe.sha256(schema) // available before fitting
-const analyzer = recipe.analyzer(schema)
-analyzer.push({ rows: 3, columns: [new Float64Array([1, NaN, 3])] })
-const plan = analyzer.finalize()
+const reference = { rows: 3, columns: [new Float64Array([1, NaN, 3])] }
+let analyzer, plan, planBytes
+try {
+  analyzer = recipe.analyzer(schema)
+  analyzer.push(reference)
+  plan = analyzer.finalize()
+  planBytes = plan.toBytes()
+} finally {
+  plan?.close()
+  analyzer?.close()
+  recipe.close()
+}
 
-const apply = plan.apply(schema)
-const fittedReference = apply.run({
-  rows: 3,
-  columns: [new Float64Array([1, NaN, 3])]
-})
-const planBytes = plan.toBytes() // canonical TFTR artifact
-const recipeSha256 = plan.recipeSha256() // equals expectedHash
-
-apply.close()
-plan.close()
-analyzer.close()
-recipe.close()
+const restored = tf.TransformPlan.fromBytes(planBytes)
+let apply
+try {
+  apply = restored.apply(schema)
+  const batch = { rows: 2, columns: [new Float64Array([NaN, 3])] }
+  console.log(Array.from(apply.run(batch).data)) // [0, 1.224744871391589]
+} finally {
+  apply?.close()
+  restored.close()
+}
 ```
+
+Tranfi 0.3.0 writes TFTR format 2. Refit plans from earlier versions.
+Remove `policyVersion` from older recipes and keep `"version": 1`.
 
 Use `apply.runCSR(table)` for sparse output with `rows`, `columns`,
 `Float64Array data`, and `Int32Array indices`/`indptr`. One-hot columns are emitted
@@ -315,8 +350,6 @@ For `[1e16, 1, -1e16]` the fill value is `1/3`. Standard scaling keeps the
 part of the center lost to rounding, so population scaling of
 `[1e16, 1e16 + 2]` gives `[-1, 1]`. The analyzer counts this extra storage
 against its limits only for columns that need a mean or standard scaling.
-
-Tranfi 0.3 writes TFTR format 2. Refit plans saved by earlier versions.
 
 Recipe fields use the same names in all bindings.
 
@@ -411,16 +444,254 @@ All prepared-transform failures use `TranfiTransformError`; its numeric `code` i
 
 </details>
 
-## Codecs
+### Robust scaling and binary encoding
 
-Start with a decoder and finish with an encoder. Input and output formats can differ.
+Numeric normalization accepts `robust` (median centering, IQR scaling) and
+`robust_smooth` (the same, followed by `z / sqrt(1 + (z/3)^2)`). Quartiles use
+linear interpolation after imputation. A zero IQR uses half the fitted range;
+constant training columns map to zero. Positive scales are used as fitted,
+including very small scales. Imported plans keep their saved scales.
+Exact order statistics count toward allocation and resident-state limits.
+
+Categorical `encode.op: "onehot_binary"` compresses exactly two fitted categories
+into one signed column: sorted first +1, second -1. With `impute.op: "none"`
+and `unknown: "all_zero"`, missing and unseen values map to zero. Other
+cardinalities, or an explicit other-category output, use ordinary one-hot columns.
+Signed output fields use role `binary`; their category identifies the +1 value.
+The recipe, statistics and output schema survive plan export/import.
+
+### String categories
+
+Declare a schema field with `dtype: "utf8"` and a categorical recipe with label,
+one-hot or signed binary encoding. Supply its `data` as a string array.
+Mark missing cells with `null` and a cleared bit in the validity bitmap.
+Empty strings are valid categories. NUL and invalid Unicode are rejected.
+
+The TFTR plan saves the discovered or fixed dictionary, mode and unknown-value
+policy. Transform limits bound category counts, string bytes, retained
+memory and output width.
+
+## DuckDB engine
+
+Set the engine to `duckdb` to run a CSV pipeline as SQL. DuckDB is the only
+supported dialect.
+
+The DuckDB execution adapters accept CSV input and output. They support
+`header` and `delimiter` on both ends and `infer=false`, `skip`, and `n_max`
+on input. Headerless input uses `col1`, `col2`, and so on. DuckDB controls
+batching and type inference and disambiguates duplicate column names.
+Other codecs and unsupported CSV options fail
+before the adapter opens the input. Standalone SQL expects an existing
+`input_data` relation and leaves file handling to the caller.
+
+```bash
+npm install duckdb
+```
+
+```js
+import { pipeline } from 'tranfi'
+
+const query = pipeline('csv | filter "age > 25" | sort -age | csv', { engine: 'duckdb' })
+const result = await query.run({ input: 'name,age\nAlice,30\nBob,25\n' })
+console.log(result.outputText)
+```
+
+### SQL transpilation
+
+To run the query on your own connection, bind a relation named `input_data`.
+Generating SQL alone requires no database connection.
+
+```js
+import { compileToSql } from 'tranfi'
+
+const sql = await compileToSql(
+  'csv | filter "col(age) > 25" | sort -age | head 10 | csv',
+  { dialect: 'duckdb' }
+)
+console.log(sql)
+```
+
+### Browser (WASM + DuckDB-WASM)
+
+In the browser, use `@duckdb/duckdb-wasm` with the Tranfi WASM module.
+Use a browser with WebAssembly exception handling. Serve
+`duckdb-browser-eh.worker.js` and `duckdb-eh.wasm` from the same package's
+`dist/` directory at your site's root. With the MVP build of DuckDB-WASM
+1.32.0, a missing column in Chromium produced `_setThrew is not defined`
+and the worker kept the CSV file open. The EH build returned the column error.
+
+<!-- readme-test: browser -->
+```js
+import createTranfi from 'tranfi/wasm'
+import * as duckdb from '@duckdb/duckdb-wasm'
+
+const tf = await createTranfi()
+
+// SQL generation (synchronous, no DuckDB needed)
+const sql = tf.compileToSql('csv | filter "age > 25" | csv', { dialect: 'duckdb' })
+
+const csvData = 'name,age\nAlice,30\nBetty,20\n'
+const worker = new Worker('/duckdb-browser-eh.worker.js')
+const db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker)
+try {
+  await db.instantiate('/duckdb-eh.wasm')
+  const result = await tf.runDuckDB(db, 'csv | filter "age > 25" | csv', csvData)
+  console.log(result.outputText)
+  console.log(result.rows)
+} finally {
+  await db.terminate()
+}
+```
+
+`runDuckDB` accepts a string, a `Uint8Array` or a browser `File`. It copies
+input bytes before transferring them to the worker and registers files by
+handle. Each run closes its connection and requests removal of its temporary
+file. If a query and cleanup both fail, the first entry in `AggregateError.errors`
+is the query failure. The caller owns the database and can reuse it across runs.
+
+## Edit and save pipelines
+
+Use `parseDsl` to keep individual steps when editing.
+Compiling for execution can combine `sort -x | head 2` into `top 2 x`.
+Parsing checks syntax without reading the data or checking the input schema.
+
+```js
+import { parseDsl, formatDsl } from 'tranfi'
+const plan = JSON.parse(await parseDsl('csv | sort -x | head 2 | csv'))
+const text = await formatDsl(plan) // also accepts a JSON string
+```
+
+Formatting may normalize whitespace and aliases. It fails if the DSL
+cannot express a setting or project metadata. Keep the original JSON in
+that case.
+
+```js
+import { compileDsl, saveRecipe, loadRecipe, codec, ops } from 'tranfi'
+
+// Compile DSL to JSON plan
+const json = await compileDsl('csv | filter "col(age) > 25" | sort -age | csv')
+
+// Save / load recipes
+await saveRecipe([codec.csv(), ops.head(10), codec.csvEncode()], 'preview.tranfi')
+const p = await loadRecipe('preview.tranfi')
+const result = await p.run({ inputFile: 'data.csv' })
+```
+
+### Load a JSON plan
+
+```js
+import { loadRecipe } from 'tranfi'
+
+const p = await loadRecipe({
+  steps: [
+    { op: 'codec.csv.decode', args: {} },
+    { op: 'head', args: { n: 5 } },
+    { op: 'codec.csv.encode', args: {} },
+  ]
+})
+```
+
+## Runtime selection
+
+On Linux x64 with glibc 2.28 or newer and Node-API 8 or newer, the installer
+checks that the bundled native addon loads. If the addon is unavailable or
+fails that check, Linux and macOS try a local build. Windows and systems
+without a working compiler can use the bundled WebAssembly runtime.
+
+For a Wasm-only install, set `TRANFI_SKIP_NATIVE_BUILD=1`. This skips both the
+prebuilt addon and compilation. To compile from source instead, set
+`npm_config_build_from_source=true`. The build uses up to eight jobs by
+default, subject to CPU and memory limits. Set `JOBS` to choose a different
+limit. Use `npm install --foreground-scripts tranfi` to see build output.
+
+The root `tranfi` entry automatically falls back for ordinary pipelines. Its
+synchronous prepared-transform classes still need native support; check
+`hasNativePreparedTransforms()` before using them. For portable prepared
+transforms, use `await require('tranfi/wasm')()`. The same WASM entry works in
+browsers.
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Native addon | Tested | Not supported; use WASM | Not tested |
+| WebAssembly (`tranfi/wasm`) | Tested in Node.js and Chromium | Node.js only | Not tested |
+
+```js
+import createTranfi from 'tranfi/wasm'
+const tf = await createTranfi()
+```
+
+## API reference
+
+### Pipelines
+
+Import these functions from `tranfi` in Node. Constructing a `Pipeline` is
+synchronous. Running it, compiling a plan and reading recipes are asynchronous.
+
+| Call | Result |
+|---|---|
+| `pipeline(steps, { engine } = {})` | `Pipeline` from a DSL string, recipe name or array of steps. Use `engine: 'duckdb'` to opt into SQL |
+| `new Pipeline(steps, { planJson, engine } = {})` | Direct constructor. Use `loadRecipe` for saved JSON |
+| `pipeline.run(options)` | Promise of a `PipelineResult` |
+| `pipeline.iterChunks(options)` | Async iterator over main output buffers |
+| `pipeline.toReadable(options)` | Node readable stream. Accepts `highWaterMark` |
+| `pipeline.writeTo(writable, options)` | Promise of the result with empty main output. Set `end: false` to keep the stream open |
+| `expr(text)` | Expression text for a builder |
+| `param(name, defaultValue)` | Parameter reference object. The runner does not substitute parameters |
+| `io.read.file(path)`, `io.write.stdout()` | Build I/O plan nodes. Pass the actual source and sink to the runner |
+
+#### Run options
+
+| Option | Meaning |
+|---|---|
+| `input`, `inputFile`, `inputFiles`, `inputStream` | Supply one string or byte buffer, file path, list of paths or byte stream |
+| `sourceColumn` | Add the source path for file input |
+| `chunkSize: 65536` | Size in bytes for chunked input |
+| `compression: 'auto'` | Detect `.gz` by path. Use `'gzip'` for compressed streams or `'none'` to disable detection |
+| `onOutput`, `collectOutput: true` | `run` awaits the callback for each output buffer. Set `collectOutput: false` to avoid keeping a second copy |
+| `allowBlocking: false`, `memory`, `spillDir` | [Memory policy](#memory-policy) and native temporary directory |
+| `allowFs`, `allowRulesFile: false`, `workspaceRoot` | Permissions for files referenced by the plan. `allowFs` defaults to whether a spill directory was supplied |
+| `hostedAuditDefaults: false` | In `run`, set to true to omit row payloads by default for supported audit steps |
+
+The iterator and stream methods use the input and policy options. DuckDB
+accepts one `input` or `inputFile` and collects the result.
+
+#### Side channels
+
+`PipelineResult` has four buffers. `output` holds the encoded result,
+`errors` holds diagnostics and quarantined records, `stats` holds JSON Lines
+with run and step statistics, and `samples` receives snapshots from `tee`.
+`outputText` and `statsText` decode UTF-8. `toString()` summarizes byte counts.
+
+#### Plans and recipes
+
+| Call | Resolved value |
+|---|---|
+| `parseDsl(text)` | JSON text preserving the original steps |
+| `formatDsl(plan)` | DSL text from plan JSON or an object |
+| `compileDsl(text)` | Optimized JSON plan |
+| `inferSchema(plan, columns)` | Parsed schema report for a plan and optional input columns |
+| `compileToSql(text, { dialect: 'duckdb' })` | SQL against `input_data` |
+| `loadRecipe(source)` | `Pipeline` from a path, JSON string or object with `steps` |
+| `saveRecipe(steps, path)` | Write a JSON plan to disk |
+| `recipes()` | Array of `{ name, dsl, description }` records |
+
+### Codecs
+
+Start with a decoder and end with an encoder. The input and output formats
+can differ.
 
 | Format | Decoder | Encoder |
-|--------|---------|---------|
-| CSV | `codec.csv(options)` | `codec.csvEncode({ delimiter })` |
-| JSON Lines | `codec.jsonl({ batchSize, onError, maxErrorBytes, maxRecordBytes, maxColumns, strictSchema })` | `codec.jsonlEncode({ safeIntegers })` |
-| Text (one `_line` column) | `codec.text({ batchSize, maxErrorBytes, maxRecordBytes })` | `codec.textEncode()` |
-| Markdown table | — | `codec.tableEncode({ maxWidth, maxRows })` |
+|---|---|---|
+| CSV | `codec.csv(options)` or `codec.csvDecode(options)` | `codec.csvEncode({ delimiter })` |
+| JSON Lines | `codec.jsonl(options)` or `codec.jsonlDecode(options)` | `codec.jsonlEncode({ safeIntegers })` |
+| Text, one `_line` column | `codec.text(options)` or `codec.textDecode(options)` | `codec.textEncode()` |
+| Markdown table | Output only | `codec.tableEncode({ maxWidth, maxRows })` |
+
+All decoders accept `batchSize` (1,024), `maxRecordBytes` (64 MiB) and
+`maxErrorBytes` (4,096). CSV and JSONL also accept `maxColumns`. CSV infers
+types and reads a header by default. `na` is an alias for `nulls`. JSONL
+accepts `onError` and `strictSchema`. Table output defaults to `maxWidth: 40`
+and `maxRows: 0` (all rows).
 
 CSV headers and values must be valid UTF-8 without embedded NUL. Invalid text
 fails with a header/data-row, column and field-byte location in every CSV mode.
@@ -435,10 +706,9 @@ replace malformed bytes or guess an encoding.
 `warn` to keep valid rows with diagnostics, or `quarantine` to route bad records
 to error diagnostics. Read those diagnostics from `result.errors`.
 
-Cross-codec pipelines work naturally:
-
-<!-- readme-test: js-api -->
 ```js
+import { pipeline, codec, ops } from 'tranfi'
+
 // CSV in, JSONL out
 pipeline([codec.csv(), ops.head(5), codec.jsonlEncode()])
 
@@ -506,461 +776,7 @@ value. `maxErrorBytes` bounds diagnostic previews, and `maxRecordBytes` caps the
 
 </details>
 
-## Operators
-
-### Row filtering
-
-| Method | Description |
-|--------|-------------|
-| `ops.filter(expr, { audit, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes }?)` | Keep rows matching expression; optional dropped-row audit records support row omission, column allowlists, redaction, hashes, and payload caps |
-| `ops.head(n)` | First N rows |
-| `ops.tail(n)` | Last N rows |
-| `ops.skip(n)` | Skip first N rows |
-| `ops.top(n, column, desc?)` | Top N by column value |
-| `ops.sample(n, { seed })` | Deterministic bounded reservoir sampling; use `seed: 'random'` for nondeterministic mode |
-| `ops.grep(pattern, { invert, column, regex })` | Substring/regex filter |
-| `ops.validate(expr, { rules, rulesFile, audit, auditLimit, maxFailures, warnFailureRate, maxFailureRate, name, message, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes }?)` | Add `_valid` boolean column, keep all rows; supports inline rules or local JSON rule-suite files; bounded failure audit records support count/rate thresholds plus privacy controls |
-| `ops.assert(expr, { action, name, message, result, aggregate, op, value, column, tolerance, rel, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes }?)` | Row-local data-quality rule or finish-time O(1) aggregate assertion; row-local failure side-channel records support privacy controls |
-| `ops.quarantine(expr, { name, message, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes }?)` | Route rows matching expression to `errors` and drop them from main output; row payloads support privacy controls |
-| `ops.schema({ columns, required, nonNull, nullable, values, min, max, regex, mode='fail', result='_schema', maxRegexPatternBytes, maxRegexCellBytes, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes })` | Row-local table schema contract; fail, warn, filter, quarantine, or annotate; regex budgets default to 4096-byte patterns and 65536-byte cells; schema audit/error records support row omission, column allowlists, redaction, stable non-cryptographic hashes, and row/cell payload caps |
-| `ops.schemaInfer({ rows })` | Bounded decoded-type/nullability schema report; defaults to 10000 sampled rows |
-| `ops.tee({ expr, channel, columns, limit, every, name, includeRow, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes })` | Preserve main rows and write bounded JSONL row snapshots to a side channel; row payloads support privacy controls |
-
-### Column operations
-
-| Method | Description |
-|--------|-------------|
-| `ops.select(columns)` | Keep and reorder columns |
-| `ops.relocate(columns, { before, after })` | Move columns while preserving all columns |
-| `ops.rename(mapping)` | Rename columns: `rename({ name: 'full_name' })` |
-| `ops.derive(columns)` | Computed columns: `derive({ total: expr("col('a')*col('b')") })` |
-| `ops.sourceName({ result, defaultValue })` | Append the current host source path/name as a row-local string column |
-| `ops.across(columns, { fn, functions, names, replace })` | Apply row-local functions over selected columns |
-| `ops.cast(mapping, { audit, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes })` | Type conversion; optional bounded value/coercion audit records support privacy controls |
-| `ops.trim(columns?)` | Strip whitespace |
-| `ops.fillNull(mapping, { audit, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes })` | Replace nulls; optional bounded audit records support privacy controls |
-| `ops.fillDown(columns?)` | Forward-fill nulls |
-| `ops.clip(column, { min, max })` | Clamp numeric values |
-| `ops.replace(column, pattern, replacement, { regex, audit, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes })` | String find/replace; optional bounded audit records support privacy controls |
-| `ops.hash(columns?)` | Add `_hash` column (DJB2) |
-| `ops.bin(column, boundaries, { missing, onTypeError })` | Discretize into bins with strict numeric-source defaults |
-| `ops.ewma(column, alpha, { result, missing, onTypeError })` | Exponentially weighted moving average |
-| `ops.anomaly(column, { threshold, result, missing, onTypeError })` | Streaming z-score anomaly flag |
-| `ops.normalize(columns, { method, audit, auditLimit, missing, onTypeError, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes })` | Blocking minmax/zscore normalization; optional audit records support privacy controls |
-| `ops.acf(column, { lags, missing, onTypeError })` | Blocking autocorrelation table |
-
-`replace` changes string cells and leaves nulls and non-string cells unchanged.
-A missing target column is an error when its input schema is known. Regex mode
-uses POSIX extended expressions: `^` refers to the start of the original cell,
-so replacing `^1` with `a` turns `111` into `a11`. An empty replacement deletes matches.
-Regex matching treats UTF-8 characters as units, including `.` and empty matches.
-Native builds need an installed UTF-8 character locale; WASM includes one.
-
-For example, replacing `^|$` with `!` wraps `abc` as `!abc!`.
-
-`columns` may contain exact names or selector strings: `id:score`, `starts_with(score_)`, `ends_with(_id)`, `contains(temp)`, `matches(^score_)`, `where(numeric)`, strict `all_of(score,name)`, lenient `any_of(optional,score)`, exclusions with `!name` or `-name`, and boolean selector algebra such as `starts_with(score_)&where(numeric)`, `starts_with(score_)&!ends_with(raw)`, or `!(id:score)`. Ranges use input schema order and can be reversed. Helper matching is case-insensitive; exact names are case-sensitive. These selectors are resolved by the native schema-aware `select`, `relocate`, and `across` ops in `O(columns)` without retaining rows; SQL lowering rejects selector helpers without a known schema.
-
-Example: `ops.across(['starts_with(score_)'], { fn: 'round' })` replaces selected numeric columns per row; `ops.across(['name'], { functions: ['lower'], replace: false, names: '{col}_{fn}' })` appends templated columns. This is native/WASM row-local execution, not arbitrary lambdas or grouped dplyr evaluation.
-
-### Sorting and deduplication
-
-| Method | Description |
-|--------|-------------|
-| `ops.sort(columns)` | Sort rows. Prefix `-` for descending: `sort(['-age', 'name'])` |
-| `ops.unique(columns?)` | Deduplicate on specified columns |
-
-### Aggregation
-
-| Method | Description |
-|--------|-------------|
-| `ops.stats(statsList?, { exactLimit }?)` | `count`, `missing`, `complete_rate`, `min`, `max`, `sum`, `avg`, `stddev`, `var`, `skewness`, `kurtosis`, `median`, `p25`, `p75`, `distinct`, `hist`, `sample` |
-| `ops.scan(statsList?, { exactLimit }?)` | Same statistics with profiling defaults, including estimated distinct counts and a histogram. |
-| `ops.frequency(columns?, { maxValues, maxStateBytes, overflow, other, audit, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes }?)` | Value counts; `overflow: "other"` can emit bounded category-overflow audit records with privacy controls |
-| `ops.groupAgg(groupBy, aggs)` | Group by + aggregate. `count` on a column counts non-null values; `column: '*'` counts rows. |
-
-By default `stats` and `scan` compute exact quartiles through 256 numeric
-values, then compact sorted groups into weighted samples. Estimates can
-depend on row order. Use `ops.stats(['median'], { exactLimit: 10000 })`
-for exact binary64 ranks with linear interpolation. A column exceeding the
-limit fails the operation. Nulls do not count toward the limit.
-
-<!-- readme-test: js-api -->
-```js
-// Group aggregation
-ops.groupAgg(['city'], [
-  { column: 'price', func: 'sum', name: 'total' },
-  { column: 'price', func: 'avg', name: 'avg_price' },
-  { column: '*', func: 'count', name: 'rows' },
-])
-```
-
-### Sequential / window
-
-| Method | Description |
-|--------|-------------|
-| `ops.step(column, func, result?)` | Running aggregation: `running-sum`, `running-avg`, `running-min`, `running-max`, `lag` |
-| `ops.window(column, size, func, resultOrOptions?)` | Sliding window: `avg`, `sum`, `min`, `max`; options include `result`, `missing`, `onTypeError` |
-| `ops.rollingSum/rollingMean/rollingMin/rollingMax(column, size, { result, missing, onTypeError })` | Named trailing fixed-row numeric windows; default missing/non-numeric source fails |
-| `ops.rollingAny/rollingAll(column, size, { result, nulls })` | Boolean trailing windows; `nulls`: `ignore`, `false`, `true`, `propagate` |
-| `ops.lead(column, { offset, result })` | Lookahead N rows |
-| `ops.lag(column, { offset, result })` | Previous-row shift |
-| `ops.shift(column, { offset, result, type })` | Shift alias; `type='lag'` default or `type='lead'` |
-| `ops.rowid(columns, { result, sorted, maxKeys })` | Global or per-key 1-based row ids |
-| `ops.rleid(columns, { result })` | Consecutive run id by selected column(s) |
-
-### Reshape
-
-| Method | Description |
-|--------|-------------|
-| `ops.explode(column, delimiter?, { maxTokensPerRow, maxOutputRowsPerInputRow, maxOutputRowsPerBatch, maxTokenBytes })` | Split delimited string into rows with optional expansion caps |
-| `ops.split(column, names, delimiter?)` | Split column into multiple columns |
-| `ops.unpivot(columns, { maxOutputRowsPerInputRow, maxOutputRowsPerBatch })` | Wide to long (melt) with optional expansion caps |
-| `ops.stack(file, { tag, tagValue })` | Vertically concatenate another CSV file |
-
-`explode` caps fail fast with `maxTokensPerRow`, `maxOutputRowsPerInputRow`, `maxOutputRowsPerBatch`, or `maxTokenBytes` when a single row or batch would expand beyond the configured limit. `unpivot` supports `maxOutputRowsPerInputRow` and `maxOutputRowsPerBatch`.
-
-### Date/time
-
-| Method | Description |
-|--------|-------------|
-| `ops.datetime(column, extractOrOptions?)` | Extract parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`; accepts `{ extract, missing, onTypeError }` |
-| `ops.dateTrunc(column, trunc, { result, missing, onTypeError })` | Truncate to: `year`, `month`, `day`, `hour`, `minute`, `second` |
-
-### Other
-
-| Method | Description |
-|--------|-------------|
-| `ops.flatten()` | Flatten nested columns |
-| `ops.interpolate(column, { method, missing, onTypeError })` | Fill nulls in a numeric column; default missing/non-numeric source fails |
-| `ops.jsonExtract(path, result, { column, type })` | Extract JSON Pointer/simple JSONPath value into a new column |
-| `ops.jsonFilter(path, { op, value, column, type })` | Filter rows by JSON Pointer/simple JSONPath predicate |
-| `ops.jsonSchema(schema, { column, mode, result, audit, auditLimit, auditIncludeRow, auditColumns, auditRedact, auditHashColumns, auditMaxBytes, auditMaxCellBytes })` | Validate JSON text with a supported JSON Schema subset; filter-mode audit records support privacy controls |
-| `ops.jsonFlatten(fields, { column })` | Append declared JSON Pointer/simple JSONPath fields as bounded output columns |
-| `ops.reorder(columns)` | Alias for `select` |
-| `ops.dedup(columns?)` | Alias for `unique` |
-
-## Expressions
-
-Used in `filter`, `derive`, `validate`, and `assert`. Reference columns with `col('name')`.
-
-<!-- readme-test: js-api -->
-```js
-ops.filter(expr("col('age') > 25 and contains(col('name'), 'A')"))
-ops.derive({
-  full:  expr("concat(col('first'), ' ', col('last'))"),
-  grade: expr("if(col('score')>=90, 'A', if(col('score')>=80, 'B', 'C'))"),
-})
-```
-
-### Available functions
-
-| Category | Functions |
-|----------|-----------|
-| Arithmetic | `+` `-` `*` `/` |
-| Comparison | `>` `>=` `<` `<=` `==` `!=` |
-| Logic | `and` `or` `not` |
-| String | `upper(s)` `lower(s)` `initcap(s)` `len(s)` `trim(s)` `left(s,n)` `right(s,n)` `concat(a,b,...)` `replace(s,old,new)` `slice(s,start,len)` `pad_left(s,w)` `pad_right(s,w)` |
-| Predicates | `starts_with(s,prefix)` `ends_with(s,suffix)` `contains(s,sub)` `between(x,left,right)` `inrange(x,left,right)` |
-| Date/time | `year(x)` `month(x)` `day(x)` `hour(x)` `minute(x)` `second(x)` `weekday(x)` `epoch(x)` `date_trunc(x,unit)` |
-| Conditional | `if(cond,then,else)` `case_when(cond,value,...,default)` `case_match(value,key,result,...,default)` `if_any(pred,...)` `if_all(pred,...)` `coalesce(a,b,...)` `nullif(a,b)` |
-| Math | `abs(x)` `round(x)` `floor(x)` `ceil(x)` `sign(x)` `pow(x,y)` `sqrt(x)` `log(x)` `exp(x)` `mod(a,b)` `greatest(a,b,...)` `least(a,b,...)` |
-
-Aliases: `substr`=`slice`, `length`=`len`, `lpad`=`pad_left`, `rpad`=`pad_right`, `min`=`least`, `max`=`greatest`. Date/time functions are row-local and accept date/timestamp values plus parseable date/timestamp strings; `weekday()` returns `0=Sunday` through `6=Saturday`.
-
-<!-- readme-test: js-api -->
-```js
-ops.derive({
-  year: expr("year(col('date'))"),
-  monthStart: expr("date_trunc(col('date'), 'month')"),
-})
-```
-
-## Recipes
-
-Built-in named pipelines for common tasks. Use by name:
-
-<!-- readme-test: js-api -->
-```js
-const result = await pipeline('preview').run({ inputFile: 'data.csv' })
-const frequencies = await pipeline('freq').run({ inputFile: 'data.csv' })
-```
-
-| Recipe | Pipeline | Description |
-|--------|----------|-------------|
-| `profile` | `csv \| stats \| csv` | Default per-column statistics |
-| `preview` | `csv \| head 10 \| csv` | First 10 rows |
-| `schema` | `csv \| head 0 \| csv` | Column names only |
-| `sniff` | `csv \| schema infer rows=1000 \| csv` | Bounded-memory schema/type/nullability sniff |
-| `summary` | `csv \| stats count,min,max,avg,stddev \| csv` | Summary statistics |
-| `count` | `csv \| stats count \| csv` | Non-null count per column |
-| `cardinality` | `csv \| stats count,distinct \| csv` | Non-null count and estimated distinct values per column |
-| `distro` | `csv \| stats min,p25,median,p75,max \| csv` | Five-number summary |
-| `freq` | `csv \| frequency \| csv` | Value frequency |
-| `dedup` | `csv \| dedup \| csv` | Remove duplicates |
-| `clean` | `csv \| trim \| csv` | Trim whitespace |
-| `sample` | `csv \| sample 100 \| csv` | Random 100 rows |
-| `head` | `csv \| head 20 \| csv` | First 20 rows |
-| `tail` | `csv \| tail 20 \| csv` | Last 20 rows |
-| `csv2json` | `csv \| jsonl` | CSV to JSONL |
-| `json2csv` | `jsonl \| csv` | JSONL to CSV |
-| `tsv2csv` | `csv delimiter="\t" \| csv` | TSV to CSV |
-| `csv2tsv` | `csv \| csv delimiter="\t"` | CSV to TSV |
-| `look` | `csv \| table` | Pretty-print table |
-| `histogram` | `csv \| stats hist \| csv` | Distribution histograms |
-| `hash` | `csv \| hash \| csv` | Row hash for change detection |
-| `samples` | `csv \| stats sample \| csv` | Sample values per column |
-
-List all recipes programmatically:
-
-```js
-import { recipes } from 'tranfi'
-
-for (const r of await recipes()) {
-  console.log(`${r.name.padEnd(15)} ${r.description}`)
-}
-```
-
-
-## Memory policy
-
-Native Node/WASM execution rejects full-input blocking steps such as `sort`, `pivot`, `normalize`, `acf`, and table encoding unless you opt in for known-small data:
-
-<!-- readme-test: js-api -->
-```js
-await pipeline('csv | sort age | csv').run({ inputFile: 'small.csv', allowBlocking: true })
-```
-
-For capped key-state operators, pass `memory` to validate the conservative native state estimate before execution:
-
-<!-- readme-test: js-api -->
-```js
-await pipeline('csv | unique city max_keys=10000 | csv').run({ inputFile: 'data.csv', memory: '64MB' })
-```
-
-Native Node execution supports spill-backed `sort`, capped unsorted `pivot`, unsorted `unique`/`dedup`, unsorted `group-agg`, capped unsorted `join` inner/left, unsorted `semi-join`/`anti-join`, unsorted set operations, and duplicate-eliminating `union` when `spillDir` is provided. `run()`, `iterChunks()`, `toReadable()`, and `writeTo()` drain finish-time merge output through N-API `finishStep()` instead of waiting for one whole `finish()`. Standalone WASM supports `allowBlocking` and `memory`, but rejects `spillDir` because browser/WASM spill storage would occupy WASM memory. Use the Node native addon, CLI/direct C, or `{ engine: 'duckdb' }` for external spill; with DuckDB, `memory` maps to `memory_limit` and `spillDir` maps to `temp_directory`.
-
-Plan-internal file reads are denied by default in Node and WASM. Pass `allowFs: true` for trusted local lookup files used by `join`, set operations, `union`, or `stack`; pass both `allowFs: true` and `allowRulesFile: true` for `validate rules_file=...`; pass `workspaceRoot` to pin resolved core plan paths inside a trusted directory. Supplying `spillDir` opts into local filesystem spill for Node native execution; standalone WASM still rejects spill. `inputFile` and `inputFiles` are host source adapters and are not controlled by `allowFs`.
-
-## DuckDB engine
-
-Run pipelines on DuckDB instead of the native C streaming core. The DSL is transpiled to SQL in C, then executed by DuckDB.
-
-The DuckDB execution adapters accept CSV input and output. They support
-`header` and `delimiter` on both ends and `infer=false`, `skip`, and `n_max`
-on input. Headerless input uses `col1`, `col2`, and so on. DuckDB controls
-batching and type inference and disambiguates duplicate column names.
-Other codecs and unsupported CSV options fail
-before the adapter opens the input. Standalone SQL expects an existing
-`input_data` relation and leaves file handling to the caller.
-
-```bash
-npm install duckdb
-```
-
-<!-- readme-test: js-data -->
-```js
-import { pipeline, compileToSql } from 'tranfi'
-
-// Run a pipeline via DuckDB
-const result = await pipeline('csv | filter "age > 25" | sort -age | csv', { engine: 'duckdb' })
-  .run({ inputFile: 'data.csv' })
-
-// Or with string/Buffer input
-const result2 = await pipeline('csv | head 10 | csv', { engine: 'duckdb' })
-  .run({ input: csvString })
-```
-
-### SQL transpilation
-
-Generate SQL directly from DSL strings:
-
-<!-- readme-test: js-sql -->
-```js
-const sql = await compileToSql(
-  'csv | filter "col(age) > 25" | sort -age | head 10 | csv',
-  { dialect: 'duckdb' }
-)
-console.log(sql)
-// WITH
-//   step_1 AS (SELECT * FROM input_data WHERE ("age" > 25)),
-//   step_2 AS (SELECT * FROM step_1 ORDER BY "age" DESC LIMIT 10)
-// SELECT * FROM step_2
-```
-
-DuckDB is the only implemented SQL dialect today. `dialect: 'sqlite'` and
-`dialect: 'postgres'` are recognized but rejected until those dialects have
-their own compatibility tests and SQL-generation rules.
-
-### Browser (WASM + DuckDB-WASM)
-
-In the browser, use `@duckdb/duckdb-wasm` with the Tranfi WASM module.
-Use a browser with WebAssembly exception handling. Serve
-`duckdb-browser-eh.worker.js` and `duckdb-eh.wasm` from the same package's
-`dist/` directory at your site's root. With the MVP build of DuckDB-WASM
-1.32.0, a missing column in Chromium produced `_setThrew is not defined`
-and the worker kept the CSV file open. The EH build returned the column error.
-
-<!-- readme-test: browser -->
-```js
-import createTranfi from 'tranfi/wasm'
-import * as duckdb from '@duckdb/duckdb-wasm'
-
-const tf = await createTranfi()
-
-// SQL generation (synchronous, no DuckDB needed)
-const sql = tf.compileToSql('csv | filter "age > 25" | csv', { dialect: 'duckdb' })
-
-const csvData = 'name,age\nAlice,30\nBetty,20\n'
-const worker = new Worker('/duckdb-browser-eh.worker.js')
-const db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker)
-try {
-  await db.instantiate('/duckdb-eh.wasm')
-  const result = await tf.runDuckDB(db, 'csv | filter "age > 25" | csv', csvData)
-  console.log(result.outputText)
-  console.log(result.rows)
-} finally {
-  await db.terminate()
-}
-```
-
-`runDuckDB` accepts a string, a `Uint8Array` or a browser `File`. It copies
-input bytes before transferring them to the worker and registers files by
-handle. Each run closes its connection and requests removal of its temporary
-file. If a query and cleanup both fail, the first entry in `AggregateError.errors`
-is the query failure. The caller owns the database and can reuse it across runs.
-
-## Advanced
-
-### Lossless recipe editing
-
-`parseDsl(text)` returns the JSON plan as written, without execution optimizations.
-`compileDsl(text)` still prepares an executable plan: for example, it can fuse
-`sort -x | head 2` into `top 2 x`. Use `parseDsl` when editing steps.
-
-```js
-import { parseDsl, formatDsl } from 'tranfi'
-const plan = JSON.parse(await parseDsl('csv | sort -x | head 2 | csv'))
-const text = await formatDsl(plan) // also accepts a JSON string
-```
-
-These functions are available through the browser/WASM runtime too. They never
-read input data or execute operations. Parsing is syntactic, not execution or
-schema validation. Aliases and whitespace may be normalized.
-
-Formatting uses the existing pipe grammar and verifies the resulting operation
-names and arguments by parsing them again. If a setting has no exact spelling,
-it throws instead of omitting it. Arbitrary nested arguments, embedded double
-quotes, NUL characters, and project metadata such as disabled steps are not
-representable. Preserve the original plan/project when formatting fails. Known
-compiler annotations (memory, emission and schema estimates) are not recipe
-settings and are regenerated rather than encoded in the text.
-
-### DSL compilation
-
-```js
-import { compileDsl, saveRecipe, loadRecipe, codec, ops } from 'tranfi'
-
-// Compile DSL to JSON plan
-const json = await compileDsl('csv | filter "col(age) > 25" | sort -age | csv')
-
-// Save / load recipes
-await saveRecipe([codec.csv(), ops.head(10), codec.csvEncode()], 'preview.tranfi')
-const p = await loadRecipe('preview.tranfi')
-const result = await p.run({ inputFile: 'data.csv' })
-```
-
-### Side channels
-
-Every pipeline produces four output channels:
-
-- **output** -- main pipeline result
-- **errors** -- rows that failed processing
-- **stats** -- newline-delimited execution statistics: run summary plus per-step counters, state estimates, and warnings
-- **samples** -- reserved for sampling operators
-
-<!-- readme-test: js-pipeline -->
-```js
-const result = await p.run({ inputFile: 'data.csv' })
-console.log(result.statsText)   // newline-delimited JSON: summary plus step_stats/state_bytes_estimate/warnings
-```
-
-### Pipeline from JSON
-
-```js
-import { loadRecipe } from 'tranfi'
-
-const p = await loadRecipe({
-  steps: [
-    { op: 'codec.csv.decode', args: {} },
-    { op: 'head', args: { n: 5 } },
-    { op: 'codec.csv.encode', args: {} },
-  ]
-})
-```
-
-### Backend selection
-
-The package automatically selects the best backend:
-
-1. **N-API** (Node.js) -- native C addon, fastest, used when available
-2. **WASM** (browsers/fallback) -- same C core compiled to WebAssembly, single-file module
-3. **DuckDB** (opt-in) -- SQL execution via `{ engine: 'duckdb' }`, requires `npm install duckdb`
-
-```js
-// Force WASM backend (e.g., for testing)
-import createTranfi from 'tranfi/wasm'
-const tf = await createTranfi()
-```
-
-## Architecture
-
-Node, Python, CLI and WASM use the same C11 engine. It processes columnar batches
-with typed columns (`bool`, `int64`, `float64`, `string`, `date`, `timestamp`)
-and per-cell null bitmaps.
-
-| Need | Node API behavior |
-|------|-------------------|
-| Stream input | `run({ inputFile })` uses `createReadStream()` and drains output after each push and incremental finish boundary |
-| Avoid collecting all output | Use `inputStream`, `toReadable()`, `writeTo()`, `iterChunks()`, or `onOutput` with `collectOutput: false` |
-| Read gzip | `.gz` files use `zlib.createGunzip()`; override with `compression: "none"` or `"gzip"` for `inputFile`/`inputStream` |
-| Permit a blocking operation | Set `allowBlocking: true` or use a supported `spillDir` path |
-| Cap retained key state | Supply caps and check the plan with `memory: "64MB"` |
-| Allow plan file reads | Supply explicit host-policy options |
-
-Input streaming still collects the final output by default. Choose a streaming
-sink for large outputs; row-local and bounded-state operators stream under the
-default strict native memory policy.
-
-### Robust prepared transforms
-
-Numeric normalization accepts `robust` (median centering, IQR scaling) and
-`robust_smooth` (the same, followed by `z / sqrt(1 + (z/3)^2)`). Quartiles use
-linear interpolation after imputation. A zero IQR uses half the fitted range;
-constant training columns map to zero. Positive scales are used as fitted,
-including very small scales. Imported plans keep their saved scales.
-Exact order statistics obey the existing
-allocation and resident-state limits.
-
-Categorical `encode.op: "onehot_binary"` compresses exactly two fitted categories
-into one signed column: sorted first +1, second -1. With `impute.op: "none"`
-and `unknown: "all_zero"`, missing and unseen values map to zero. Other
-cardinalities, or an explicit other-category output, use ordinary one-hot columns.
-Signed output fields use role `binary`; their category identifies the +1 value.
-The recipe, statistics and output schema survive plan export/import.
-
-### String categories
-
-Declare a schema field with `dtype: "utf8"` and a categorical recipe with label,
-one-hot or signed binary encoding. Supply its `data` as a string array.
-Mark missing cells with `null` and a cleared bit in the validity bitmap.
-Empty strings are valid categories. NUL and invalid Unicode are rejected.
-
-The TFTR plan saves the discovered or fixed dictionary, mode and unknown-value
-policy. Older readers that only support discovery for strings reject fixed
-UTF-8 plans. Transform limits bound category counts, string bytes, retained
-memory and output width.
-
-### CSV identity and JavaScript integer boundaries
+#### CSV identity and JavaScript integer boundaries
 
 Use `codec.csv({ infer: false })` or `csv infer=false` to keep literal fields.
 From 0.3.0, a decimal such as `12.5` after 1,500 integer prices widens the
@@ -983,7 +799,7 @@ Use `codec.csv({ stringColumns: ['id'] })` or `csv string_columns=id` to preserv
 `001` while inferring prices. `setdiff`, `intersect` and their `-all` variants
 also read the matching lookup key as text. To specify the price type
 explicitly, use `csv infer=false | cast price=float64 | csv`.
-The corresponding Cast step is `ops.cast({ price: 'float64' })`. Invalid targets such as
+The corresponding `cast` step is `ops.cast({ price: 'float64' })`. Invalid targets such as
 `f64` fail plan validation under every error policy. A missing source column
 fails when the input schema becomes known.
 
@@ -991,24 +807,347 @@ Use `codec.jsonlEncode({ safeIntegers: true })` or `jsonl safe_integers=true`
 before JavaScript JSON parsing to encode int64 values outside the safe integer
 range as decimal strings. Other numbers and the default JSONL format are unchanged.
 
-### Selected columns and typed batch scanning
+Nested JSON objects and arrays retain their numeric tokens. Extract an ID
+as text to preserve its spelling. Use `type=int` in the DSL only for signed
+64-bit integer literals.
+
+### Operators
+
+[Filter](#row-filtering) · [Rank and sort](#sorting-and-deduplication) ·
+[Columns](#column-operations) · [Aggregate](#aggregation) ·
+[Join and compare](#joins-and-set-operations) · [Validate](#validation-and-side-channels) ·
+[Windows](#sequential-and-window-operations) · [Preprocess](#numeric-and-categorical-data) ·
+[Reshape](#reshape) · [Dates](#date-and-time) · [JSON](#json)
+
+Each `ops` call builds a step for `pipeline`. Brackets indicate optional
+arguments. Pass the options in the last column as a single object, for
+example `ops.sample(20, { seed: 7 })`. Use `undefined` for an omitted
+positional argument before options, as in `ops.stats(undefined, { exactLimit: 10000 })`.
+
+Where the table lists *audit fields*, you can control row inclusion,
+column selection, redaction, hashing and payload limits with
+`auditIncludeRow`, `auditColumns`, `auditRedact`, `auditHashColumns`, `auditMaxBytes`, `auditMaxCellBytes`.
+
+#### Row filtering
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.filter(expression, [options])` | Keep rows that satisfy the expression | `audit: false`, `auditLimit`, *audit fields* |
+| `ops.grep(pattern, [options])` | Match a substring or regular expression | `invert: false`, `column: '_line'`, `regex: false` |
+| `ops.head(n)` | Take the first n rows | — |
+| `ops.tail(n)` | Keep the last n rows | — |
+| `ops.skip(n)` | Drop the first n rows | — |
+| `ops.sample(n, [options])` | Reservoir sample with a fixed seed or `'random'` | `seed: 0` |
+
+#### Sorting and deduplication
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.sort(columns)` | Sort by one or more columns. Prefix a name with `-` for descending order | — |
+| `ops.top(n, column, desc = true)` | Rank on a single column | — |
+| `ops.topK(n, column)` | Take the n largest values | — |
+| `ops.bottomK(n, column)` | Take the n smallest values | — |
+| `ops.sliceHead(n)` | Alias for `head` | — |
+| `ops.sliceTail(n)` | Alias for `tail` | — |
+| `ops.sliceMin(column, n = 1, [options])` | Take the n smallest values | `withTies: false` |
+| `ops.sliceMax(column, n = 1, [options])` | Take the n largest values | `withTies: false` |
+| `ops.unique([columns], [options])` | Keep the first row for each key | `maxKeys`, `maxStateBytes`, `sorted: false`, `mode`, `approx: false`, `bloomBytes`, `bloomHashes` |
+| `ops.dedup([columns], [options])` | Alias for `unique` | `maxKeys`, `maxStateBytes`, `sorted: false`, `mode`, `approx: false`, `bloomBytes`, `bloomHashes` |
+
+Ranking keeps input order for ties and returns at most n rows. `withTies: true` is unsupported.
+`sorted` on deduplication or grouping assumes equal keys are consecutive.
+
+#### Column operations
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.select(columns)` | Keep columns in the requested order | — |
+| `ops.reorder(columns)` | Alias for `select` | — |
+| `ops.relocate(columns, [options])` | Move columns before or after another column | `before`, `after` |
+| `ops.rename(mapping)` | Map existing names to new names | — |
+| `ops.derive(columns)` | Map output names to expressions | — |
+| `ops.across(columns, [options])` | Apply functions to selected columns | `functions`, `fn`, `names`, `replace` |
+| `ops.sourceName([options])` | Append the current source path or name | `result: '_source'`, `defaultValue: ''` |
+| `ops.cast(mapping, [options])` | Map column names to target types | `onError`, `audit: false`, `auditLimit`, *audit fields* |
+| `ops.trim([columns])` | Strip surrounding whitespace | — |
+| `ops.fillNull(mapping, [options])` | Supply a replacement per column | `audit: false`, `auditLimit`, *audit fields* |
+| `ops.fillDown([columns])` | Carry the last non-null value forward | — |
+| `ops.clip(column, [options])` | Clamp values to a range | `min`, `max` |
+| `ops.replace(column, pattern, replacement, [options])` | Replace literal or regex matches | `regex: false`, `audit: false`, `auditLimit`, *audit fields* |
+| `ops.hash([columns])` | Append a DJB2 row hash in `_hash` | — |
+
+`select`, `relocate` and `across` accept exact names, ranges (`id:score`),
+`starts_with(score_)`, `ends_with(_id)`, `contains(temp)`, `matches(^score_)`,
+`where(numeric)`, strict `all_of(score,name)` and lenient `any_of(optional,score)`.
+Exclude with `!name` or `-name`, or combine selectors, for example
+`starts_with(score_)&!ends_with(raw)`. Names are case-sensitive. Helpers
+ignore case. Ranges follow input order and can be reversed.
+
+`ops.across(['starts_with(score_)'], { fn: 'round' })` replaces selected numeric columns per row. `ops.across(['name'], { functions: ['lower'], replace: false, names: '{col}_{fn}' })` appends templated columns.
+
+`replace` changes string cells and leaves nulls and non-string cells unchanged.
+A missing target column is an error when its input schema is known. Regex mode
+uses POSIX extended expressions: `^` refers to the start of the original cell,
+so replacing `^1` with `a` turns `111` into `a11`. An empty replacement deletes matches.
+Regex matching treats UTF-8 characters as units, including `.` and empty matches.
+Native builds need an installed UTF-8 character locale; WASM includes one.
+
+For example, replacing `^|$` with `!` wraps `abc` as `!abc!`.
+
+#### Aggregation
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.stats([statsList], [options])` | Compute selected statistics per column | `exactLimit` |
+| `ops.scan([statsList], [options])` | Profile columns with histogram and distinct count estimates | `exactLimit` |
+| `ops.frequency([columns], [options])` | Count rows by value or key | `maxValues`, `maxStateBytes`, `mode`, `approx`, `overflow`, `other`, `audit: false`, `auditLimit`, *audit fields* |
+| `ops.groupAgg(groupBy, aggs, [options])` | Compute named aggregates for each group | `maxGroups`, `maxStateBytes`, `sorted: false` |
+
+`stats` and `scan` accept `count`, `missing`, `complete_rate`, `min`, `max`,
+`sum`, `avg`, `stddev`, `var`, `skewness`, `kurtosis`, `median`, `p25`,
+`p75`, `distinct`, `hist` and `sample`.
+
+By default `stats` and `scan` compute exact quartiles through 256 numeric
+values, then compact sorted groups into weighted samples. Estimates can
+depend on row order. Use `ops.stats(['median'], { exactLimit: 10000 })`
+for exact binary64 ranks with linear interpolation. A column exceeding the
+limit fails the operation. Nulls do not count toward the limit.
+
+For grouped data, use `sum`, `avg` (`mean`), `count`, `min` or `max`.
+`count` on `*` counts rows. On a column it counts non-null values.
+The default output name is `column_function`. In the DSL, write
+`group-agg city price:sum price:avg *:count`.
 
 ```js
-import tranfi from 'tranfi' // native first, WASM fallback in Node
-import { createReadStream } from 'node:fs'
-const file = createReadStream('observations.csv')
-const table = await tranfi.readColumns(file, {
-  columns: ['x', 'label'],
-  stringColumns: ['label'], // preserve labels such as 001
-  columnNulls: { x: ['', 'NA'] },
-  inferBatches: true, // collected tables reconcile empty/int/float batches
-  safeIntegers: true, // reject integer tokens that would lose precision
-  maxCells: 2_000_000, // optional additional consumer constraint
-  maxBytes: 64 * 1024 * 1024
+import { ops } from 'tranfi'
+ops.groupAgg(['city'], [
+  { column: 'price', func: 'sum', name: 'total' },
+  { column: 'price', func: 'avg', name: 'avg_price' },
+  { column: '*', func: 'count', name: 'rows' },
+])
+```
+
+#### Joins and set operations
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.join(file, on, [options])` | Attach matching lookup columns using an inner or left join | `how: 'inner'`, `maxLookupRows`, `maxLookupKeys`, `maxLookupBytes`, `maxStateBytes`, `maxMatchesPerRow`, `maxOutputRows`, `sorted: false` |
+| `ops.semiJoin(file, on, [options])` | Keep left rows with a match | `maxLookupRows`, `maxLookupKeys`, `maxLookupBytes`, `maxStateBytes`, `maxOutputRows`, `sorted: false` |
+| `ops.antiJoin(file, on, [options])` | Keep left rows without a match | `maxLookupRows`, `maxLookupKeys`, `maxLookupBytes`, `maxStateBytes`, `maxOutputRows`, `sorted: false` |
+| `ops.intersect(file, [options])` | Keep one left row per shared key | `columns`, `maxLookupRows`, `maxLookupKeys`, `maxLookupBytes`, `maxOutputKeys`, `maxStateBytes`, `sorted: false` |
+| `ops.setdiff(file, [options])` | Keep one left row per key absent from the lookup | `columns`, `maxLookupRows`, `maxLookupKeys`, `maxLookupBytes`, `maxOutputKeys`, `maxStateBytes`, `sorted: false` |
+| `ops.intersectAll(file, [options])` | Keep the smaller of the two counts per key | `columns`, `maxLookupRows`, `maxLookupKeys`, `maxLookupBytes`, `maxStateBytes`, `sorted: false` |
+| `ops.setdiffAll(file, [options])` | Subtract matching occurrences, down to zero | `columns`, `maxLookupRows`, `maxLookupKeys`, `maxLookupBytes`, `maxStateBytes`, `sorted: false` |
+| `ops.union(file, [options])` | Append and deduplicate | `columns`, `maxLookupRows`, `maxLookupBytes`, `maxOutputKeys`, `maxStateBytes`, `sorted: false` |
+| `ops.unionAll(file, [options])` | Append all rows, including duplicates | `maxLookupRows`, `maxLookupBytes` |
+| `ops.stack(file, [options])` | Append a file with an optional source tag | `tag`, `tagValue` |
+
+Use `allowFs: true` for a trusted lookup file. For set operations, omitting
+`columns` compares all columns. If IDs can contain leading zeros, read the
+left key as text. `intersect`, `setdiff` and the two variants that count
+duplicates then read the corresponding lookup key as text too.
+
+#### Validation and side channels
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.validate([expression], [options])` | Append `_valid` and optionally check failure limits | `audit: false`, `auditLimit`, `maxFailures`, `maxFailureRate`, `warnFailureRate`, `name`, `message`, `rules`, `rulesFile`, *audit fields* |
+| `ops.assert([expression], [options])` | Enforce a row condition or an aggregate constraint | `action: 'fail'`, `name: 'assert'`, `message: ''`, `result: '_assert'`, `audit: false`, `auditLimit`, `aggregate`, `op`, `value`, `column`, `tolerance`, `rel`, *audit fields* |
+| `ops.quarantine(expression, [options])` | Send matching rows to `errors` and remove them from the main output | `name`, `message`, *audit fields* |
+| `ops.schema([options])` | Check types, nulls, ranges, patterns and allowed values | `baseline`, `columns`, `required`, `nonNull`, `nullable`, `values`, `min`, `max`, `regex`, `mode: 'fail'`, `name: 'schema'`, `message: ''`, `result: '_schema'`, `audit: false`, `auditLimit`, `maxRegexPatternBytes`, `maxRegexCellBytes`, `allowExtraColumns`, `requireValuesSeen`, *audit fields* |
+| `ops.schemaInfer([options])` | Report types and nullability for up to 10,000 rows by default | `rows` |
+| `ops.tee([options])` | Copy selected rows to a side channel as JSON Lines | `expr`, `channel: 'samples'`, `columns`, `limit: 1000`, `every: 1`, `name: 'tee'`, `includeRow: true`, *audit fields* |
+
+#### Sequential and window operations
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.step(column, func, [resultOrOptions])` | Compute a running sum, average, minimum, maximum or lag | — |
+| `ops.window(column, size, func, [resultOrOptions])` | Apply a function over a fixed window | — |
+| `ops.rollingSum(column, size, [options])` | Sum a sliding window | `result`, `missing`, `onTypeError` |
+| `ops.rollingMean(column, size, [options])` | Average a sliding window | `result`, `missing`, `onTypeError` |
+| `ops.rollingMin(column, size, [options])` | Minimum in a sliding window | `result`, `missing`, `onTypeError` |
+| `ops.rollingMax(column, size, [options])` | Maximum in a sliding window | `result`, `missing`, `onTypeError` |
+| `ops.rollingAny(column, size, [options])` | Test whether any value is true | `result`, `nulls: 'ignore'` |
+| `ops.rollingAll(column, size, [options])` | Test whether all values are true | `result`, `nulls: 'ignore'` |
+| `ops.lead(column, [options])` | Read a later row | `offset: 1`, `result` |
+| `ops.lag(column, [options])` | Read an earlier row | `offset: 1`, `result` |
+| `ops.shift(column, [options])` | Choose lag or lead by type | `offset: 1`, `result`, `type: 'lag'` |
+| `ops.rowid([columns], [options])` | Number rows globally or within each key | `result`, `sorted: false`, `maxKeys`, `maxStateBytes` |
+| `ops.rleid(columns, [options])` | Number consecutive runs of the same key | `result` |
+
+Running functions include `running-sum`, `running-avg`, `running-min`,
+`running-max` and `lag`. For `step` and `window` the last argument can be a result name or an object with `result`, `missing` and `onTypeError`.
+
+#### Numeric and categorical data
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.bin(column, boundaries, [options])` | Assign intervals by boundary values | `missing`, `onTypeError` |
+| `ops.normalize(columns, [options])` | Scale by min-max or z-score over the input | `method: 'minmax'`, `audit: false`, `auditLimit`, `missing`, `onTypeError`, *audit fields* |
+| `ops.onehot(column, [options])` | Create indicator columns | `drop: false`, `categories`, `maxCategories`, `unknown`, `maxStateBytes` |
+| `ops.labelEncode(column, [options])` | Map categories to integers | `result`, `categories`, `maxCategories`, `unknown`, `maxStateBytes` |
+| `ops.interpolate(column, [options])` | Fill gaps using neighboring values | `method: 'linear'`, `missing`, `onTypeError` |
+| `ops.ewma(column, alpha, [options])` | Compute an exponentially weighted moving average | `result`, `missing`, `onTypeError` |
+| `ops.anomaly(column, [options])` | Flag anomalies by streaming z-score | `threshold: 3.0`, `result`, `missing`, `onTypeError` |
+| `ops.acf(column, [options])` | Compute an autocorrelation table | `lags: 20`, `missing`, `onTypeError` |
+
+A full normalization, interpolation or autocorrelation needs permission
+to buffer input. For `onehot`, supply `categories` when later batches might
+introduce new values. The CSV encoder rejects a change in output columns.
+
+#### Reshape
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.explode(column, [delimiter], [options])` | Split a field into rows | `maxTokensPerRow`, `maxOutputRowsPerInputRow`, `maxOutputRowsPerBatch`, `maxTokenBytes` |
+| `ops.split(column, names, [delimiter])` | Split a field into named columns | — |
+| `ops.unpivot(columns, [options])` | Turn selected columns into name and value rows | `maxOutputRowsPerInputRow`, `maxOutputRowsPerBatch` |
+| `ops.pivot(nameColumn, valueColumn, [options])` | Turn categories into columns | `agg`, `categories`, `maxCategories`, `sorted: false` |
+
+#### Date and time
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.datetime(column, [extract], [options])` | Extract date or time parts | `extract`, `missing`, `onTypeError` |
+| `ops.dateTrunc(column, trunc, [options])` | Truncate to year, month, day, hour, minute or second | `result`, `missing`, `onTypeError`, `on_type_error` |
+
+#### JSON
+
+| Call | Effect | Options |
+|---|---|---|
+| `ops.jsonExtract(path, result, [options])` | Read a JSON Pointer or simple JSONPath into a column | `column: '_line'`, `type: 'string'` |
+| `ops.jsonFilter(path, [options])` | Test a path or compare its value | `op: 'exists'`, `value`, `column: '_line'`, `type: 'auto'` |
+| `ops.jsonSchema(schema, [options])` | Check JSON text against the supported JSON Schema subset | `column: '_line'`, `mode: 'annotate'`, `result: '_valid'`, `audit: false`, `auditLimit`, *audit fields* |
+| `ops.jsonFlatten(fields, [options])` | Append one column per declared path | `column: '_line'` |
+| `ops.flatten()` | Pass rows through unchanged. Use `jsonFlatten` for nested fields | — |
+
+### Expressions
+
+Used in `filter`, `derive`, `validate`, and `assert`. Reference columns with `col('name')`.
+
+```js
+import { ops, expr } from 'tranfi'
+
+ops.filter(expr("col('age') > 25 and contains(col('name'), 'A')"))
+ops.derive({
+  full:  expr("concat(col('first'), ' ', col('last'))"),
+  grade: expr("if(col('score')>=90, 'A', if(col('score')>=80, 'B', 'C'))"),
 })
 ```
 
-In browsers, the same methods are on `await require('tranfi/wasm')()`.
+#### Available functions
+
+| Category | Functions |
+|----------|-----------|
+| Arithmetic | `+` `-` `*` `/` |
+| Comparison | `>` `>=` `<` `<=` `==` `!=` |
+| Logic | `and` `or` `not` |
+| String | `upper(s)` `lower(s)` `initcap(s)` `len(s)` `trim(s)` `left(s,n)` `right(s,n)` `concat(a,b,...)` `replace(s,old,new)` `slice(s,start,len)` `pad_left(s,w)` `pad_right(s,w)` |
+| Predicates | `starts_with(s,prefix)` `ends_with(s,suffix)` `contains(s,sub)` `between(x,left,right)` `inrange(x,left,right)` |
+| Date/time | `year(x)` `month(x)` `day(x)` `hour(x)` `minute(x)` `second(x)` `weekday(x)` `epoch(x)` `date_trunc(x,unit)` |
+| Conditional | `if(cond,then,else)` `case_when(cond,value,...,default)` `case_match(value,key,result,...,default)` `if_any(pred,...)` `if_all(pred,...)` `coalesce(a,b,...)` `nullif(a,b)` |
+| Math | `abs(x)` `round(x)` `floor(x)` `ceil(x)` `sign(x)` `pow(x,y)` `sqrt(x)` `log(x)` `exp(x)` `mod(a,b)` `greatest(a,b,...)` `least(a,b,...)` |
+
+Aliases: `substr`=`slice`, `length`=`len`, `lpad`=`pad_left`, `rpad`=`pad_right`, `min`=`least`, `max`=`greatest`. Date/time functions are row-local and accept date/timestamp values plus parseable date/timestamp strings; `weekday()` returns `0=Sunday` through `6=Saturday`.
+
+```js
+import { ops, expr } from 'tranfi'
+
+ops.derive({
+  year: expr("year(col('date'))"),
+  monthStart: expr("date_trunc(col('date'), 'month')"),
+})
+```
+
+### Recipes
+
+Pass a built-in name to `pipeline`. The `look` recipe requires blocking permission.
+
+```js
+import { pipeline } from 'tranfi'
+
+const result = await pipeline('preview').run({ inputFile: 'data.csv' })
+const frequencies = await pipeline('freq').run({ inputFile: 'data.csv' })
+```
+
+| Recipe | Pipeline | Description |
+|--------|----------|-------------|
+| `profile` | `csv \| stats \| csv` | Default per-column statistics |
+| `preview` | `csv \| head 10 \| csv` | First 10 rows |
+| `schema` | `csv \| head 0 \| csv` | Column names only |
+| `sniff` | `csv \| schema infer rows=1000 \| csv` | Bounded-memory schema/type/nullability sniff |
+| `summary` | `csv \| stats count,min,max,avg,stddev \| csv` | Summary statistics |
+| `count` | `csv \| stats count \| csv` | Non-null count per column |
+| `cardinality` | `csv \| stats count,distinct \| csv` | Non-null count and estimated distinct values per column |
+| `distro` | `csv \| stats min,p25,median,p75,max \| csv` | Five-number summary |
+| `freq` | `csv \| frequency \| csv` | Value frequency |
+| `dedup` | `csv \| dedup \| csv` | Remove duplicates |
+| `clean` | `csv \| trim \| csv` | Trim whitespace |
+| `sample` | `csv \| sample 100 \| csv` | Up to 100 rows, fixed seed |
+| `head` | `csv \| head 20 \| csv` | First 20 rows |
+| `tail` | `csv \| tail 20 \| csv` | Last 20 rows |
+| `csv2json` | `csv \| jsonl` | CSV to JSONL |
+| `json2csv` | `jsonl \| csv` | JSONL to CSV |
+| `tsv2csv` | `csv delimiter="\t" \| csv` | TSV to CSV |
+| `csv2tsv` | `csv \| csv delimiter="\t"` | CSV to TSV |
+| `look` | `csv \| table` | Pretty-print table |
+| `histogram` | `csv \| stats hist \| csv` | Distribution histograms |
+| `hash` | `csv \| hash \| csv` | Row hash for change detection |
+| `samples` | `csv \| stats sample \| csv` | Sample values per column |
+
+List recipe names and descriptions at runtime.
+
+```js
+import { recipes } from 'tranfi'
+
+for (const r of await recipes()) {
+  console.log(`${r.name.padEnd(15)} ${r.description}`)
+}
+```
+
+### Prepared transform API
+
+The [fitting example](#prepared-reusable-transforms) shows the shape of the
+recipe, input schema and table. The classes are synchronous. Each handle
+supports `close()` and `dispose()`. Close it in a `finally` block.
+
+| Call | Result |
+|---|---|
+| `hasNativePreparedTransforms()` | Whether the Node addon provides these classes |
+| `safeTransformLimits(overrides = {})` | Default limits with the supplied overrides |
+| `TransformRecipe.fromJSON(recipe, options)` | Recipe handle from a recipe object |
+| `recipe.sha256(schema, options)` | Fingerprint of the recipe and input schema |
+| `recipe.analyzer(schema, options)` | `TransformAnalyzer` for reference batches |
+| `analyzer.push(table)` | Update learned statistics |
+| `analyzer.finalize()` | Fitted `TransformPlan` |
+| `plan.toBytes(options)`, `TransformPlan.fromBytes(bytes, options)` | Export or import TFTR bytes |
+| `plan.schemaJSON(which, options)` | Input or output schema as JSON bytes. `which` defaults to `'output'` |
+| `plan.recipeSha256(options)` | Fitted recipe and input schema fingerprint |
+| `plan.apply(schema, options)` | `TransformApply` for compatible batches |
+| `apply.run(table)`, `apply.runCSR(table)` | Dense or sparse float64 result |
+
+Pass `limits` to bound resources. For `analyzer`,
+`fromBytes` and `apply`, Node also accepts `cancelFlag` and Wasm accepts
+`cancelToken`. Prepared operations report a numeric `TranfiTransformError.code`.
+
+### Table API
+
+These methods are asynchronous in both Node and `tranfi/wasm`. They take CSV
+input directly. `ops.scan` and `ops.sample` build steps in a pipeline.
+
+| Call | Result |
+|---|---|
+| `sample(input, options)` | `{ file, rows, bytes, sampled }`. The file is a CSV Blob. Defaults to 1,000 rows and 1 MiB |
+| `describe(input, options)` | Sampled schema with counts and a `sampled` flag |
+| `scan(input, options, onBatch)` | Await the callback for each typed batch and return `{ rows }` |
+| `readColumns(input, options)` | Collect selected columns into one table |
+
+`sample` and `describe` accept `maxRows`, `maxBytes`, `delimiter` and `header`.
+`describe` also accepts `nulls`. The lower-level `tranfi/table` entry exports
+`sampleCSV`, `describe`, `scan` and `readColumns` with an initialized runtime
+as the first argument, plus the async iterator `chunks(input, maxBytes)`.
+
 `readColumns` reads bounded chunks and retains only the requested columns, in the
 requested order. It returns `{ rows, cols, schema, columns }`. Each schema field
 has `id`, `name`, `dtype`; each column has `data` and a packed `validity` bitmap
@@ -1024,15 +1163,15 @@ of one to `length` bytes until `size` bytes have been read. Short reads are
 allowed. A zero-length response before EOF or an oversized response fails.
 Inspection includes the last unterminated record when the byte budget reaches
 a known end of input. The reader strips an initial UTF-8 BOM.
-The native decoder owns strict CSV parsing and inference. Empty/duplicate headers,
+The C decoder owns strict CSV parsing and inference. Empty/duplicate headers,
 ragged records and late type conflicts fail. Default missing values are empty
-fields; `columnNulls` explicitly overrides tokens per column. `stringColumns`
+fields. `columnNulls` explicitly overrides tokens per column. `stringColumns`
 prevents inference from changing lexical labels. Unselected columns are still
 syntax-checked but do not impose inferred types on later records. `infer: false`
 preserves all fields as strings. `delimiter` defaults to comma.
 
-Defaults: 64 MiB estimated retained-column memory
-(including the final concatenation), and 1 MiB per record. These are collection
+`readColumns` defaults to 64 MiB of estimated retained-column memory
+(including the final concatenation), and 1 MiB per record (`maxRecordBytes`). These are collection
 budgets, not file-size limits or a guarantee about the caller's total heap.
 The decoder emits at 1,024 rows or a 1 MiB input-byte target, whichever comes
 first. One complete record can cross the byte target. By default an integer
@@ -1062,4 +1201,48 @@ The corresponding CSV-plan options include `infer_batches` and `safe_integers`
 array), and `max_batch_bytes` (positive byte target). They are opt-in and do not
 change existing pipeline defaults.
 
-Group aggregation accepts `sum`, `avg` (`mean`), `count`, `min` and `max`. Unknown functions or column names are errors. In the DSL use `group-agg city amount:sum score:avg *:count`; a bare `count` is not an aggregation specification. Output names default to `column_function` in both execution and schema inspection.
+### WebAssembly API
+
+`import createTranfi from 'tranfi/wasm'` and call `await createTranfi()`
+once. The initialized module exposes the prepared classes above, `version()`
+and the following methods. The pipeline and compiler calls below are
+synchronous except for `stream` and `runDuckDB`.
+
+| Call | Purpose |
+|---|---|
+| `run(dsl, data, options)` | Run on a string or byte array. Use `onOutput` and `collectOutput: false` to stream the result |
+| `iterChunks(dsl, data, options)` | Iterate over encoded chunks |
+| `stream(plan, input, options)` | Async iterator over `{ channel, data }` chunks from a byte stream |
+| `runDuckDB(db, dsl, data)` | Run CSV through an initialized DuckDB-Wasm instance |
+| `parseDsl(text)`, `formatDsl(plan)`, `compileDsl(text)`, `compileToSql(text, options)` | Parse, format or compile a pipeline |
+| `inferSchema(plan, columns)`, `prepareNativePlan(planJson, options)` | Inspect schema or apply execution limits to a compiled plan |
+| `recipes()`, `recipeCount()`, `recipeName(index)`, `recipeDsl(index)`, `recipeDescription(index)`, `recipeFindDsl(name)` | List or look up built-in recipes |
+| `createTransformCancelToken(options)` | Create a `TransformCancelToken`. Call `request()`, inspect `requested` and release with `close()` |
+
+#### Low-level pipeline handles
+
+| Call | Purpose |
+|---|---|
+| `createPipeline(planJson, options)` | Allocate a pipeline from JSON |
+| `setSourceName(handle, name)`, `flushInput(handle)` | Set a source name or finish a file before the next input |
+| `push(handle, data)` | Supply input bytes |
+| `finish(handle)`, `finishStep(handle)` | Flush all output, or advance one boundary and return true when done |
+| `pull(handle, channel)`, `pullChunk(handle, channel, bufSize)` | Drain available bytes or read up to `bufSize` bytes (default 65,536) |
+| `pushBatches(handle, bytes)`, `finishBatches(handle)` | Read typed batches during input or finalization |
+| `free(handle)` | Release the handle, including on failure |
+
+Drain channels after each push and after finishing. Channel numbers are
+0 for output, 1 for errors, 2 for stats and 3 for samples.
+
+#### Worker API
+
+Import `createWorkerClient(workerOrUrl, options)` and `runWorkerServer(endpoint)`
+from `tranfi/wasm/worker`. The server uses the worker's message port by default.
+Client options include `workerOptions`, `workerFactory` and `terminateOnDispose`.
+
+| Client call | Purpose |
+|---|---|
+| `run(dsl, data, options)`, `runChunks(dsl, chunks, options)`, `runFile(dsl, file, options)` | Process bytes, an iterable of chunks or a file. Options include `chunkSize`, `signal`, `onProgress`, `onOutput` and `collectOutput` |
+| `analyzeTransform(recipe, schema, tables, options)` | Fit one or more batches and return plan bytes |
+| `applyTransform(planBytes, schema, table, options)` | Apply a fitted plan. Set `output: 'csr'` for sparse output |
+| `cancelAll()`, `dispose()` | Cancel outstanding work or close the client and release its worker if owned |

@@ -1,40 +1,13 @@
-# tranfi (Python)
+# Tranfi for Python
 
-This package contains the Tranfi engine and processing CLI. The interactive app
-is StatSim Transform, distributed separately and hosted by JSEE. `tranfi serve`
-is no longer included.
+Use Tranfi to filter, combine and summarize CSV, JSON Lines or text. The
+[command-line guide](https://github.com/tranfi/tranfi#readme) and the
+[JavaScript guide](https://github.com/tranfi/tranfi/tree/main/js) use the same pipeline language.
 
-Tranfi transforms CSV, JSON Lines and plain text as streams, on a native C core.
-Data flows through in chunks, so most pipelines use a small, fixed amount of
-memory however large the input is. Operations that need the whole input, such as
-`sort`, must be allowed explicitly. Tranfi works on byte streams; it is not a
-pandas-style DataFrame library.
-
-```python
-import tranfi as tf
-
-result = tf.pipeline([
-    tf.codec.csv(),
-    tf.ops.filter(tf.expr("col('age') > 25")),
-    tf.ops.top(100, 'age'),
-    tf.ops.derive({'label': tf.expr("if(col('age')>30, 'senior', 'junior')")}),
-    tf.ops.select(['name', 'age', 'label']),
-    tf.codec.csv_encode(),
-]).run(input=b'name,age\nAlice,30\nBob,25\nCharlie,35\nDiana,28\n')
-
-print(result.output_text)
-# name,age,label
-# Charlie,35,senior
-# Alice,30,junior
-# Diana,28,junior
-```
-
-Or use the pipe DSL for one-liners:
-
-<!-- readme-test: python-api -->
-```python
-result = tf.pipeline('csv | filter "col(age) > 25" | top-k 100 age | csv').run(input_file='data.csv')
-```
+- **Get started** · [Install](#install) · [Quick start](#quick-start) · [Build a pipeline](#build-a-pipeline) · [CLI](#cli)
+- **Process files** · [Streaming](#running-pipelines) · [Memory and files](#memory-policy)
+- **Reuse work** · [Prepared transforms](#prepared-reusable-transforms) · [DuckDB](#duckdb-engine) · [Edit and save pipelines](#edit-and-save-pipelines)
+- **API reference** · [Pipelines](#api-reference) · [Codecs](#codecs) · [Operators](#operators) · [Expressions](#expressions) · [Recipes](#recipes) · [Prepared transforms](#prepared-transform-api)
 
 ## Install
 
@@ -42,30 +15,68 @@ result = tf.pipeline('csv | filter "col(age) > 25" | top-k 100 age | csv').run(i
 pip install tranfi
 ```
 
-Requires Python 3.9 or newer. On Linux x86_64 with glibc 2.28 or newer, pip
-can install the prebuilt wheel for CPython. Building from the source
-distribution requires a C compiler and setuptools 77 or newer. If system pip
-loads an older setuptools, create a virtual environment with
-`python -m venv .venv` and install with `.venv/bin/python -m pip install tranfi`.
-Python on Windows and macOS is untested.
+Requires Python 3.9 or newer. On Linux x86-64 with glibc 2.28 or newer, pip
+can install a CPython wheel. A source build needs a C compiler and
+setuptools 77 or newer. See [Building from source](#building-from-source).
 
-Or from source:
+## Quick start
 
-```bash
-cmake -S . -B build
-cmake --build build
-pip install -e py/
+Keep people older than 25. The first `csv` reads the rows. The last `csv`
+writes the result.
+
+```python
+import tranfi as tf
+
+people = b"name,age\nAlice,30\nBob,25\n"
+over25 = tf.pipeline('csv | filter "age > 25" | csv')
+result = over25.run(input=people)
+print(result.output_text, end="")
 ```
 
-Use `pipeline(...)` for byte-stream ETL. The separate
-`TransformRecipe -> TransformAnalyzer -> TransformPlan -> TransformApply`
-lifecycle is for typed batches whose learned state must be frozen and reused.
-Calling `.run()` collects output for convenience; use `iter_chunks()` or an
-`on_output` callback with `collect_output=False` for large outputs.
+```text
+name,age
+Alice,30
+```
+
+## Build a pipeline
+
+Keep scores of 80 or more, assign a grade, then take the ten highest scores.
+You can write the steps as a single string or assemble them in code. Both
+versions below run on the same input.
+
+```python
+import tranfi as tf
+
+students = b"name,score\nAlice,95\nBob,78\nCharlie,85\n"
+query = tf.pipeline(
+    """csv | filter "score >= 80" | derive grade=if(col(score)>=90,'A','B') | top-k 10 score | csv"""
+)
+steps = tf.pipeline([
+    tf.codec.csv(),
+    tf.ops.filter(tf.expr("score >= 80")),
+    tf.ops.derive({"grade": tf.expr("if(col(score)>=90,'A','B')")}),
+    tf.ops.top_k(10, "score"),
+    tf.codec.csv_encode(),
+])
+
+result = steps.run(input=students)
+assert result.output == query.run(input=students).output
+print(result.output_text, end="")
+```
+
+```text
+name,score,grade
+Alice,95,A
+Charlie,85,B
+```
+
+The DSL accepts `mutate` for `derive`, `summarise` or `summarize` for
+`group-agg`, `distinct` for `unique` and `arrange` for `sort`.
 
 ## CLI
 
-Installing the package also installs the `tranfi` command:
+The Python package installs the `tranfi` command. The file examples use
+a CSV with `name` and `age` columns.
 
 ```bash
 # Filter and retain the top 100 rows by age
@@ -81,110 +92,103 @@ tranfi -i input.csv -o output.csv 'csv | select name,age | csv'
 tranfi -R
 ```
 
-A single operation can take normal shell arguments. Files select their format
-by extension. Piped data is sampled for CSV, TSV, or JSON Lines. Output uses the
-input format unless an encoder, `--to`, or an output filename selects another.
-Use `--from text` for plain lines and `jsonl` for one JSON object per line.
-Put options before the operation. For CSV headers that resemble JSON, use
-`--from csv`. Use distinct output and stats files, separate from the input and
-pipeline. Check the exit status for write failures. `--to jsonl schema` emits
-one `{"column":"name"}` record per column. Use `sniff` for profiling.
+Put options before a shorthand operation such as `head` or `select`.
+Tranfi detects the format from the filename or a sample of piped input.
+Use `--from` or `--to` to specify a format.
 
 ```bash
 tranfi -q head 1 < data.csv | tranfi -q jsonl
 tranfi -q -i data.csv -o output.csv select name,age
 ```
 
-Run `tranfi -h` for the pip CLI options. Use `--allow-blocking` for known-small
-full-input operations, `--memory max:64MB` for a memory policy, and
-`--spill-dir DIR` for an existing private spill directory. `--stats-json FILE`
-writes the stats channel; `--target json|sql` compiles without executing.
-The detailed `--explain` report requires the standalone C CLI built from source.
+See `tranfi -h` for flags and the [CLI reference](https://github.com/tranfi/tranfi#cli-reference)
+for differences between the packaged commands and the standalone C executable.
 
-## Quick start
+## Running pipelines
 
-### Two APIs
+### Stream a file
 
-**Builder API** -- composable and structured:
+For `data.csv` with `name` and `age` columns, write one JSON object per row.
+`run` collects the main output by default, even with a streaming input.
 
-<!-- readme-test: python-api -->
 ```python
-p = tf.pipeline([
-    tf.codec.csv(),
-    tf.ops.filter(tf.expr("col('score') >= 80")),
-    tf.ops.derive({'grade': tf.expr("if(col('score')>=90, 'A', 'B')")}),
-    tf.ops.top(10, 'score'),
-    tf.codec.csv_encode(),
-])
-result = p.run(input_file='students.csv')
+import tranfi as tf
+
+convert = tf.pipeline("csv | select name,age | jsonl")
+with open("out.jsonl", "wb") as out:
+    result = convert.run(
+        input_file="data.csv", on_output=out.write, collect_output=False
+    )
+print(result.stats_text)
 ```
 
-**DSL strings** -- compact, suitable for CLI-like use:
+`on_output` receives each chunk as bytes. Setting `collect_output=False`
+leaves `result.output` empty. Use `iter_chunks` when the caller drives the loop.
 
-<!-- readme-test: python-api -->
+### Combine files
+
+Each file below has the same header. `skip_repeated_header=true` skips a
+matching header at the start of each subsequent file. A matching row
+inside a file remains data. The `src` column records each row's file path.
+
 ```python
-p = tf.pipeline('csv | filter "col(score) >= 80" | top-k 10 score | csv')
-result = p.run(input_file='students.csv')
+import tranfi as tf
+
+shards = tf.pipeline("csv skip_repeated_header=true | csv")
+parts = ["part-a.csv", "part-b.csv"]
+with open("combined.csv", "wb") as out:
+    for chunk in shards.iter_chunks(input_files=parts, source_column="src"):
+        out.write(chunk)
 ```
 
-Both produce identical pipelines under the hood.
+Tranfi finishes the last record of a file even if it lacks a final newline.
+Paths ending in `.gz` are decompressed automatically.
 
-Dataframe-style DSL aliases are accepted and normalize to canonical ops: `mutate` -> `derive`, `summarise`/`summarize` -> `group-agg`, `distinct` -> `unique`, and `arrange` -> `sort`.
-
-### Running pipelines
-
-<!-- readme-test: python-pipeline -->
 ```python
-# From bytes
-result = p.run(input=b'name,age\nAlice,30\n')
+import tranfi as tf
 
-# From file (streamed in 64 KB chunks)
-result = p.run(input_file='data.csv')
-
-# Access results
-result.output         # bytes
-result.output_text    # str (UTF-8 decoded)
-result.errors         # bytes (error channel)
-result.stats          # bytes (pipeline stats)
-result.stats_text     # str
-result.samples        # bytes (sample channel)
+events = tf.pipeline("jsonl | head 10 | jsonl")
+preview = events.run(input_file="events.jsonl.gz")
 ```
 
-For large outputs, drain chunks instead of collecting `result.output`:
+## Memory policy
 
-<!-- readme-test: python-pipeline -->
+A full sort, an unrestricted pivot, normalization, autocorrelation and
+Markdown table output may buffer the entire input. Allow this explicitly
+for small files. For keyed operations, a memory budget checks the estimated
+state before execution. It does not cap total process memory.
+
 ```python
-# Callback sink; result.output is empty when collect_output=False
-with open('out.csv', 'wb') as out:
-    result = p.run(input_file='data.csv', on_output=out.write, collect_output=False)
+import tranfi as tf
 
-# Iterator form
-for chunk in p.iter_chunks(input_file='data.csv'):
-    process(chunk)
-
-# .gz input files are decompressed as streaming sources by default
-events = tf.pipeline('jsonl | jsonl')
-result = events.run(input_file='events.jsonl.gz')
-
-# Each file starts with the same header.
-shards = tf.pipeline('csv skip_repeated_header=true | csv')
-parts = ['part-a.csv', 'part-b.csv']
-result = shards.run(input_files=parts, source_column='src')
-for chunk in shards.iter_chunks(input_files=parts, source_column='src'):
-    process(chunk)
+tf.pipeline("csv | sort age | csv").run(input_file="small.csv", allow_blocking=True)
+tf.pipeline("csv | unique city max_keys=10000 | csv").run(
+    input_file="data.csv", memory="64MB"
+)
 ```
 
-`source_column` appends the path for each input row without preloading file contents. Tranfi flushes decoder input at each file boundary so an unterminated final record belongs to the correct source file. By default Tranfi treats a repeated header as data, which can cause a type conflict. Use `tf.codec.csv(skip_repeated_header=True)` to skip the first non-comment record of each later file when it matches the original header exactly. Matching rows inside a file remain data.
+For a large sort or keyed operation, set `spill_dir` to an existing private
+directory. Native execution can spill sorts, capped pivots, deduplication,
+grouping, joins and set operations. See [Spilling to disk](https://github.com/tranfi/tranfi#spilling-to-disk)
+for the supported modes and required caps.
 
-### Prepared reusable transforms
+- Use `allow_fs=True` for trusted lookup files in joins, sets and `stack`.
+- For `validate rules_file=...`, also set `allow_rules_file=True`.
+- Use `workspace_root` to restrict file paths inside a plan. The caller
+  supplies `input_file`, `input_files` and `spill_dir` separately.
+- With DuckDB, `memory` sets `memory_limit` and `spill_dir` sets `temp_directory`.
 
-Learn imputation, scaling or category mappings from reference data, then apply
-the same plan to new batches. Analyze the reference batches, finalize the plan,
-and apply it. Replaying the reference data through that plan gives a second-pass
-`fit_transform` workflow.
+## Prepared reusable transforms
 
-Inputs are typed `float32`/`float64` or `utf8` columns. This example learns mean imputation
-and standard scaling, applies them to the reference batch, and exports the plan:
+Fit a plan when later batches should use the same imputation, scaling or
+category mapping. A recipe describes the columns. The analyzer learns from
+one or more batches. Finalizing freezes a plan you can save and apply to new
+data, including in another binding.
+
+The example fills a missing value with the mean of 1 and 3, then scales
+all three values using the population standard deviation. It reloads the
+plan and applies it to a new batch. Inputs are `float32`, `float64` or
+`utf8` columns.
 
 ```python
 from array import array
@@ -219,16 +223,19 @@ reference = {
 }
 
 with tf.TransformRecipe.from_json(json.dumps(recipe_spec)) as recipe:
-    expected_hash = recipe.sha256(schema)  # available before fitting
     with recipe.analyzer(schema) as analyzer:
         analyzer.push(reference)
         with analyzer.finalize() as plan:
-            with plan.apply(schema) as apply:
-                fitted_reference = apply.run(reference)
-            plan_bytes = plan.to_bytes()  # canonical TFTR artifact
-            recipe_sha256 = plan.recipe_sha256()
-            assert recipe_sha256 == expected_hash
+            plan_bytes = plan.to_bytes()
+
+batch = {"rows": 2, "columns": [array("d", [float("nan"), 3.0])]}
+with tf.TransformPlan.from_bytes(plan_bytes) as restored:
+    with restored.apply(schema) as apply:
+        print(list(apply.run(batch).data))  # [0.0, 1.224744871391589]
 ```
+
+Tranfi 0.3.0 writes TFTR format 2. Refit plans from earlier versions.
+Remove `policyVersion` from older recipes and keep `"version": 1`.
 
 Use `apply.run_csr(table)` for sparse output. Its `CSRResult` contains `rows`,
 `columns`, and owned `array` buffers: double `data`, int32 `indices` and `indptr`.
@@ -245,8 +252,6 @@ For `[1e16, 1, -1e16]` the fill value is `1/3`. Standard scaling keeps the
 part of the center lost to rounding, so population scaling of
 `[1e16, 1e16 + 2]` gives `[-1, 1]`. The analyzer counts this extra storage
 against its limits only for columns that need a mean or standard scaling.
-
-Tranfi 0.3 writes TFTR format 2. Refit plans saved by earlier versions.
 
 Recipe fields use the same names in all bindings.
 
@@ -319,16 +324,200 @@ For cooperative cancellation, create a `TransformCancelToken`, pass it to `recip
 
 </details>
 
-## Codecs
+### Robust scaling and binary encoding
 
-Start with a decoder and finish with an encoder. Input and output formats can differ.
+Numeric normalization accepts `robust` (median centering, IQR scaling) and
+`robust_smooth` (the same, followed by `z / sqrt(1 + (z/3)^2)`). Quartiles use
+linear interpolation after imputation. A zero IQR uses half the fitted range;
+constant training columns map to zero. Positive scales are used as fitted,
+including very small scales. Imported plans keep their saved scales.
+Exact order statistics count toward allocation and resident-state limits.
+
+Categorical `encode.op: "onehot_binary"` compresses exactly two fitted categories
+into one signed column: sorted first +1, second -1. With `impute.op: "none"`
+and `unknown: "all_zero"`, missing and unseen values map to zero. Other
+cardinalities, or an explicit other-category output, use ordinary one-hot columns.
+Signed output fields use role `binary`; their category identifies the +1 value.
+The recipe, statistics and output schema survive plan export/import.
+
+### String categories
+
+Declare a schema field with `dtype: "utf8"` and a categorical recipe with label,
+one-hot or signed binary encoding. Supply its `data` as a list or tuple of strings.
+Mark missing cells with `None` and a cleared bit in the validity bitmap.
+Empty strings are valid categories. NUL and invalid Unicode are rejected.
+
+The TFTR plan saves the discovered or fixed dictionary, mode and unknown-value
+policy. Transform limits bound category counts, string bytes, retained
+memory and output width.
+
+## DuckDB engine
+
+Set the engine to `duckdb` to run a CSV pipeline as SQL. DuckDB is the only
+supported dialect.
+
+The DuckDB execution adapters accept CSV input and output. They support
+`header` and `delimiter` on both ends and `infer=false`, `skip`, and `n_max`
+on input. Headerless input uses `col1`, `col2`, and so on. DuckDB controls
+batching and type inference and disambiguates duplicate column names.
+Other codecs and unsupported CSV options fail
+before the adapter opens the input. Standalone SQL expects an existing
+`input_data` relation and leaves file handling to the caller.
+
+```bash
+pip install 'tranfi[duckdb]'
+```
+
+```python
+import tranfi as tf
+
+query = tf.pipeline('csv | filter "age > 25" | sort -age | csv', engine="duckdb")
+result = query.run(input=b"name,age\nAlice,30\nBob,25\n")
+print(result.output_text)
+```
+
+### SQL transpilation
+
+To run the query on your own connection, bind a relation named `input_data`.
+Generating SQL alone requires no database connection.
+
+```python
+import tranfi as tf
+
+sql = tf.compile_to_sql('csv | filter "col(age) > 25" | sort -age | head 10 | csv',
+                        dialect='duckdb')
+print(sql)
+```
+
+## Edit and save pipelines
+
+Use `parse_dsl` to keep individual steps when editing.
+Compiling for execution can combine `sort -x | head 2` into `top 2 x`.
+Parsing checks syntax without reading the data or checking the input schema.
+
+```python
+import json
+import tranfi as tf
+plan = json.loads(tf.parse_dsl('csv | sort -x | head 2 | csv'))
+text = tf.format_dsl(plan)  # also accepts a JSON string
+```
+
+Formatting may normalize whitespace and aliases. It fails if the DSL
+cannot express a setting or project metadata. Keep the original JSON in
+that case.
+
+### Compile and save a recipe
+
+```python
+import tranfi as tf
+
+# Compile DSL to JSON plan
+json_plan = tf.compile_dsl('csv | filter "col(age) > 25" | sort -age | csv')
+
+# Save / load recipes
+tf.save_recipe([tf.codec.csv(), tf.ops.head(10), tf.codec.csv_encode()], 'preview.tranfi')
+p = tf.load_recipe('preview.tranfi')
+result = p.run(input_file='data.csv')
+```
+
+### Load a JSON plan
+
+```python
+import tranfi as tf
+
+plan = """
+{"steps": [
+    {"op": "codec.csv.decode", "args": {}},
+    {"op": "head", "args": {"n": 5}},
+    {"op": "codec.csv.encode", "args": {}}
+]}
+"""
+p = tf.pipeline(recipe=plan)
+```
+
+## Building from source
+
+From the repository root, build the shared library and install the editable
+Python package in a virtual environment.
+
+```bash
+cmake -S . -B build
+cmake --build build
+pip install -e py/
+```
+
+To select a particular shared library, set `TRANFI_LIB_PATH` to its full
+path before importing Tranfi. The wheel includes a native extension.
+Windows and macOS builds are untested.
+
+## API reference
+
+### Pipelines
+
+The examples use `import tranfi as tf`. In the tables below, `codec` and
+`ops` refer to `tf.codec` and `tf.ops`. All calls are synchronous.
+
+| Call | Result |
+|---|---|
+| `tf.pipeline(steps=None, *, recipe=None, engine=None)` | `Pipeline` from a DSL string, built-in name, JSON or list of steps. Use `recipe` for a plan path or JSON, `engine="duckdb"` for SQL |
+| `tf.Pipeline(steps=None, *, recipe=None, engine=None, dsl=None)` | Direct constructor for a step list or recipe. Use `tf.pipeline` to compile DSL |
+| `pipeline.run(**options)` | `PipelineResult` with output and side channels |
+| `pipeline.iter_chunks(**options)` | Iterator over main output bytes |
+| `tf.expr(text)` | Expression text for a builder |
+| `tf.param(name, default=None)` | Parameter reference dictionary. The runner does not substitute parameters |
+| `tf.io.read.file(path=None)`, `tf.io.write.stdout()` | Build I/O plan nodes. Pass the actual source and sink to the runner |
+| `tf.version()`, `tf.__version__` | Loaded library version and Python package version, respectively |
+
+#### Run options
+
+| Keyword | Meaning |
+|---|---|
+| `input`, `input_file`, `input_files` | Supply one byte string, file path or iterable of paths |
+| `source_column` | Add the source path for file input |
+| `chunk_size=65536` | Size in bytes for chunked input |
+| `compression='auto'` | Detect `.gz` by path, force `'gzip'` or disable with `'none'` |
+| `on_output`, `collect_output=True` | `run` calls the sink with each output chunk. Set `collect_output=False` to avoid keeping a second copy |
+| `allow_blocking=False`, `memory`, `spill_dir` | [Memory policy](#memory-policy) and native temporary directory |
+| `allow_fs`, `allow_rules_file=False`, `workspace_root` | Permissions for files referenced by the plan. `allow_fs` defaults to whether a spill directory was supplied |
+
+`iter_chunks` takes the same options except `on_output` and `collect_output`.
+DuckDB accepts one `input` or `input_file` and collects the result.
+
+#### Side channels
+
+`PipelineResult` has four byte strings. `output` holds the encoded result,
+`errors` holds diagnostics and quarantined records, `stats` holds JSON Lines
+with run and step statistics, and `samples` receives snapshots from `tee`.
+`output_text` and `stats_text` decode UTF-8.
+
+#### Plans and recipes
+
+| Call | Result |
+|---|---|
+| `tf.parse_dsl(text)` | JSON text preserving the original steps |
+| `tf.format_dsl(plan)` | DSL text from plan JSON or a dictionary |
+| `tf.compile_dsl(text)` | Optimized JSON plan |
+| `tf.compile_to_sql(text, *, dialect='duckdb')` | SQL against `input_data` |
+| `tf.load_recipe(source)` | `Pipeline` from a path or JSON string |
+| `tf.save_recipe(steps, path)` | Write a JSON plan to disk |
+| `tf.recipes()` | List of dictionaries containing `name`, `dsl` and `description` |
+
+### Codecs
+
+Start with a decoder and end with an encoder. The input and output formats
+can differ.
 
 | Format | Decoder | Encoder |
-|--------|---------|---------|
-| CSV | `codec.csv(...)` | `codec.csv_encode(delimiter)` |
-| JSON Lines | `codec.jsonl(batch_size, on_error, max_error_bytes, max_record_bytes)` | `codec.jsonl_encode()` |
-| Text (one `_line` column) | `codec.text(batch_size, max_error_bytes, max_record_bytes)` | `codec.text_encode()` |
-| Markdown table | — | `codec.table_encode(max_width, max_rows)` |
+|---|---|---|
+| CSV | `codec.csv(...)` or `codec.csv_decode(...)` | `codec.csv_encode(delimiter=',')` |
+| JSON Lines | `codec.jsonl(...)` or `codec.jsonl_decode(...)` | `codec.jsonl_encode(safe_integers=False)` |
+| Text, one `_line` column | `codec.text(...)` or `codec.text_decode(...)` | `codec.text_encode()` |
+| Markdown table | Output only | `codec.table_encode(max_width=40, max_rows=0)` |
+
+All decoders accept `batch_size=1024`, `max_record_bytes=67108864` and
+`max_error_bytes=4096`. CSV and JSONL also accept `max_columns`. CSV defaults
+to `header=True` and `infer=True`. JSONL accepts `on_error` and `strict_schema`.
+The short forms `csv`, `jsonl` and `text` accept `encode=True` for output.
 
 CSV headers and values must be valid UTF-8 without embedded NUL. Invalid text
 fails with a header/data-row, column and field-byte location in every CSV mode.
@@ -343,10 +532,9 @@ replace malformed bytes or guess an encoding.
 `warn` to keep valid rows with diagnostics, or `quarantine` to route bad records
 to error diagnostics. Read those diagnostics from `result.errors`.
 
-Cross-codec pipelines work naturally:
-
-<!-- readme-test: python-api -->
 ```python
+import tranfi as tf
+
 # CSV in, JSONL out
 tf.pipeline([tf.codec.csv(), tf.ops.head(5), tf.codec.jsonl_encode()])
 
@@ -374,7 +562,7 @@ Use `tf.codec.csv(string_columns=['id'])` or `csv string_columns=id` to preserve
 `001` while inferring prices. `setdiff`, `intersect` and their `-all` variants
 also read the matching lookup key as text. To specify the price type
 explicitly, use `csv infer=false | cast price=float64 | csv`.
-The corresponding Cast step is `tf.ops.cast(price='float64')`. Invalid targets such as
+The corresponding `cast` step is `tf.ops.cast(price='float64')`. Invalid targets such as
 `f64` fail plan validation under every error policy. A missing source column
 fails when the input schema becomes known.
 
@@ -422,385 +610,7 @@ value. `max_error_bytes` bounds diagnostic previews, and `max_record_bytes` caps
 
 </details>
 
-## Operators
-
-### Row filtering
-
-| Method | Description |
-|--------|-------------|
-| `ops.filter(expr, audit=False, audit_limit=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Keep rows matching expression; optional dropped-row audit records support row omission, column allowlists, redaction, hashes, and payload caps |
-| `ops.head(n)` | First N rows |
-| `ops.tail(n)` | Last N rows |
-| `ops.skip(n)` | Skip first N rows |
-| `ops.top(n, column, desc=True)` | Top N by column value |
-| `ops.sample(n, seed=0)` | Deterministic bounded reservoir sampling; use `seed='random'` for nondeterministic mode |
-| `ops.grep(pattern, invert, column, regex)` | Substring/regex filter |
-| `ops.validate(expr=None, rules=None, rules_file=None, audit=False, audit_limit=None, max_failures=None, warn_failure_rate=None, max_failure_rate=None, name=None, message=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Add `_valid` boolean column, keep all rows; supports inline rules or local JSON rule-suite files; bounded failure audit records support count/rate thresholds plus privacy controls |
-| `ops.assert_(expr=None, action='fail', name='assert', message='', result='_assert', aggregate=None, op=None, value=None, column=None, tolerance=None, rel=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Row-local data-quality rule or finish-time O(1) aggregate assertion; row-local failure side-channel records support privacy controls |
-| `ops.quarantine(expr, name=None, message=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Route rows matching expression to `errors` and drop them from main output; row payloads support privacy controls |
-| `ops.schema(columns=None, required=None, non_null=None, nullable=None, values=None, min=None, max=None, regex=None, mode='fail', result='_schema', max_regex_pattern_bytes=None, max_regex_cell_bytes=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Row-local table schema contract; fail, warn, filter, quarantine, or annotate; regex budgets default to 4096-byte patterns and 65536-byte cells; schema audit/error records support row omission, column allowlists, redaction, stable non-cryptographic hashes, and row/cell payload caps |
-| `ops.schema_infer(rows=None)` | Bounded decoded-type/nullability schema report; defaults to 10000 sampled rows |
-| `ops.tee(expr=None, channel='samples', columns=None, limit=1000, every=1, name='tee', include_row=True, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Preserve main rows and write bounded JSONL row snapshots to a side channel; row payloads support privacy controls |
-
-### Column operations
-
-| Method | Description |
-|--------|-------------|
-| `ops.select(columns)` | Keep and reorder columns |
-| `ops.relocate(columns, before=None, after=None)` | Move columns while preserving all columns |
-| `ops.rename(**mapping)` | Rename columns: `rename(name='full_name')` |
-| `ops.derive(columns)` | Computed columns: `derive({'total': expr("col('a')*col('b')")})` |
-| `ops.source_name(result='_source', default='')` | Append the current host source path/name as a row-local string column |
-| `ops.across(columns, fn=..., functions=..., names=..., replace=...)` | Apply row-local functions over selected columns |
-| `ops.cast(audit=False, audit_limit=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None, **mapping)` | Type conversion; optional bounded value/coercion audit records support privacy controls |
-| `ops.trim(columns)` | Strip whitespace |
-| `ops.fill_null(audit=False, audit_limit=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None, **mapping)` | Replace nulls; optional bounded audit records support privacy controls |
-| `ops.fill_down(columns)` | Forward-fill nulls |
-| `ops.clip(column, min, max)` | Clamp numeric values |
-| `ops.replace(column, pattern, replacement, regex=False, audit=False, audit_limit=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | String find/replace; optional bounded audit records support privacy controls |
-| `ops.hash(columns)` | Add `_hash` column (DJB2) |
-| `ops.bin(column, boundaries, missing=None, on_type_error=None)` | Discretize into bins with strict numeric-source defaults |
-| `ops.ewma(column, alpha, result=None, missing=None, on_type_error=None)` | Exponentially weighted moving average |
-| `ops.anomaly(column, threshold=3.0, result=None, missing=None, on_type_error=None)` | Streaming z-score anomaly flag |
-| `ops.normalize(columns, method='minmax', audit=False, audit_limit=None, missing=None, on_type_error=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Blocking minmax/zscore normalization; optional audit records support privacy controls |
-| `ops.acf(column, lags=20, missing=None, on_type_error=None)` | Blocking autocorrelation table |
-
-`replace` changes string cells and leaves nulls and non-string cells unchanged.
-A missing target column is an error when its input schema is known. Regex mode
-uses POSIX extended expressions: `^` refers to the start of the original cell,
-so replacing `^1` with `a` turns `111` into `a11`. An empty replacement deletes matches.
-Regex matching treats UTF-8 characters as units, including `.` and empty matches.
-Native builds need an installed UTF-8 character locale; WASM includes one.
-
-For example, replacing `^|$` with `!` wraps `abc` as `!abc!`.
-
-`columns` may contain exact names or selector strings: `id:score`, `starts_with(score_)`, `ends_with(_id)`, `contains(temp)`, `matches(^score_)`, `where(numeric)`, strict `all_of(score,name)`, lenient `any_of(optional,score)`, exclusions with `!name` or `-name`, and boolean selector algebra such as `starts_with(score_)&where(numeric)`, `starts_with(score_)&!ends_with(raw)`, or `!(id:score)`. Ranges use input schema order and can be reversed. Helper matching is case-insensitive; exact names are case-sensitive. These selectors are resolved by the native schema-aware `select`, `relocate`, and `across` ops in `O(columns)` without retaining rows; SQL lowering rejects selector helpers without a known schema.
-
-Example: `tf.ops.across(['starts_with(score_)'], fn='round')` replaces selected numeric columns per row; `tf.ops.across(['name'], functions=['lower'], replace=False, names='{col}_{fn}')` appends templated columns. This is native/WASM row-local execution, not arbitrary lambdas or grouped dplyr evaluation.
-
-### Sorting and deduplication
-
-| Method | Description |
-|--------|-------------|
-| `ops.sort(columns)` | Sort rows. Prefix `-` for descending: `sort(['-age', 'name'])` |
-| `ops.unique(columns)` | Deduplicate on specified columns |
-
-### Aggregation
-
-| Method | Description |
-|--------|-------------|
-| `ops.stats(stats_list=None, *, exact_limit=None)` | `count`, `missing`, `complete_rate`, `min`, `max`, `sum`, `avg`, `stddev`, `var`, `skewness`, `kurtosis`, `median`, `p25`, `p75`, `distinct`, `hist`, `sample` |
-| `ops.scan(stats_list=None, *, exact_limit=None)` | Same statistics with profiling defaults, including estimated distinct counts and a histogram. |
-| `ops.frequency(columns, max_values=None, max_state_bytes=None, overflow=None, other=None, audit=False, audit_limit=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Value counts; `overflow="other"` can emit bounded category-overflow audit records with privacy controls |
-| `ops.group_agg(group_by, aggs)` | Group by + aggregate. `count` on a column counts non-null values; `column='*'` counts rows. |
-
-By default `stats` and `scan` compute exact quartiles through 256 numeric
-values, then compact sorted groups into weighted samples. Estimates can
-depend on row order. Use `ops.stats(['median'], exact_limit=10000)`
-for exact binary64 ranks with linear interpolation. A column exceeding the
-limit fails the operation. Nulls do not count toward the limit.
-
-<!-- readme-test: python-api -->
-```python
-# Group aggregation
-tf.ops.group_agg(['city'], [
-    {'column': 'price', 'func': 'sum', 'name': 'total'},
-    {'column': 'price', 'func': 'avg', 'name': 'avg_price'},
-    {'column': '*', 'func': 'count', 'name': 'rows'},
-])
-```
-
-### Sequential / window
-
-| Method | Description |
-|--------|-------------|
-| `ops.step(column, func, result)` | Running aggregation: `running-sum`, `running-avg`, `running-min`, `running-max`, `lag` |
-| `ops.window(column, size, func, result=None, missing=None, on_type_error=None)` | Sliding window: `avg`, `sum`, `min`, `max`; default missing/non-numeric source fails |
-| `ops.rolling_sum/mean/min/max(column, size, result=None, missing=None, on_type_error=None)` | Named trailing fixed-row numeric windows; default missing/non-numeric source fails |
-| `ops.rolling_any/all(column, size, result, nulls='ignore')` | Boolean trailing windows; `nulls`: `ignore`, `false`, `true`, `propagate` |
-| `ops.lead(column, offset, result)` | Lookahead N rows |
-| `ops.lag(column, offset, result)` | Previous-row shift |
-| `ops.shift(column, offset, result, type)` | Shift alias; `type='lag'` default or `type='lead'` |
-| `ops.rowid(columns, result, sorted, max_keys)` | Global or per-key 1-based row ids |
-| `ops.rleid(columns, result)` | Consecutive run id by selected column(s) |
-
-### Reshape
-
-| Method | Description |
-|--------|-------------|
-| `ops.explode(column, delimiter, max_tokens_per_row, max_output_rows_per_input_row, max_output_rows_per_batch, max_token_bytes)` | Split delimited string into rows with optional expansion caps |
-| `ops.split(column, names, delimiter)` | Split column into multiple columns |
-| `ops.unpivot(columns, max_output_rows_per_input_row, max_output_rows_per_batch)` | Wide to long (melt) with optional expansion caps |
-| `ops.stack(file, tag, tag_value)` | Vertically concatenate another CSV file |
-
-`explode` caps fail fast with `max_tokens_per_row`, `max_output_rows_per_input_row`, `max_output_rows_per_batch`, or `max_token_bytes` when a single row or batch would expand beyond the configured limit. `unpivot` supports `max_output_rows_per_input_row` and `max_output_rows_per_batch`.
-
-### Date/time
-
-| Method | Description |
-|--------|-------------|
-| `ops.datetime(column, extract, missing=None, on_type_error=None)` | Extract parts: `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday` |
-| `ops.date_trunc(column, trunc, result=None, missing=None, on_type_error=None)` | Truncate to: `year`, `month`, `day`, `hour`, `minute`, `second` |
-
-### Other
-
-| Method | Description |
-|--------|-------------|
-| `ops.flatten()` | Flatten nested columns |
-| `ops.interpolate(column, method='linear', missing=None, on_type_error=None)` | Fill nulls in a numeric column; default missing/non-numeric source fails |
-| `ops.json_extract(path, result, column='_line', type='string')` | Extract JSON Pointer/simple JSONPath value into a new column |
-| `ops.json_filter(path, op='exists', value=None, column='_line', type='auto')` | Filter rows by JSON Pointer/simple JSONPath predicate |
-| `ops.json_schema(schema, column='_line', mode='annotate', result='_valid', audit=False, audit_limit=None, audit_include_row=None, audit_columns=None, audit_redact=None, audit_hash_columns=None, audit_max_bytes=None, audit_max_cell_bytes=None)` | Validate JSON text with a supported JSON Schema subset; filter-mode audit records support privacy controls |
-| `ops.json_flatten(fields, column='_line')` | Append declared JSON Pointer/simple JSONPath fields as bounded output columns |
-| `ops.reorder(columns)` | Alias for `select` |
-| `ops.dedup(columns)` | Alias for `unique` |
-
-## Expressions
-
-Used in `filter`, `derive`, `validate`, and `assert_`. Reference columns with `col('name')`.
-
-<!-- readme-test: python-api -->
-```python
-tf.ops.filter(tf.expr("col('age') > 25 and contains(col('name'), 'A')"))
-tf.ops.derive({
-    'full':  tf.expr("concat(col('first'), ' ', col('last'))"),
-    'grade': tf.expr("if(col('score')>=90, 'A', if(col('score')>=80, 'B', 'C'))"),
-})
-```
-
-### Available functions
-
-| Category | Functions |
-|----------|-----------|
-| Arithmetic | `+` `-` `*` `/` |
-| Comparison | `>` `>=` `<` `<=` `==` `!=` |
-| Logic | `and` `or` `not` |
-| String | `upper(s)` `lower(s)` `initcap(s)` `len(s)` `trim(s)` `left(s,n)` `right(s,n)` `concat(a,b,...)` `replace(s,old,new)` `slice(s,start,len)` `pad_left(s,w)` `pad_right(s,w)` |
-| Predicates | `starts_with(s,prefix)` `ends_with(s,suffix)` `contains(s,sub)` `between(x,left,right)` `inrange(x,left,right)` |
-| Date/time | `year(x)` `month(x)` `day(x)` `hour(x)` `minute(x)` `second(x)` `weekday(x)` `epoch(x)` `date_trunc(x,unit)` |
-| Conditional | `if(cond,then,else)` `case_when(cond,value,...,default)` `case_match(value,key,result,...,default)` `if_any(pred,...)` `if_all(pred,...)` `coalesce(a,b,...)` `nullif(a,b)` |
-| Math | `abs(x)` `round(x)` `floor(x)` `ceil(x)` `sign(x)` `pow(x,y)` `sqrt(x)` `log(x)` `exp(x)` `mod(a,b)` `greatest(a,b,...)` `least(a,b,...)` |
-
-Aliases: `substr`=`slice`, `length`=`len`, `lpad`=`pad_left`, `rpad`=`pad_right`, `min`=`least`, `max`=`greatest`. Date/time functions are row-local and accept date/timestamp values plus parseable date/timestamp strings; `weekday()` returns `0=Sunday` through `6=Saturday`.
-
-<!-- readme-test: python-api -->
-```python
-tf.ops.derive({
-    'year': tf.expr("year(col('date'))"),
-    'month_start': tf.expr("date_trunc(col('date'), 'month')"),
-})
-```
-
-## Recipes
-
-Built-in named pipelines for common tasks. Use by name:
-
-<!-- readme-test: python-api -->
-```python
-result = tf.pipeline('preview').run(input_file='data.csv')
-result = tf.pipeline('freq').run(input_file='data.csv')
-```
-
-| Recipe | Pipeline | Description |
-|--------|----------|-------------|
-| `profile` | `csv \| stats \| csv` | Default per-column statistics |
-| `preview` | `csv \| head 10 \| csv` | First 10 rows |
-| `schema` | `csv \| head 0 \| csv` | Column names only |
-| `sniff` | `csv \| schema infer rows=1000 \| csv` | Bounded-memory schema/type/nullability sniff |
-| `summary` | `csv \| stats count,min,max,avg,stddev \| csv` | Summary statistics |
-| `count` | `csv \| stats count \| csv` | Non-null count per column |
-| `cardinality` | `csv \| stats count,distinct \| csv` | Non-null count and estimated distinct values per column |
-| `distro` | `csv \| stats min,p25,median,p75,max \| csv` | Five-number summary |
-| `freq` | `csv \| frequency \| csv` | Value frequency |
-| `dedup` | `csv \| dedup \| csv` | Remove duplicates |
-| `clean` | `csv \| trim \| csv` | Trim whitespace |
-| `sample` | `csv \| sample 100 \| csv` | Random 100 rows |
-| `head` | `csv \| head 20 \| csv` | First 20 rows |
-| `tail` | `csv \| tail 20 \| csv` | Last 20 rows |
-| `csv2json` | `csv \| jsonl` | CSV to JSONL |
-| `json2csv` | `jsonl \| csv` | JSONL to CSV |
-| `tsv2csv` | `csv delimiter="\t" \| csv` | TSV to CSV |
-| `csv2tsv` | `csv \| csv delimiter="\t"` | CSV to TSV |
-| `look` | `csv \| table` | Pretty-print table |
-| `histogram` | `csv \| stats hist \| csv` | Distribution histograms |
-| `hash` | `csv \| hash \| csv` | Row hash for change detection |
-| `samples` | `csv \| stats sample \| csv` | Sample values per column |
-
-List all recipes programmatically:
-
-<!-- readme-test: python-api -->
-```python
-for r in tf.recipes():
-    print(f"{r['name']:15} {r['description']}")
-```
-
-
-## Memory policy
-
-Native execution rejects full-input blocking steps such as `sort`, `pivot`, `normalize`, `acf`, and table encoding unless you opt in for known-small data:
-
-<!-- readme-test: python-api -->
-```python
-tf.pipeline('csv | sort age | csv').run(input_file='small.csv', allow_blocking=True)
-```
-
-For capped key-state operators, pass `memory` to validate the conservative native state estimate before execution:
-
-<!-- readme-test: python-api -->
-```python
-tf.pipeline('csv | unique city max_keys=10000 | csv').run(input_file='data.csv', memory='64MB')
-```
-
-Native Python execution supports spill-backed `sort`, capped unsorted `pivot`, unsorted `unique`/`dedup`, unsorted `group-agg`, capped unsorted `join` inner/left, unsorted `semi-join`/`anti-join`, unsorted set operations, and duplicate-eliminating `union` when `spill_dir` is provided. For large outputs, use `on_output=...` with `collect_output=False` or `iter_chunks(spill_dir=...)`; those paths drain finish-time merge output through the C sink callback or `tf_pipeline_finish_step()` instead of retaining it in the C output buffer. With `engine='duckdb'`, `memory` maps to DuckDB `memory_limit` and `spill_dir` maps to `temp_directory`.
-
-Plan-internal file reads are denied by default in Python. Pass `allow_fs=True` for trusted local lookup files used by `join`, set operations, `union`, or `stack`; pass both `allow_fs=True` and `allow_rules_file=True` for `validate rules_file=...`; pass `workspace_root=...` to pin resolved core plan paths inside a trusted directory. Supplying `spill_dir` opts into local filesystem spill for that host-provided directory. `input_file` and `input_files` are host source adapters and are not controlled by `allow_fs`.
-
-## DuckDB engine
-
-Run pipelines on DuckDB instead of the native C streaming core. The DSL is transpiled to SQL in C, then executed by DuckDB.
-
-The DuckDB execution adapters accept CSV input and output. They support
-`header` and `delimiter` on both ends and `infer=false`, `skip`, and `n_max`
-on input. Headerless input uses `col1`, `col2`, and so on. DuckDB controls
-batching and type inference and disambiguates duplicate column names.
-Other codecs and unsupported CSV options fail
-before the adapter opens the input. Standalone SQL expects an existing
-`input_data` relation and leaves file handling to the caller.
-
-```bash
-pip install tranfi[duckdb]
-```
-
-<!-- readme-test: python-data -->
-```python
-# Run a pipeline via DuckDB
-result = tf.pipeline('csv | filter "age > 25" | sort -age | csv', engine='duckdb')
-result.run(input_file='data.csv')
-
-# Or with bytes input
-result = tf.pipeline('csv | head 10 | csv', engine='duckdb').run(input=csv_bytes)
-```
-
-### SQL transpilation
-
-Generate SQL directly from DSL strings:
-
-<!-- readme-test: python-api -->
-```python
-sql = tf.compile_to_sql('csv | filter "col(age) > 25" | sort -age | head 10 | csv',
-                        dialect='duckdb')
-print(sql)
-# WITH
-#   step_1 AS (SELECT * FROM input_data WHERE ("age" > 25)),
-#   step_2 AS (SELECT * FROM step_1 ORDER BY "age" DESC LIMIT 10)
-# SELECT * FROM step_2
-```
-
-Use this to run queries with your own DuckDB connection. `dialect='sqlite'` and
-`dialect='postgres'` are recognized but rejected until those dialects have
-separate compatibility tests and SQL-generation rules.
-
-## Advanced
-
-### Lossless recipe editing
-
-```python
-import json
-import tranfi as tf
-plan = json.loads(tf.parse_dsl('csv | sort -x | head 2 | csv'))
-text = tf.format_dsl(plan)  # also accepts a JSON string
-```
-
-Unlike `compile_dsl`, `parse_dsl` preserves authored step boundaries and does not
-apply execution optimizations. Parsing is syntactic: it reads no data and does
-not validate the pipeline against an input schema. Formatting verifies that the
-existing pipe grammar can retain every operation and argument. Unsupported
-settings or project metadata raise `ValueError`; keep the original plan rather
-than discarding those values. Whitespace, aliases and compiler annotations may
-be normalized. No JSON-argument syntax is added.
-
-### DSL compilation
-
-<!-- readme-test: python-api -->
-```python
-# Compile DSL to JSON plan
-json_plan = tf.compile_dsl('csv | filter "col(age) > 25" | sort -age | csv')
-
-# Save / load recipes
-tf.save_recipe([tf.codec.csv(), tf.ops.head(10), tf.codec.csv_encode()], 'preview.tranfi')
-p = tf.load_recipe('preview.tranfi')
-result = p.run(input_file='data.csv')
-```
-
-### Side channels
-
-Every pipeline produces four output channels:
-
-- **output** -- main pipeline result
-- **errors** -- rows that failed processing
-- **stats** -- newline-delimited execution statistics: run summary plus per-step counters, state estimates, and warnings
-- **samples** -- reserved for sampling operators
-
-<!-- readme-test: python-pipeline -->
-```python
-result = p.run(input_file='data.csv')
-print(result.stats_text)   # newline-delimited JSON: summary plus step_stats/state_bytes_estimate/warnings
-```
-
-### Pipeline from JSON
-
-<!-- readme-test: python-api -->
-```python
-p = tf.pipeline(recipe='{"steps":[{"op":"codec.csv.decode","args":{}},{"op":"head","args":{"n":5}},{"op":"codec.csv.encode","args":{}}]}')
-```
-
-## Architecture
-
-Python calls `libtranfi.so` through ctypes. CLI, Node and WASM use the same C11
-engine, with typed columns (`bool`, `int64`, `float64`, `string`, `date`,
-`timestamp`) and per-cell null bitmaps.
-
-| Need | Python API behavior |
-|------|---------------------|
-| Stream input | `run(input_file=...)` reads chunks and drains native output after each push |
-| Avoid collecting all output | Use `on_output=...` with `collect_output=False`, or `iter_chunks()` |
-| Read gzip | `.gz` files use `gzip.open()`; override with `compression='none'` or `'gzip'` |
-| Permit a blocking operation | Set `allow_blocking=True` or use an external engine |
-| Cap retained key state | Supply caps and check the plan with `memory='64MB'` |
-| Allow plan file reads | Supply explicit host-policy options |
-
-Input streaming still collects the final output by default. Choose a streaming
-sink for large outputs; row-local and bounded-state operators stream under the
-default strict native memory policy.
-
-### Robust prepared transforms
-
-Numeric normalization accepts `robust` (median centering, IQR scaling) and
-`robust_smooth` (the same, followed by `z / sqrt(1 + (z/3)^2)`). Quartiles use
-linear interpolation after imputation. A zero IQR uses half the fitted range;
-constant training columns map to zero. Positive scales are used as fitted,
-including very small scales. Imported plans keep their saved scales.
-Exact order statistics obey the existing
-allocation and resident-state limits.
-
-Categorical `encode.op: "onehot_binary"` compresses exactly two fitted categories
-into one signed column: sorted first +1, second -1. With `impute.op: "none"`
-and `unknown: "all_zero"`, missing and unseen values map to zero. Other
-cardinalities, or an explicit other-category output, use ordinary one-hot columns.
-Signed output fields use role `binary`; their category identifies the +1 value.
-The recipe, statistics and output schema survive plan export/import.
-
-### String categories
-
-Declare a schema field with `dtype: "utf8"` and a categorical recipe with label,
-one-hot or signed binary encoding. Supply its `data` as a list or tuple of strings.
-Mark missing cells with `None` and a cleared bit in the validity bitmap.
-Empty strings are valid categories. NUL and invalid Unicode are rejected.
-
-The TFTR plan saves the discovered or fixed dictionary, mode and unknown-value
-policy. Older readers that only support discovery for strings reject fixed
-UTF-8 plans. Transform limits bound category counts, string bytes, retained
-memory and output width.
+#### CSV identity and integer precision
 
 `codec.csv` and `codec.csv_decode` infer initial types from the first batch.
 A decimal such as `12.5` after 1,500 integer prices widens the current and
@@ -822,4 +632,328 @@ to reject all out-of-safe-range integers in floating columns.
 Use `infer=False` for literal identifiers or follow it with
 `ops.cast(x='float64', on_error='fail')` to read known measurements as floats.
 
-Group aggregation accepts `sum`, `avg` (`mean`), `count`, `min` and `max`. Unknown functions or column names are errors. In the DSL use `group-agg city amount:sum score:avg *:count`; a bare `count` is not an aggregation specification. Output names default to `column_function` in both execution and schema inspection.
+For a JavaScript consumer, use `tf.codec.jsonl_encode(safe_integers=True)` to
+write int64 values outside the safe integer range as decimal strings.
+
+Nested JSON objects and arrays retain their numeric tokens. Extract an ID
+as text to preserve its spelling. Use `type=int` in the DSL only for signed
+64-bit integer literals.
+
+### Operators
+
+[Filter](#row-filtering) · [Rank and sort](#sorting-and-deduplication) ·
+[Columns](#column-operations) · [Aggregate](#aggregation) ·
+[Join and compare](#joins-and-set-operations) · [Validate](#validation-and-side-channels) ·
+[Windows](#sequential-and-window-operations) · [Preprocess](#numeric-and-categorical-data) ·
+[Reshape](#reshape) · [Dates](#date-and-time) · [JSON](#json)
+
+Each `ops` call builds a step for `pipeline`. The last column lists optional
+keyword arguments. For example, `tf.ops.sample(20, seed=7)` sets the seed.
+An option without a displayed default takes `None`.
+
+Where the table lists *audit fields*, you can control row inclusion,
+column selection, redaction, hashing and payload limits with
+`audit_include_row`, `audit_columns`, `audit_redact`, `audit_hash_columns`, `audit_max_bytes`, `audit_max_cell_bytes`.
+
+#### Row filtering
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.filter(expression)` | Keep rows that satisfy the expression | `audit=False`, `audit_limit`, *audit fields* |
+| `ops.grep(pattern)` | Match a substring or regular expression | `invert=False`, `column='_line'`, `regex=False` |
+| `ops.head(n)` | Take the first n rows | — |
+| `ops.tail(n)` | Keep the last n rows | — |
+| `ops.skip(n)` | Drop the first n rows | — |
+| `ops.sample(n)` | Reservoir sample with a fixed seed or `'random'` | `seed=0` |
+
+#### Sorting and deduplication
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.sort(columns)` | Sort by one or more columns. Prefix a name with `-` for descending order | — |
+| `ops.top(n, column)` | Rank on a single column | `desc=True` |
+| `ops.top_k(n, column)` | Take the n largest values | — |
+| `ops.bottom_k(n, column)` | Take the n smallest values | — |
+| `ops.slice_head(n)` | Alias for `head` | — |
+| `ops.slice_tail(n)` | Alias for `tail` | — |
+| `ops.slice_min(column)` | Take the n smallest values | `n=1`, `with_ties=False` |
+| `ops.slice_max(column)` | Take the n largest values | `n=1`, `with_ties=False` |
+| `ops.unique(columns=None)` | Keep the first row for each key | `max_keys`, `sorted=False`, `max_state_bytes`, `mode`, `approx=False`, `bloom_bytes`, `bloom_hashes` |
+| `ops.dedup(columns=None)` | Alias for `unique` | `max_keys`, `sorted=False`, `max_state_bytes`, `mode`, `approx=False`, `bloom_bytes`, `bloom_hashes` |
+
+Ranking keeps input order for ties and returns at most n rows. `with_ties=True` is unsupported.
+`sorted` on deduplication or grouping assumes equal keys are consecutive.
+
+#### Column operations
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.select(columns)` | Keep columns in the requested order | — |
+| `ops.reorder(columns)` | Alias for `select` | — |
+| `ops.relocate(columns)` | Move columns before or after another column | `before`, `after` |
+| `ops.rename(**mapping)` | Map existing names to new names | — |
+| `ops.derive(columns)` | Map output names to expressions | — |
+| `ops.across(columns)` | Apply functions to selected columns | `functions`, `fn`, `names`, `replace` |
+| `ops.source_name()` | Append the current source path or name | `result='_source'`, `default=''` |
+| `ops.cast(**mapping)` | Map column names to target types | `audit=False`, `audit_limit`, `on_error`, *audit fields* |
+| `ops.trim(columns=None)` | Strip surrounding whitespace | — |
+| `ops.fill_null(**mapping)` | Supply a replacement per column | `audit=False`, `audit_limit`, *audit fields* |
+| `ops.fill_down(columns=None)` | Carry the last non-null value forward | — |
+| `ops.clip(column)` | Clamp values to a range | `min`, `max` |
+| `ops.replace(column, pattern, replacement)` | Replace literal or regex matches | `regex=False`, `audit=False`, `audit_limit`, *audit fields* |
+| `ops.hash(columns=None)` | Append a DJB2 row hash in `_hash` | — |
+
+`select`, `relocate` and `across` accept exact names, ranges (`id:score`),
+`starts_with(score_)`, `ends_with(_id)`, `contains(temp)`, `matches(^score_)`,
+`where(numeric)`, strict `all_of(score,name)` and lenient `any_of(optional,score)`.
+Exclude with `!name` or `-name`, or combine selectors, for example
+`starts_with(score_)&!ends_with(raw)`. Names are case-sensitive. Helpers
+ignore case. Ranges follow input order and can be reversed.
+
+`tf.ops.across(['starts_with(score_)'], fn='round')` replaces selected numeric columns per row. `tf.ops.across(['name'], functions=['lower'], replace=False, names='{col}_{fn}')` appends templated columns.
+
+`replace` changes string cells and leaves nulls and non-string cells unchanged.
+A missing target column is an error when its input schema is known. Regex mode
+uses POSIX extended expressions: `^` refers to the start of the original cell,
+so replacing `^1` with `a` turns `111` into `a11`. An empty replacement deletes matches.
+Regex matching treats UTF-8 characters as units, including `.` and empty matches.
+Native builds need an installed UTF-8 character locale; WASM includes one.
+
+For example, replacing `^|$` with `!` wraps `abc` as `!abc!`.
+
+#### Aggregation
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.stats(stats_list=None)` | Compute selected statistics per column | `exact_limit` |
+| `ops.scan(stats_list=None)` | Profile columns with histogram and distinct count estimates | `exact_limit` |
+| `ops.frequency(columns=None)` | Count rows by value or key | `max_values`, `overflow`, `other`, `max_state_bytes`, `mode`, `approx`, `audit=False`, `audit_limit`, *audit fields* |
+| `ops.group_agg(group_by, aggs)` | Compute named aggregates for each group | `max_groups`, `sorted=False`, `max_state_bytes` |
+
+`stats` and `scan` accept `count`, `missing`, `complete_rate`, `min`, `max`,
+`sum`, `avg`, `stddev`, `var`, `skewness`, `kurtosis`, `median`, `p25`,
+`p75`, `distinct`, `hist` and `sample`.
+
+By default `stats` and `scan` compute exact quartiles through 256 numeric
+values, then compact sorted groups into weighted samples. Estimates can
+depend on row order. Use `ops.stats(['median'], exact_limit=10000)`
+for exact binary64 ranks with linear interpolation. A column exceeding the
+limit fails the operation. Nulls do not count toward the limit.
+
+For grouped data, use `sum`, `avg` (`mean`), `count`, `min` or `max`.
+`count` on `*` counts rows. On a column it counts non-null values.
+The default output name is `column_function`. In the DSL, write
+`group-agg city price:sum price:avg *:count`.
+
+```python
+import tranfi as tf
+tf.ops.group_agg(['city'], [
+    {'column': 'price', 'func': 'sum', 'name': 'total'},
+    {'column': 'price', 'func': 'avg', 'name': 'avg_price'},
+    {'column': '*', 'func': 'count', 'name': 'rows'},
+])
+```
+
+#### Joins and set operations
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.join(file, on)` | Attach matching lookup columns using an inner or left join | `how='inner'`, `max_lookup_rows`, `max_lookup_keys`, `max_lookup_bytes`, `max_state_bytes`, `max_matches_per_row`, `max_output_rows`, `sorted=False` |
+| `ops.semi_join(file, on)` | Keep left rows with a match | `max_lookup_rows`, `max_lookup_keys`, `max_lookup_bytes`, `max_state_bytes`, `max_output_rows`, `sorted=False` |
+| `ops.anti_join(file, on)` | Keep left rows without a match | `max_lookup_rows`, `max_lookup_keys`, `max_lookup_bytes`, `max_state_bytes`, `max_output_rows`, `sorted=False` |
+| `ops.intersect(file)` | Keep one left row per shared key | `columns`, `max_lookup_rows`, `max_lookup_keys`, `max_lookup_bytes`, `max_output_keys`, `max_state_bytes`, `sorted=False` |
+| `ops.setdiff(file)` | Keep one left row per key absent from the lookup | `columns`, `max_lookup_rows`, `max_lookup_keys`, `max_lookup_bytes`, `max_output_keys`, `max_state_bytes`, `sorted=False` |
+| `ops.intersect_all(file)` | Keep the smaller of the two counts per key | `columns`, `max_lookup_rows`, `max_lookup_keys`, `max_lookup_bytes`, `max_state_bytes`, `sorted=False` |
+| `ops.setdiff_all(file)` | Subtract matching occurrences, down to zero | `columns`, `max_lookup_rows`, `max_lookup_keys`, `max_lookup_bytes`, `max_state_bytes`, `sorted=False` |
+| `ops.union(file)` | Append and deduplicate | `columns`, `max_lookup_rows`, `max_lookup_bytes`, `max_output_keys`, `max_state_bytes`, `sorted=False` |
+| `ops.union_all(file)` | Append all rows, including duplicates | `max_lookup_rows`, `max_lookup_bytes` |
+| `ops.stack(file)` | Append a file with an optional source tag | `tag`, `tag_value` |
+
+Use `allow_fs=True` for a trusted lookup file. For set operations, omitting
+`columns` compares all columns. If IDs can contain leading zeros, read the
+left key as text. `intersect`, `setdiff` and the two variants that count
+duplicates then read the corresponding lookup key as text too.
+
+#### Validation and side channels
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.validate(expression=None)` | Append `_valid` and optionally check failure limits | `audit=False`, `audit_limit`, `max_failures`, `max_failure_rate`, `warn_failure_rate`, `name`, `message`, `rules`, `rules_file`, *audit fields* |
+| `ops.assert_(expression=None)` | Enforce a row condition or an aggregate constraint | `action='fail'`, `name='assert'`, `message=''`, `result='_assert'`, `audit=False`, `audit_limit`, `aggregate`, `op`, `value`, `column`, `tolerance`, `rel`, *audit fields* |
+| `ops.quarantine(expression)` | Send matching rows to `errors` and remove them from the main output | `name`, `message`, *audit fields* |
+| `ops.schema()` | Check types, nulls, ranges, patterns and allowed values | `columns`, `required`, `non_null`, `nullable`, `values`, `min`, `max`, `regex`, `mode='fail'`, `name='schema'`, `message=''`, `result='_schema'`, `audit=False`, `audit_limit`, `max_regex_pattern_bytes`, `max_regex_cell_bytes`, `baseline`, `allow_extra_columns`, `require_values_seen`, *audit fields* |
+| `ops.schema_infer()` | Report types and nullability for up to 10,000 rows by default | `rows` |
+| `ops.tee()` | Copy selected rows to a side channel as JSON Lines | `expr`, `channel='samples'`, `columns`, `limit=1000`, `every=1`, `name='tee'`, `include_row=True`, *audit fields* |
+
+#### Sequential and window operations
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.step(column, func)` | Compute a running sum, average, minimum, maximum or lag | `result`, `missing`, `on_type_error` |
+| `ops.window(column, size, func)` | Apply a function over a fixed window | `result`, `missing`, `on_type_error` |
+| `ops.rolling_sum(column, size)` | Sum a sliding window | `result`, `missing`, `on_type_error` |
+| `ops.rolling_mean(column, size)` | Average a sliding window | `result`, `missing`, `on_type_error` |
+| `ops.rolling_min(column, size)` | Minimum in a sliding window | `result`, `missing`, `on_type_error` |
+| `ops.rolling_max(column, size)` | Maximum in a sliding window | `result`, `missing`, `on_type_error` |
+| `ops.rolling_any(column, size)` | Test whether any value is true | `result`, `nulls='ignore'` |
+| `ops.rolling_all(column, size)` | Test whether all values are true | `result`, `nulls='ignore'` |
+| `ops.lead(column)` | Read a later row | `offset=1`, `result` |
+| `ops.lag(column)` | Read an earlier row | `offset=1`, `result` |
+| `ops.shift(column)` | Choose lag or lead by type | `offset=1`, `result`, `type='lag'` |
+| `ops.rowid(columns=None)` | Number rows globally or within each key | `result`, `sorted=False`, `max_keys`, `max_state_bytes` |
+| `ops.rleid(columns)` | Number consecutive runs of the same key | `result` |
+
+Running functions include `running-sum`, `running-avg`, `running-min`,
+`running-max` and `lag`.
+
+#### Numeric and categorical data
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.bin(column, boundaries)` | Assign intervals by boundary values | `missing`, `on_type_error` |
+| `ops.normalize(columns)` | Scale by min-max or z-score over the input | `method='minmax'`, `audit=False`, `audit_limit`, `missing`, `on_type_error`, *audit fields* |
+| `ops.onehot(column)` | Create indicator columns | `drop=False`, `categories`, `max_categories`, `unknown`, `max_state_bytes` |
+| `ops.label_encode(column)` | Map categories to integers | `result`, `categories`, `max_categories`, `unknown`, `max_state_bytes` |
+| `ops.interpolate(column)` | Fill gaps using neighboring values | `method='linear'`, `missing`, `on_type_error` |
+| `ops.ewma(column, alpha)` | Compute an exponentially weighted moving average | `result`, `missing`, `on_type_error` |
+| `ops.anomaly(column)` | Flag anomalies by streaming z-score | `threshold=3.0`, `result`, `missing`, `on_type_error` |
+| `ops.acf(column)` | Compute an autocorrelation table | `lags=20`, `missing`, `on_type_error` |
+
+A full normalization, interpolation or autocorrelation needs permission
+to buffer input. For `onehot`, supply `categories` when later batches might
+introduce new values. The CSV encoder rejects a change in output columns.
+
+#### Reshape
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.explode(column)` | Split a field into rows | `delimiter=','`, `max_tokens_per_row`, `max_output_rows_per_input_row`, `max_output_rows_per_batch`, `max_token_bytes` |
+| `ops.split(column, names)` | Split a field into named columns | `delimiter=' '` |
+| `ops.unpivot(columns)` | Turn selected columns into name and value rows | `max_output_rows_per_input_row`, `max_output_rows_per_batch` |
+| `ops.pivot(name_column, value_column)` | Turn categories into columns | `agg`, `categories`, `max_categories`, `sorted=False` |
+
+#### Date and time
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.datetime(column)` | Extract date or time parts | `extract`, `missing`, `on_type_error` |
+| `ops.date_trunc(column, trunc)` | Truncate to year, month, day, hour, minute or second | `result`, `missing`, `on_type_error` |
+
+#### JSON
+
+| Call | Effect | Keyword arguments |
+|---|---|---|
+| `ops.json_extract(path, result)` | Read a JSON Pointer or simple JSONPath into a column | `column='_line'`, `type='string'` |
+| `ops.json_filter(path)` | Test a path or compare its value | `op='exists'`, `value`, `column='_line'`, `type='auto'` |
+| `ops.json_schema(schema)` | Check JSON text against the supported JSON Schema subset | `column='_line'`, `mode='annotate'`, `result='_valid'`, `audit=False`, `audit_limit`, *audit fields* |
+| `ops.json_flatten(fields)` | Append one column per declared path | `column='_line'` |
+| `ops.flatten()` | Pass rows through unchanged. Use `json_flatten` for nested fields | — |
+
+### Expressions
+
+Used in `filter`, `derive`, `validate`, and `assert_`. Reference columns with `col('name')`.
+
+```python
+import tranfi as tf
+
+tf.ops.filter(tf.expr("col('age') > 25 and contains(col('name'), 'A')"))
+tf.ops.derive({
+    'full':  tf.expr("concat(col('first'), ' ', col('last'))"),
+    'grade': tf.expr("if(col('score')>=90, 'A', if(col('score')>=80, 'B', 'C'))"),
+})
+```
+
+#### Available functions
+
+| Category | Functions |
+|----------|-----------|
+| Arithmetic | `+` `-` `*` `/` |
+| Comparison | `>` `>=` `<` `<=` `==` `!=` |
+| Logic | `and` `or` `not` |
+| String | `upper(s)` `lower(s)` `initcap(s)` `len(s)` `trim(s)` `left(s,n)` `right(s,n)` `concat(a,b,...)` `replace(s,old,new)` `slice(s,start,len)` `pad_left(s,w)` `pad_right(s,w)` |
+| Predicates | `starts_with(s,prefix)` `ends_with(s,suffix)` `contains(s,sub)` `between(x,left,right)` `inrange(x,left,right)` |
+| Date/time | `year(x)` `month(x)` `day(x)` `hour(x)` `minute(x)` `second(x)` `weekday(x)` `epoch(x)` `date_trunc(x,unit)` |
+| Conditional | `if(cond,then,else)` `case_when(cond,value,...,default)` `case_match(value,key,result,...,default)` `if_any(pred,...)` `if_all(pred,...)` `coalesce(a,b,...)` `nullif(a,b)` |
+| Math | `abs(x)` `round(x)` `floor(x)` `ceil(x)` `sign(x)` `pow(x,y)` `sqrt(x)` `log(x)` `exp(x)` `mod(a,b)` `greatest(a,b,...)` `least(a,b,...)` |
+
+Aliases: `substr`=`slice`, `length`=`len`, `lpad`=`pad_left`, `rpad`=`pad_right`, `min`=`least`, `max`=`greatest`. Date/time functions are row-local and accept date/timestamp values plus parseable date/timestamp strings; `weekday()` returns `0=Sunday` through `6=Saturday`.
+
+```python
+import tranfi as tf
+
+tf.ops.derive({
+    'year': tf.expr("year(col('date'))"),
+    'month_start': tf.expr("date_trunc(col('date'), 'month')"),
+})
+```
+
+### Recipes
+
+Pass a built-in name to `pipeline`. The `look` recipe requires blocking permission.
+
+```python
+import tranfi as tf
+
+result = tf.pipeline('preview').run(input_file='data.csv')
+result = tf.pipeline('freq').run(input_file='data.csv')
+```
+
+| Recipe | Pipeline | Description |
+|--------|----------|-------------|
+| `profile` | `csv \| stats \| csv` | Default per-column statistics |
+| `preview` | `csv \| head 10 \| csv` | First 10 rows |
+| `schema` | `csv \| head 0 \| csv` | Column names only |
+| `sniff` | `csv \| schema infer rows=1000 \| csv` | Bounded-memory schema/type/nullability sniff |
+| `summary` | `csv \| stats count,min,max,avg,stddev \| csv` | Summary statistics |
+| `count` | `csv \| stats count \| csv` | Non-null count per column |
+| `cardinality` | `csv \| stats count,distinct \| csv` | Non-null count and estimated distinct values per column |
+| `distro` | `csv \| stats min,p25,median,p75,max \| csv` | Five-number summary |
+| `freq` | `csv \| frequency \| csv` | Value frequency |
+| `dedup` | `csv \| dedup \| csv` | Remove duplicates |
+| `clean` | `csv \| trim \| csv` | Trim whitespace |
+| `sample` | `csv \| sample 100 \| csv` | Up to 100 rows, fixed seed |
+| `head` | `csv \| head 20 \| csv` | First 20 rows |
+| `tail` | `csv \| tail 20 \| csv` | Last 20 rows |
+| `csv2json` | `csv \| jsonl` | CSV to JSONL |
+| `json2csv` | `jsonl \| csv` | JSONL to CSV |
+| `tsv2csv` | `csv delimiter="\t" \| csv` | TSV to CSV |
+| `csv2tsv` | `csv \| csv delimiter="\t"` | CSV to TSV |
+| `look` | `csv \| table` | Pretty-print table |
+| `histogram` | `csv \| stats hist \| csv` | Distribution histograms |
+| `hash` | `csv \| hash \| csv` | Row hash for change detection |
+| `samples` | `csv \| stats sample \| csv` | Sample values per column |
+
+List recipe names and descriptions at runtime.
+
+```python
+import tranfi as tf
+
+for r in tf.recipes():
+    print(f"{r['name']:15} {r['description']}")
+```
+
+### Prepared transform API
+
+The [fitting example](#prepared-reusable-transforms) shows the shape of the
+recipe, input schema and table. Recipe, analyzer, plan and apply handles
+are context managers. Outside a `with` block call `close()` on each handle.
+
+| Call | Result |
+|---|---|
+| `tf.safe_transform_limits()`, `tf.TransformLimits(**overrides)` | Resource bounds. `limits.to_dict()` returns the fields |
+| `tf.TransformCancelToken()` | Call `token.request()` to cancel and inspect `token.requested` for status |
+| `tf.TransformRecipe.from_json(recipe_json)` | Recipe handle from JSON text or bytes |
+| `recipe.sha256(schema)` | Fingerprint of the recipe and input schema |
+| `recipe.analyzer(schema)` | `TransformAnalyzer` for reference batches |
+| `analyzer.push(table)` | Update learned statistics |
+| `analyzer.finalize()` | Fitted `TransformPlan` |
+| `plan.to_bytes()`, `tf.TransformPlan.from_bytes(data)` | Export or import TFTR bytes |
+| `plan.schema_json(which='output')` | Input or output schema as JSON bytes |
+| `plan.recipe_sha256()` | Fitted recipe and input schema fingerprint |
+| `plan.apply(schema)` | `TransformApply` for compatible batches |
+| `apply.run(table)` | `DenseResult` with `rows`, `columns`, `dtype` and row-major `data` |
+| `apply.run_csr(table)` | `CSRResult` with the same shape, `dtype`, sparse `data`, `indices` and `indptr` |
+
+The recipe and plan methods accept `limits=`. Pass `cancel_token=` to
+`analyzer`, `from_bytes` or `apply`. Prepared operations report a numeric
+`TranfiTransformError.code`.

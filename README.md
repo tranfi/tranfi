@@ -1,9 +1,35 @@
-# tranfi
+# Tranfi
 
-Tranfi transforms CSV, JSON Lines and plain text as streams. You write a
-pipeline in a short pipe language, and the same pipeline runs from the command
-line, Python, Node.js or the browser. Data flows through in chunks, so most
-pipelines use a small, fixed amount of memory however large the input is.
+Tranfi reads CSV, JSON Lines and plain text. The same pipeline runs on the
+command line, in [Python](py/), in [Node.js or a browser](js/) and in C.
+
+- **Get started** · [Install](#install) · [Quick start](#quick-start) · [Examples](#examples)
+- **Process data** · [Streaming and memory](#streaming-and-memory) · [Prepared transforms](#prepared-reusable-transforms) · [DuckDB](#duckdb-engine)
+- **Develop** · [Build](#build) · [Testing](#testing) · [Benchmarks](#benchmarks)
+- **API reference** · [CLI](#cli-reference) · [Pipe DSL](#pipe-dsl) · [Codecs](#codecs) · [Transforms](#transforms) · [Expressions](#expressions) · [C](#c-api)
+
+## Install
+
+Choose one package. Both include the `tranfi` command.
+
+```bash
+pip install tranfi
+```
+
+```bash
+npm install tranfi
+```
+
+After a local npm install, use `npx tranfi` in the shell examples. Python
+requires 3.9 or newer. On Linux x86-64 with glibc 2.28 or newer, pip offers
+a CPython wheel and npm includes a Node-API 8 addon. Building the Python
+package from source requires a C compiler. Node can fall back to WebAssembly.
+For the standalone C command, see [Build](#build).
+
+## Quick start
+
+Keep people older than 25. The first `csv` reads the header and rows, `filter`
+tests each row, and the last `csv` writes the result.
 
 ```bash
 printf 'name,age\nAlice,30\nBob,25\n' | tranfi -q 'csv | filter "age > 25" | csv'
@@ -16,52 +42,35 @@ Alice,30
 
 `-q` hides the run statistics that `tranfi` otherwise prints to stderr.
 
-With Tranfi you can:
+### Python
 
-- Filter, derive, join, aggregate, reshape, validate and profile data.
-- Control memory use with limits and disk spill.
-- Reuse learned imputation, scaling and category encoding.
-- Run pipelines on DuckDB or compile to SQL.
+```python
+import tranfi as tf
 
-The interactive application is **StatSim Transform**, a separate JSEE app.
-Tranfi packages contain the processing library and CLI, with no UI dependencies.
-The existing [browser demo](https://tranfi.com/app/) is the previously deployed dashboard;
-its replacement is not deployed by the engine build.
-
-## Install
-
-Choose one for your environment:
-
-**Python + CLI**
-
-```bash
-pip install tranfi
+people = b"name,age\nAlice,30\nBob,25\n"
+over25 = tf.pipeline('csv | filter "age > 25" | csv')
+result = over25.run(input=people)
+print(result.output_text, end="")
 ```
 
-**Node.js + CLI + WebAssembly**
+### Node.js
 
-```bash
-npm install tranfi
+Save the example as a `.mjs` file and run it with Node.
+
+```js
+import tranfi from 'tranfi'
+
+const people = 'name,age\nAlice,30\nBob,25\n'
+const over25 = tranfi.pipeline('csv | filter "age > 25" | csv')
+const result = await over25.run({ input: people })
+console.log(result.outputText.trimEnd())
 ```
 
-On Linux x64 with glibc 2.28 or newer, npm installs a prebuilt addon for
-Node-API 8 or newer. If the addon is unavailable or fails to load, npm tries
-a local build. Windows and systems without a working native build use the
-bundled WebAssembly runtime. For a Wasm-only install, set
-`TRANFI_SKIP_NATIVE_BUILD=1`. In the browser, import `tranfi/wasm`.
+## Examples
 
-For CPython 3.9 and newer on Linux x86_64 with glibc 2.28 or newer, pip can
-install the prebuilt wheel. Building from source requires a C compiler.
+### Files and standard input
 
-A standalone C command with a few extra options, such as `--explain`, can be
-built from source; see [Build](#build) and the [CLI reference](#cli-reference).
-
-Tranfi is tested on Linux; see [Platform support](#platform-support) for other
-systems.
-
-## Quick start
-
-### CLI
+These commands assume `data.csv` has the columns used by each pipeline.
 
 For a single operation, pass the operation and its arguments as shell words.
 Tranfi reads the format from the filename or samples piped input. A shell pipe
@@ -74,13 +83,19 @@ tranfi -q head 1 < data.csv | tranfi -q jsonl
 tranfi -q --allow-blocking 'head 5 | table' < data.csv
 ```
 
+To total sales by city, multiply each price by its quantity before grouping.
+
+```bash
+tranfi -q 'csv | derive total=col(price)*col(qty) | group-agg city sum:total:sales | csv' < data.csv
+```
+
+In `sum:total:sales`, `sum` is the function, `total` is the input column and
+`sales` is the name of the result. Add a lookup or change the output format
+by inserting another stage.
 
 ```bash
 # Keep rows where age > 25, then the 100 oldest
 tranfi -q 'csv | filter "age > 25" | top-k 100 age | csv' < data.csv
-
-# Add a computed column
-tranfi -q 'csv | derive total=col(price)*col(qty) | csv' < data.csv
 
 # Group and aggregate
 tranfi -q 'csv | group-agg city sum:price:total avg:price:avg_price count:*:rows | csv' < data.csv
@@ -94,9 +109,6 @@ tranfi -q 'csv | join lookup.csv on city | csv' < data.csv
 # Convert CSV to JSON Lines
 tranfi -q 'csv | filter "age > 25" | jsonl' < data.csv
 
-# Search log lines
-tranfi -q 'text | grep error | text' < server.log
-
 # Profile a file with built-in recipes
 tranfi profile < data.csv
 tranfi sniff < data.csv       # schema, types and null counts in bounded memory
@@ -108,285 +120,72 @@ tranfi -i input.csv -o output.csv 'csv | select name,age | csv'
 tranfi -R
 ```
 
-More examples are in [Examples](#examples). Memory options such as
-`--allow-blocking`, `--memory` and `--spill-dir` are covered in
-[Streaming and memory](#streaming-and-memory).
+### Expressions and time series
 
-### Python ([full docs](py/))
-
-```python
-import tranfi as tf
-
-# DSL string
-result = tf.pipeline('csv | filter "age > 25" | top-k 100 age | csv').run(input_file='data.csv')
-print(result.output_text)
-
-# Builder API
-result = tf.pipeline([
-    tf.codec.csv(),
-    tf.ops.filter(tf.expr("col('age') > 25")),
-    tf.ops.top(100, 'age'),
-    tf.codec.csv_encode(),
-]).run(input_file='data.csv')
-```
-
-### Node.js ([full docs](js/))
-
-<!-- readme-test: node-cjs -->
-```js
-const { pipeline, codec, ops, expr } = require('tranfi')
-
-async function main() {
-  // DSL string
-  const result = await pipeline('csv | filter "age > 25" | top-k 100 age | csv')
-    .run({ inputFile: 'data.csv' })
-  console.log(result.outputText)
-
-  // Builder API: the same plan expressed as structured operations.
-  const result2 = await pipeline([
-    codec.csv(),
-    ops.filter(expr("col('age') > 25")),
-    ops.top(100, 'age'),
-    codec.csvEncode(),
-  ]).run({ inputFile: 'data.csv' })
-  console.log(result2.outputText)
-}
-
-main().catch(error => {
-  console.error(error)
-  process.exitCode = 1
-})
-```
-
-CSV headers and values must be valid UTF-8 without embedded NUL. Invalid text
-fails with a header/data-row, column and field-byte location in every CSV mode.
-Convert other encodings to UTF-8 explicitly before decoding; Tranfi does not
-replace malformed bytes or guess an encoding.
-
-### Pipelines or prepared transforms
-
-| Goal | Use | Data and result |
-|------|-----|-----------------|
-| Filter, derive, join, aggregate, or encode CSV/JSONL/text | CLI or `pipeline(...)` | byte streams in; streamed chunks or collected output bytes/text out |
-| Learn reusable imputation, scaling, or category state | prepared transforms | typed columnar batches in; a frozen portable TFTR plan and dense or sparse float64 results out |
-
-Start with `pipeline(...)` for ordinary data processing. Use prepared transforms
-when a step must learn from reference data and then be applied to new data
-without changing.
-
-### Prepared reusable transforms
-
-Learn preprocessing once, then reuse it on new data. For example, fill missing
-values with the reference data's mean and scale later batches with the same
-learned statistics.
-
-1. **Analyze** reference batches using a recipe.
-2. **Finalize** an immutable plan containing the learned values and input/output schemas.
-3. **Apply** that plan to compatible batches, or export it for another supported binding.
-
-| Task | Supported methods |
-|------|-------------------|
-| Fill missing numeric values | Zero, constant, mean, exact median, or leave missing |
-| Flag missing inputs | Optional `missingIndicator` on each recipe column |
-| Scale numeric values | Standard, min-max, robust, smoothed robust, or no scaling |
-| Handle categories | Mode imputation, label encoding, one-hot encoding or signed binary encoding, discovered or fixed numeric and UTF-8 dictionaries |
-| Choose numeric or categorical handling | Optional inference from finite integer values and a category limit |
-
-Inputs are typed `float32`, `float64` or `utf8` columns. Declare categorical
-columns explicitly to use a fixed dictionary. This keeps the same output
-columns across batches or training folds even if a category is absent.
-UTF-8 inputs require an encoder. Categorical constant imputation is unsupported.
-
-Start with the [Node/WASM](js/#prepared-reusable-transforms) or
-[Python](py/#prepared-reusable-transforms) example.
-
-<details markdown="1">
-<summary>Fitting, replaying data and saving plans</summary>
-
-Analysis plus finalization corresponds to `fit`; applying a plan corresponds to
-`transform`. To transform the reference data itself (`fit_transform`), replay it
-through the finalized plan in a second pass.
-
-Plans store learned state, resolved operations and frozen schemas in the portable
-TFTR format. Export from one supported binding and import into another.
-`plan.recipeSha256()` / `plan.recipe_sha256()` identify the canonical recipe and
-input schema without parsing private artifact bytes.
-
-Prepared transforms use typed tables. The ordinary byte-stream pipeline keeps
-its separate `create -> push -> finish -> pull` lifecycle.
-
-</details>
-
-<details markdown="1">
-<summary>Category inference, missing values and unknown categories</summary>
-
-**Kind inference.** The `finite-integer-cardinality-v1` rule chooses between the
-two configured branches without retaining the dataset. It ignores missing/NaN
-values. With `2..maxCategories` distinct finite integers it chooses categorical;
-zero/one distinct value, a noninteger, or exceeding the limit selects numeric.
-
-**Missing values.** Categorical columns support mode or no imputation. Mode ties
-choose the smallest typed value. With both `impute=none` and `encode=none`, finite
-values pass through and missing input becomes canonical qNaN. Without imputation,
-missing input to an encoder follows its unknown-value policy.
-
-| Encoding | Known categories | Unknown-value policies |
-|----------|------------------|------------------------|
-| `label` | Zero-based, sorted ordinals | Error (`108`), a noncolliding safe-integer sentinel, or an extra ordinal after known categories |
-| `onehot` | Source-ordered category blocks | Error (`108`), an all-zero block, or an appended `other` field |
-| `none` with mode imputation | Learned dictionary retained | Unseen finite values fail with code `108` |
-
-Generated fields have deterministic percent-encoded IDs, names and source/category
-metadata. Name collisions fail rather than gaining suffixes. Lookup canonicalizes
-zero; a known, nonmissing `-0` retains its sign in pass-through float64 output.
-For a fixed UTF-8 dictionary, set `encode.categories` to an array such as
-`[{"t":"str","v":"North"},{"t":"str","v":"東京"}]`. Values must be unique and
-sorted by UTF-8 bytes. Unknown training values follow the configured policy
-and never vote for mode. The empty string is a valid category.
-
-Set `"missingIndicator": true` alongside a recipe column's `sourceId` to emit a
-float64 field immediately before that column's value or encoded block. The
-indicator is 1 for a masked cell or numeric NaN before imputation and 0 for
-other inputs, including unseen categories. Its role is `missing`, with ID
-and name formed from the escaped source ID plus `%3Amissing`. It counts toward
-the output limits in both layouts. Omitting the option or setting it to false
-keeps the original recipe hash and output schema. Plans with indicators require
-a reader supporting this field.
-
-</details>
-
-<details markdown="1">
-<summary>Memory limits, errors and cancellation</summary>
-
-Mean imputation sums the observed values exactly before rounding the mean.
-For `[1e16, 1, -1e16]` the fill value is `1/3`. Standard scaling keeps the
-part of the center lost to rounding, so population scaling of
-`[1e16, 1e16 + 2]` gives `[-1, 1]`. The analyzer counts this extra storage
-against its limits only for columns that need a mean or standard scaling.
-
-Tranfi 0.3 writes TFTR format 2. Refit plans saved by earlier versions.
-
-Exact median and robust scaling retain observed values during fitting and
-respect allocation and resident-state limits. For an even sample size,
-median imputation uses the same midpoint calculation as the 50th percentile.
-Finalization selects the required ranks in place. If partitioning reaches
-32 levels it falls back to heap sort. Robust scaling uses linearly interpolated
-quartiles after imputation and writes a zero center as positive zero. Inference, category
-discovery and output expansion also enforce category and output-width limits.
-Host-policy and spill settings are reserved: a non-null host policy or nonempty
-spill path fails with unsupported-runtime code `113`.
-
-Native Node, standalone WASM/Worker, raw WASM and Python share plan/schema bytes,
-output/error semantics, resource limits, deterministic disposal and numeric
-`TranfiTransformError.code` values.
-
-Runtime options reject unknown fields. Native Node uses `cancelFlag`; standalone
-WASM uses `cancelToken`. These spellings are not interchangeable.
-
-</details>
-
-### DuckDB engine
-
-Tranfi pipelines can run on DuckDB instead of the native C core. The DSL is transpiled to SQL in C, so it works across all targets.
-
-The DuckDB execution adapters accept CSV input and output. They support
-`header` and `delimiter` on both ends and `infer=false`, `skip`, and `n_max`
-on input. Headerless input uses `col1`, `col2`, and so on. DuckDB controls
-batching and type inference and disambiguates duplicate column names.
-Other codecs and unsupported CSV options fail
-before the adapter opens the input. Standalone SQL expects an existing
-`input_data` relation and leaves file handling to the caller.
+These commands read CSV from standard input. Add `< data.csv` to read a file.
 
 ```bash
-pip install 'tranfi[duckdb]'
+# Row-local date/time columns
+tranfi "csv | derive y=year(col(date)) month_start=date_trunc(col(date),'month') | csv"
+
+# Combined pipeline
+tranfi 'csv | filter "col(age) > 25" | sort -score | head 10 | csv'
+
+# Running sum + moving average
+tranfi 'csv | step price running-sum cumsum | rolling-mean price 3 ma3 | csv'
+
+# Extract date parts
+tranfi 'csv | datetime date year,month,day | csv'
+
+# String functions in derive
+tranfi 'csv | derive upper_name=upper(col(name)) initials=slice(col(name),0,1) | csv'
+
+# Conditional expressions
+tranfi "csv | derive label=if(col(age)>25,'senior','junior') | csv"
+tranfi "csv | derive band=case_when(col(age)<18,'minor',col(age)<65,'adult','senior') region=case_match(col(city),'NY','east','LA','west','other') | csv"
+tranfi 'csv | filter "if_any(col(score1)>90,col(score2)>90)" | csv'
+
+# Data prep: smoothing, differencing, anomaly detection
+tranfi 'csv | ewma price 0.3 | diff price | anomaly price 3.0 | csv'
+# Return null for incompatible values or missing columns
+tranfi 'csv | ewma price 0.3 on_type_error=null | bin score 10,20,30 missing=null | csv'
+
+# ML preprocessing: encode, normalize, split
+tranfi --allow-blocking 'csv | label-encode city city_id categories=NY,LA unknown=other | onehot color categories=red,blue,green unknown=null --drop | normalize score minmax | split-data 0.8 | csv'
+
+# Time series: interpolate nulls, autocorrelation
+tranfi --allow-blocking 'csv | interpolate price linear | csv'
+tranfi --allow-blocking 'csv | acf price 20 | csv'
 ```
 
-```python
-import tranfi as tf
+### Counting distinct values
 
-result = tf.pipeline('csv | filter "age > 25" | sort -age | csv', engine='duckdb').run(input_file='data.csv')
-```
+The default count is exact. Use `mode=approx` for an estimate, `overflow=other`
+to group excess values, or `max_state_bytes` to limit retained state.
 
 ```bash
-npm install tranfi duckdb
+tranfi 'csv | frequency city | csv'
+tranfi 'csv | frequency city mode=approx max_values=1000 | csv'
+tranfi 'csv | frequency city max_values=10000 overflow=other other=REST audit audit_limit=1000 | csv'
+tranfi 'csv | frequency city max_state_bytes=33554432 | csv'
 ```
 
-```js
-import tranfi from 'tranfi'
-const { pipeline } = tranfi
-const result = await pipeline('csv | filter "age > 25" | sort -age | csv', { engine: 'duckdb' })
-  .run({ inputFile: 'data.csv' })
-```
-
-<!-- readme-test: browser -->
-```js
-// Browser (WASM), using an initialized DuckDB-WASM instance and CSV input.
-import createTranfi from 'tranfi/wasm'
-
-const tf = await createTranfi()
-const result = await tf.runDuckDB(duckdbInstance, 'csv | filter "age > 25" | csv', csvData)
-```
-
-Native streaming stays the default; SQL is used only when you select it. DuckDB
-is currently the only implemented SQL dialect.
-
-<details markdown="1">
-<summary>SQL compatibility details</summary>
-
-When the CSV decoder specifies `infer=false`, Python, Node and browser DuckDB adapters use `all_varchar=true` so unmapped identifiers retain their spelling. For standalone SQL, bind `input_data` with the same option.
-
-Python and Node DuckDB adapters SQL-quote local `input_file` / `inputFile` paths before `read_csv(...)`, including paths with apostrophes.
-
-The CLI exposes the same lowerer as an explicit compile target. Native streaming remains the default; SQL is selected deliberately. Today the implemented dialect is DuckDB, and `--dialect sqlite` / `--dialect postgres` fail clearly until those dialects have their own compatibility rules.
-
-Python `compile_to_sql(..., dialect="duckdb")`, Node `compileToSql(dsl, { dialect: "duckdb" })`, and standalone WASM `compileToSql(dsl, { dialect: "duckdb" })` expose the same boundary; `sqlite` and `postgres` are recognized but rejected, and unknown dialects fail before SQL generation. SQL `frequency` lowering preserves the native `value,count` output shape for explicit columns, including multi-column serialized keys and `\N` null keys; native's no-argument all-column frequency mode is not lowered because the SQL compiler does not know the source schema.
-
-Native `hash` preserves its DJB2-XOR values. It concatenates field bytes and skips nulls, so tuples such as `(ab,c)` and `(a,bc)` can collide. DuckDB uses its own `hash` function on the listed columns or the entire row when no names are given. The all-column form requires DuckDB support for `*COLUMNS(*)` argument expansion. Hash values are engine-specific.
-
-Python and Node run DuckDB calendar operations in UTC. When executing generated SQL yourself, set the connection time zone to UTC. The browser adapter converts zoned CSV timestamps to UTC before running calendar expressions. SQL for `date_trunc()` and `date-trunc` uses DuckDB's `cast_to_type` to preserve the input type.
-
-SQL `join`/`semi-join`/`anti-join` lowering preserves full mapped key names for `on=left_col=right_col` instead of truncating generated identifiers. SQL `cast` lowering validates targets and uses the selected `on_error=coerce|null|fail` policy, numeric `window`/`rolling-*` lowering uses native non-null logical windows instead of plain row frames, and DuckDB result formatting preserves Tranfi-style booleans, nulls, dates, and fractional timestamp strings. Literal `grep` lowering uses typed string `contains()` rather than SQL `LIKE`, so `%`, `_`, and `\` stay literal and non-string columns keep native no-match semantics.
-
-`sample` is native/WASM-only for now: it uses Tranfi's deterministic reservoir algorithm and seed semantics, so SQL rejects it instead of delegating to dialect-specific random sampling. `stats` and its `scan` shorthand are also native/WASM-only until SQL planning can reproduce Tranfi's report schema; SQL rejects them instead of returning dialect-specific summary tables such as DuckDB `SUMMARIZE`.
-
-The same explicit-schema rule applies to schema-dependent convenience forms such as `trim` with no column list: native can trim all runtime string columns, but SQL lowering requires explicit columns until schema-aware SQL planning exists.
-
-SQL compatibility is intentionally conservative:
-
-| Surface | Native/WASM | DuckDB SQL | SQLite/Postgres |
-|---------|-------------|------------|-----------------|
-| Row/project ops | all row-local streaming ops | supported for explicit-schema `filter`, `select`, default-front `relocate`, `rename`, `derive`, single-expression `validate`, `trim cols`, `fill-null`, `cast`, `clip`, `replace`, `hash`, `bin`, and `grep`; selector helpers and anchored `relocate before/after` reject until SQL planning has schema | recognized but rejected |
-| Ordered/window ops | bounded or blocking by contract | supported for `head`, `tail`, `skip`, `sort`, `top`/`top-k`/`bottom-k`, `slice-head`/`slice-tail`/`slice-min`/`slice-max`, `rowid`, `rleid`, `lag`, `lead`, `shift`, `step`, `fill-down`, numeric rolling/window ops, boolean rolling ops, `datetime`, and `date-trunc` | recognized but rejected |
-| Aggregation/reshape/set ops | native key-state, sorted, or spill modes | supported for SQL-safe `unique`, `dedup`, `group-agg`, explicit-column `frequency`, `join`/`semi-join`/`anti-join`, all-column `intersect`/`setdiff`/`intersect-all`/`setdiff-all`/`union`/`union-all`, `stack`, `explode`, `split`, `unpivot`, and `pivot`; selected-key set semantics reject because native keeps stable first-left rows | recognized but rejected |
-| Native-only contracts | streaming side channels, audits, schema/rule checks, deterministic `sample`, `stats`/`scan`, JSON row ops, `across`, data-prep ops (`ewma`, `diff`, `anomaly`, `interpolate`, `normalize`, `acf`), category encoders, `split-data`, and host metadata (`source-name`) | rejected or not lowered until the SQL output shape and memory contract are equivalent | recognized but rejected |
-
-The C core has a compile-to-SQL compatibility matrix test for these supported and rejected families, while the Python gate runs DuckDB parity on representative SQL-safe pipelines. Treat a successful SQL compile as an explicit target choice, not as a fallback for native streaming features.
-
-</details>
+### Searching logs and replacing text
 
 ```bash
-tranfi --target sql --dialect duckdb 'csv | filter "age > 25" | sort -age | head 10 | csv'
-```
-
-The `compileToSql` function is available on all targets for direct SQL generation:
-
-<!-- readme-test: python-api -->
-```python
-sql = tf.compile_to_sql('csv | filter "age > 25" | sort -age | head 10 | csv',
-                        dialect='duckdb')
-# WITH
-#   step_1 AS (SELECT * FROM input_data WHERE ("age" > 25)),
-#   step_2 AS (SELECT * FROM step_1 ORDER BY "age" DESC LIMIT 10)
-# SELECT * FROM step_2
+tranfi 'text | grep error | text' < server.log
+tranfi 'text | grep -v debug | head 100 | text' < app.log
+tranfi 'text | grep -r "^error:.*timeout" | text' < server.log
+tranfi 'csv | replace --regex name "A.*e" X | csv'
 ```
 
 ## Streaming and memory
 
-Most Tranfi operations look at one chunk of rows at a time, so memory stays flat
-however large the input is. Some keep state that grows with the number of
-distinct keys, such as `unique`, `group-agg` and `join`. A few need the whole
-input before they can emit anything, such as `sort` and `pivot`. Tranfi knows
-which is which before it runs a pipeline:
+`filter` and `derive` process one batch at a time. `unique` and `group-agg`
+can retain a key for every distinct value. A full `sort` needs the entire
+input before it can return a row. Check the plan before running a large job.
+The Python and Node guides also show how to stream the output so the caller
+doesn't accumulate it in memory.
 
 ```bash
 # Print the compiled plan, including what each step keeps in memory
@@ -468,37 +267,46 @@ spill.
 <details markdown="1">
 <summary>Spill targets, estimates and explain output</summary>
 
-`state_estimate` is a contract-level Big-O estimate. CLI `--explain` prints a `normalized_dsl:` line showing the validated canonical pipeline, including parser aliases and rewrites such as `sort -score | head N` becoming bounded `top`, followed by the human-readable contract summary and an `ir_json:` line containing the validated serialized IR with per-step metadata, including `state_bytes_estimate` or `state_bytes_reason`. The printed step details also show the selected `target` for that run: `native`, `native_spill`, or `duckdb_sql`.
+`--explain` prints the normalized DSL, the execution target (`native`,
+`native_spill` or `duckdb_sql`) and the validated plan as `ir_json`. Each
+step reports the growth of its state and either a byte estimate or the
+reason one cannot be calculated.
 
-The runtime `stats` side channel reports `execution_target` for native/WASM runs (`native`, `native_spill`, or `wasm`) and derives `state_bytes_estimate` for key-state steps when op-specific caps make a conservative native estimate possible. This is still estimator-based policy, not measured allocator accounting; spill/external choices are implemented for native `sort`, capped unsorted `pivot`, unsorted `unique`/`dedup`, unsorted `group-agg`, capped unsorted `join` inner/left, unsorted `semi-join`/`anti-join`, unsorted `intersect`/`setdiff`/`intersect-all`/`setdiff-all`, and duplicate-eliminating `union`; native spill steps report measured spill byte/run/output counters at runtime.
+For native and Wasm runs the `stats` channel names the `execution_target`
+(`native`, `native_spill` or `wasm`). `state_bytes_estimate` is a planning
+estimate based on operator limits. Spill counters measure actual runs,
+bytes and output.
 
 </details>
 
 ### Memory contract
 
-Each IR step exposes four target-independent contract fields:
+Each step in the compiled plan describes what it retains, when it emits
+rows and how it determines output columns.
 
-| Field | Values | Meaning |
-|-------|--------|---------|
-| `memory_class` | `row_local` | Uses only the current batch and columns. Examples: `filter`, `select`, `derive`, `across`, `clip`, `tee`, `assert`, `quarantine`, `schema`, `json-extract`, `json-filter`, `json-schema`, `json-flatten`. |
-| | `bounded_state` | Keeps bounded state from arguments, batch settings, or the previous row key. Examples: `head`, `slice-head`, `tail`, `slice-tail`, global `rowid`, `rowid sorted=true`, `rleid`, `unique sorted=true`, `group-agg sorted=true`, `join`/`semi-join`/`anti-join sorted=true`, sorted set modes, `lead`, `lag`, `shift`, `window`, `rolling-sum`, `rolling-mean`, `rolling-min`, `rolling-max`, `rolling-any`, `rolling-all`, `top`, `top-k`, `bottom-k`, `slice-min`, `slice-max`, `sample`, `stats`, `scan`, `schema-infer`, `pivot categories=... sorted=true`, `union sorted=true`, `union-all`. |
-| | `key_state` | Keeps state proportional to distinct keys/categories. Examples: unsorted exact `rowid`, `unique`, `group-agg`, `frequency`, `join`, `semi-join`, `anti-join`, `intersect`, `setdiff`, `intersect-all`, `setdiff-all`, `union`, `onehot`, `label-encode`. `unique mode=approx` and `frequency mode=approx` use configured approximate state instead of exact distinct-key retention. |
-| | `blocking` | Current native implementation needs full input or full output before emitting unless an explicit external path is selected. Examples: default `sort`, default `pivot`, `normalize`, `acf`, `table`. |
-| | `external` | Uses explicit spill/SQL/external bounded storage. Native `sort`, capped unsorted `pivot`, unsorted `unique`/`dedup`, unsorted `group-agg`, capped unsorted `join` inner/left, unsorted `semi-join`/`anti-join` filtering joins, unsorted `intersect`/`setdiff`/`intersect-all`/`setdiff-all` row-set membership, and duplicate-eliminating `union` can use this path with `--spill-dir`. |
-| `emit_class` | `per_batch` | Can produce main output during `push()`. |
-| | `on_flush` | Emits main output only at `finish()`. Examples: `tail`, `slice-tail`, `top`, `top-k`, `bottom-k`, `slice-min`, `slice-max`, `sample`, `stats`, `scan`, `schema-infer`, `sort`. |
-| | `mixed` | Emits during `push()` and also on `finish()` or side channels. Examples: `group-agg sorted=true`, `pivot categories=... sorted=true`, `union sorted=true`, `union-all`, `tee`, `validate`, `assert`, `quarantine`, `schema`. |
-| `schema_class` | `stable` | Output columns are known from input schema. |
-| | `parametric` | Output schema depends on explicit arguments. Examples: `select`, `derive`, `schema`, `schema-infer`, `group-agg`, `stats`, `scan`, `pivot categories=...`. |
-| | `data_dependent` | Output schema depends on observed data or external files. Examples: CSV/JSONL decode, default `pivot`, `pivot max_categories=...`, dynamic `onehot`, mutating `join`. |
-| `state_estimate` | `O(...)` | Static Big-O estimate for retained state, such as `O(1)`, `O(n)`, `O(distinct_keys)`, or `O(input_rows)`. |
+| Field | Value | Meaning |
+|---|---|---|
+| `memory_class` | `row_local` | Only the current batch, as in `filter` or `derive` |
+| | `bounded_state` | A fixed limit or window, as in `tail`, `top-k` or `rolling-mean` |
+| | `key_state` | State grows with distinct keys, as in unsorted `unique` |
+| | `blocking` | May buffer the full input or output, as in `sort` or `normalize` |
+| | `external` | Uses external storage, such as native spill runs |
+| `emit_class` | `per_batch` | Can emit during input |
+| | `on_flush` | Emits only at the end, as in `tail` |
+| | `mixed` | Can emit during input and at the end or on side channels |
+| `schema_class` | `stable` | Input schema determines output columns |
+| | `parametric` | Arguments determine output columns |
+| | `data_dependent` | Values or external files determine output columns |
+| `state_estimate` | `O(...)` | Growth of retained state, for example `O(distinct_keys)` |
 
 <details markdown="1">
 <summary>Operator-specific notes</summary>
 
 **Ranking and slicing**
 
-`slice-head` and `slice-tail` are dplyr-style aliases over Tranfi's existing first/last-row operators; `slice-head` emits per batch like `head`, while `slice-tail` retains only the requested trailing rows and emits at flush. `slice-min`/`slice-max` accept explicit `with_ties=false` for dplyr compatibility and reject `with_ties=true` until tie-expanding output has a bounded contract.
+`slice-head` and `slice-tail` are aliases for `head` and `tail`. Only `tail`
+waits until the end of input. `slice-min` and `slice-max` accept
+`with_ties=false`. They reject `with_ties=true`.
 
 The DSL compiler rewrites a single-column `sort -col | head N` to bounded
 `top` and `sort col | head N` to bounded `bottom-k`. Equal values keep their
@@ -516,81 +324,74 @@ operation with a column error.
 
 **Aggregation and nulls**
 
-`group-agg` now uses hash lookup for exact unsorted groups and preserves group key types in the runtime output instead of converting every key to string. `group-agg sorted=true` is an exact consecutive-group mode for input already grouped by the selected keys: it retains only the current group key and accumulators, emits completed groups when the key changes, and emits the final group at `finish()`.
+Unsorted `group-agg` hashes keys and preserves their types. With `sorted=true`
+it holds just the current key and accumulators. It emits each group on a key
+change and the last group at the end of the input.
 
 Native `group-agg` preserves int64 minima and maxima. Sums and averages use
 compensated floating-point addition in hash, sorted and spill modes. Their
 results are still limited to float64 precision.
 
-Aggregate null semantics match the SQL lowering: `count:column:name` counts non-null column values, `count:*:name` counts input rows, `sum`/`avg`/`min`/`max` ignore null inputs, and groups with no non-null values for those numeric aggregates emit null rather than zero. Native CLI execution is strict by default: blocking steps fail unless `--allow-blocking` is set for known-small inputs or a supported external path is selected.
+`count:column:name` counts non-null values. `count:*:name` counts rows.
+`sum`, `avg`, `min` and `max` skip nulls and return null for an all-null
+group. For a column inferred as text after an empty sample, numeric
+aggregation accepts complete numeric strings. Other strings, booleans,
+dates and timestamps cause an error.
 
-**Spill paths and output order**
+**Spill requirements and output order**
 
-Full `sort` can use native external merge sort with `--spill-dir DIR`; adding `--memory max:SIZE` sizes sorted runs. Unsorted `unique`/`dedup` can also use `--spill-dir DIR` for exact stable external dedup: Tranfi sorts spill runs by key plus original ordinal to choose the first row per key, then reorders selected rows by original input ordinal before emitting.
+| Operation | Behavior with native `--spill-dir` |
+|---|---|
+| `sort` | Stable external merge. `--memory max:SIZE` controls the run size |
+| `unique`, `dedup` | First row for each key, in input order |
+| `group-agg` | One row per group, in first-seen order |
+| `pivot` | First-seen group order. Requires `categories` or `max_categories` to bound the output width |
+| Inner or left `join` | Requires `max_matches_per_row`. Preserves left order and lookup order within a key |
+| `semi-join`, `anti-join` | Preserve left order and never multiply rows |
+| `intersect`, `setdiff` | Preserve the first qualifying left row per key |
+| `intersect-all`, `setdiff-all` | Keep the matching or remaining occurrences in left order |
+| `union` | Keep the first row for each key, scanning the main input before the file |
 
-Unsorted `group-agg` can use the same native spill policy for exact high-cardinality aggregation: it sorts spill runs by typed group key, merges all rows for each group into aggregate accumulators, then emits completed groups in first-seen input order.
+Use a directory you own. A world-writable root must have the sticky bit.
+Tranfi creates a private `0700` session directory and `0600` run files, then
+removes them after the merge or when the pipeline is freed.
 
-Unsorted `pivot` can use native spill when `categories=...` or `max_categories=N` bounds the output columns: Tranfi spills rows, discovers or validates category names, sorts by pass-through key plus category, aggregates each wide cell, then emits wide rows in first-seen group order.
+**Exact and approximate counts**
 
-Unsorted `join` inner/left can use native spill when `max_matches_per_row` is set: Tranfi spills left rows and full lookup rows, sorts by typed key, buffers only the current lookup-key run, and emits joined rows in original left order with lookup duplicate order preserved.
+- `max_state_bytes` limits retained hash state. Count limits include
+  `max_keys`, `max_groups`, `max_values` and `max_categories`. Exceeding a
+  limit normally stops the run. With `--memory`, uncapped key state or an
+  estimate above the budget fails the preflight check.
+- `unique mode=approx` and `dedup mode=approx` use a Bloom filter with
+  `bloom_bytes=1048576` and `bloom_hashes=7` by default. A false positive
+  drops a first occurrence. This mode excludes `sorted=true`, disk spill,
+  `max_keys` and `max_state_bytes`.
+- `frequency mode=approx max_values=N` tracks up to N candidate keys.
+  It emits `value,count,error`. The lower bound is `count - error`.
+- `frequency max_values=N overflow=other other=LABEL` keeps the first N
+  exact values and groups later new values under `LABEL`. Reserve that
+  label because an actual value equal to it counts in the same bucket.
+  Add `audit audit_limit=N` for bounded `category_overflow` records.
+- To limit row expansion, use `max_output_rows_per_input_row` and
+  `max_output_rows_per_batch` on `explode` or `unpivot`. `explode` also
+  accepts `max_tokens_per_row` and `max_token_bytes`.
 
-Unsorted `semi-join`/`anti-join` and unsorted `intersect`/`setdiff` can use native spill for exact external membership: Tranfi spills left rows and lookup keys, sorts by typed key, compares membership externally, then emits kept left rows in original input order. Spill-backed `intersect`/`setdiff` also collapse duplicate left keys and preserve the first distinct left row per selected key.
+**Join and set keys**
 
-Spill-backed `intersect-all`/`setdiff-all` keep bag multiplicity externally: Tranfi emits `min(left_count, lookup_count)` or `max(left_count - lookup_count, 0)` left rows per key, then merges kept rows by original left ordinal. Duplicate-eliminating `union` can use native spill too: Tranfi spills left rows followed by file rows, sorts by typed key plus encounter ordinal, keeps the first row per key, then emits selected rows in original left-then-file order.
-
-Other blocking/key-state steps still reject native byte caps until they have spill/external implementations; uncapped dynamic pivot remains rejected because output columns are unbounded.
-
-**Caps and approximate modes**
-
-Exact `rowid` with unsorted keys, unsorted `unique`/`dedup`, unsorted `group-agg`, `frequency`, `onehot`, `label-encode`, `join`, `intersect`, `setdiff`, `intersect-all`, `setdiff-all`, and `union` can now be bounded with `max_keys`, `max_state_bytes` for `rowid`, `unique`/`dedup`, `group-agg`, `frequency`, `onehot`, `label-encode`, hash-backed joins, duplicate-eliminating set hash state, and bag-count lookup state, `max_groups`, `max_values`, `max_categories`, `max_lookup_rows`, `max_lookup_keys`, `max_lookup_bytes`, `max_matches_per_row`, `max_output_rows`, and `max_output_keys`; exceeding a cap fails fast with a specific pipeline error.
-
-`unique`/`dedup mode=approx` is the explicit probabilistic alternative: it uses a Bloom filter capped by `bloom_bytes` (default `1048576`) and `bloom_hashes` (default `7`), emits during `push()`, drops definite duplicates, and may drop first occurrences when the Bloom filter has false positives. It is incompatible with `sorted=true`, `spill_dir`, `max_keys`, and exact `max_state_bytes`.
-
-`frequency mode=approx max_values=N` is the bounded heavy-hitter alternative for high-cardinality value counts: it retains at most `N` candidate keys, emits `value,count,error` at flush, and reports estimated counts where `count - error` is a lower bound. Row-expanding reshape ops have their own explicit guards: `explode` accepts `max_tokens_per_row`, `max_output_rows_per_input_row`, `max_output_rows_per_batch`, and `max_token_bytes`; `unpivot` accepts `max_output_rows_per_input_row` and `max_output_rows_per_batch`. Exceeding those caps fails fast instead of letting a single cell or wide row expand output without a declared bound.
-
-**Grouped input and measured state**
-
-`unique sorted=true` / `dedup sorted=true` is an exact adjacent-run mode for input already grouped by the selected key: it keeps the first row of each run, drops only adjacent duplicates, and allows native `--memory` without `max_keys`. `group-agg sorted=true` similarly allows native `--memory` without `max_groups`; if a key appears again after a different key, it starts a new output group rather than merging with the earlier run.
-
-Unsorted `rowid ... max_state_bytes=N` enforces measured retained key-counter hash bytes after each new key and can satisfy native memory policy without `max_keys`. Unsorted `group-agg ... max_state_bytes=N` enforces measured retained group hash/key-batch/accumulator bytes after each new group and can satisfy native memory policy without `max_groups`. `frequency ... max_state_bytes=N` enforces measured retained value-hash bytes after each newly tracked value and can satisfy native memory policy without `max_values`.
-
-`onehot ... max_state_bytes=N` and `label-encode ... max_state_bytes=N` enforce measured retained category-table bytes after each newly tracked category and can satisfy native memory policy without `max_categories` or declared `categories`. `frequency` can instead use `max_values=N overflow=other other=LABEL` to retain the first `N` exact values and collapse later novel values into one additional bucket.
-
-Add `audit audit_limit=N` to emit bounded `category_overflow` records for later novel values that are collapsed, with source value, bucket, row number, cap, tracked-value count, and row data governed by the shared audit privacy controls. Rows whose value equals `LABEL` are counted in that same bucket without being audited as overflow, so choose a reserved label when exact source labels matter.
-
-Capped key-state plans get a conservative CLI `state_bytes_estimate` and are rejected when that estimate exceeds `--memory max:SIZE`; uncapped key-state plans still fail under `--memory`. `onehot` and `label-encode` also accept declared `categories`, `max_categories`, `max_state_bytes`, and `unknown=error|other|null`; declared categories make the category state explicit and keep `onehot` output columns stable.
-
-**Join and set memory**
-
-Exact mutating `join` uses an in-memory lookup hash table when caps permit it, with `max_state_bytes=N` enforcing measured retained lookup hash plus retained lookup-batch bytes and separate output guards for duplicate-match explosions; with `--spill-dir` / `spill_dir` and `max_matches_per_row=N`, unsorted inner/left joins use external sorted runs and retain only one bounded lookup-key run in memory.
-
-Join and set keys compare integers and floats by numeric value. Integer `7` matches `7.0`, while `9007199254740993` remains distinct from `9007199254740992.0`. Null matches null in set membership and stays distinct from a literal such as `\N`.
-
-`setdiff`, `intersect` and their `-all` variants use the main input's text keys to read the corresponding lookup columns as text. For example, subtracting `101, 102` from the IDs `101, 102, A7` leaves `A7`. The spelling matters. A lookup ID of `001` never matches the text ID `1`. For digit-only IDs, declare the column before inference with `csv string_columns=id | setdiff old.csv columns=id | csv`. This also works when the first input batch is blank. With `sorted=true` sort text keys lexically (`10` before `2`) and put nulls last.
-
-An all-null column on either side can be compared with a populated column. Other incompatible types still raise an error, even in a later component of a composite key. For example, a numeric main key and a lookup containing `A7` require a text declaration on the main input. Declare the key up front if its first nonblank text value may arrive after the initial sample. A streaming operator cannot recover the spelling of a lookup ID it already read as a number.
-
-`join sorted=true`, `semi-join sorted=true`, and `anti-join sorted=true` are explicit sorted-input modes: Tranfi streams the lookup CSV forward, validates both sides are nondecreasing by the join key, and retains only the current lookup-key run.
-
-Mutating sorted `inner`/`left` joins require `max_matches_per_row` so duplicate lookup runs stay bounded; filtering sorted joins preserve the main schema and never multiply rows. Unsorted filtering joins can also use `--spill-dir` for exact external membership when the lookup key set is too large for memory; mutating `inner`/`left` spill uses the same external path but requires `max_matches_per_row` because matches multiply output rows.
-
-`intersect sorted=true` and `setdiff sorted=true` apply the same sorted-lookup idea to duplicate-eliminating row-set membership: both sides are validated as nondecreasing by the selected key, duplicate left-key runs collapse to the first row, and only previous/current keys are retained. `intersect-all sorted=true` and `setdiff-all sorted=true` keep counts for only the current lookup-key run and current left-key run, so bag-count set membership stays bounded for pre-keyed inputs.
-
-`union sorted=true` is the bounded duplicate-eliminating merge form for pre-keyed inputs: Tranfi validates both sides as nondecreasing, collapses duplicate runs, prefers the left row on equal keys, emits sorted file-only keys during `push()` or `finish()` as ordering permits, and retains only previous/current keys plus the current right row.
-
-`union-all` streams the left side during `push()` and appends the file side during `finish()` without duplicate state; default unsorted `union` uses `max_output_keys` or exact `max_state_bytes` to cap duplicate-eliminating output hash state, can use `--spill-dir` for exact external duplicate elimination, and `max_lookup_rows` / `max_lookup_bytes` can guard the appended file scan.
-
-Default unsorted `intersect-all` emits up to `min(left_count, lookup_count)` left rows per key and `setdiff-all` emits `max(left_count - lookup_count, 0)` rows per key using capped lookup-count state (`max_lookup_keys` or exact `max_state_bytes`, plus `max_lookup_bytes` for native memory policy). With `sorted=true`, the bag-count modes and duplicate-eliminating union retain only current/previous run state and need no lookup/output-key caps under native memory policy. Capped pivot spill is implemented for declared or capped category sets; uncapped dynamic pivot remains rejected.
-
-Partitioned hash-spill join is still a possible optimization, but exact sort-merge mutating join spill is implemented. `--spill-dir` now supports native `sort`, capped unsorted `pivot`, unsorted `unique`/`dedup`, unsorted `group-agg`, capped unsorted `join` inner/left, unsorted `semi-join`/`anti-join`, unsorted `intersect`/`setdiff`/`intersect-all`/`setdiff-all`, and duplicate-eliminating `union`, and fails clearly for operators that do not yet have native spill support.
-
-Native spill files are created through a shared secure spill subsystem: the configured root must be owned by the current user and must not be world-writable without sticky-bit protection; Tranfi creates a private `0700` session directory below it, opens run files with exclusive/no-follow semantics at mode `0600`, and removes the private run files/session directory after merge or pipeline teardown. Create example roots such as `/tmp/tranfi-spill` as user-owned directories; do not pass `/tmp` directly.
-
-Browser/WASM still rejects native spill because C filesystem spill would live in WASM memory.
-
-Full `sort` is stable in native memory and native spill modes: rows whose sort keys compare equal keep their original input order.
-
-For CSV inputs where null-only early batches leave an aggregate column string-typed, numeric `group-agg` parses full numeric string cells; nonnumeric string, bool, date, or timestamp cells fail instead of being treated as zero. `count:column` still counts non-null cells.
+- Integer `7` matches `7.0`. Integer `9007199254740993` stays distinct
+  from `9007199254740992.0`. For sets, null matches null and differs from
+  literal `\N`. A column containing only nulls can be compared with a
+  populated column. Other incompatible key types raise an error.
+- `setdiff`, `intersect` and their `-all` variants read lookup keys as text
+  when the main key is text. Subtracting `101, 102` from `101, 102, A7`
+  leaves `A7`. To keep `001` distinct from `1`, declare the main key before
+  inference, even if the first batch is blank or numeric. For example,
+  use `csv string_columns=id | setdiff old.csv columns=id | csv`.
+- With `sorted=true`, joins and set operations check that each input is
+  nondecreasing. Sort text lexically (`10` before `2`) and put nulls last.
+  A sorted inner or left join needs `max_matches_per_row` to bound
+  duplicate matches. A sorted `union` prefers the left row on equal keys.
+  `union-all` appends the file without keeping a duplicate index.
 
 </details>
 
@@ -692,67 +493,458 @@ from `fill-null`, `replace`, `cast` and `normalize`; and `frequency
 overflow=other` overflows. Records are JSON Lines with a stable `event` name,
 the source row number, operation details and, optionally, the row itself.
 
-They
-go to the `stats`, `errors` or `samples` channel, depending on the operation. The row payload can be omitted, limited to some columns, redacted, hashed or
-truncated with the audit privacy options described under `schema`.
+Records go to `stats`, `errors` or `samples`. Use `audit_include_row` for
+row inclusion, `audit_columns` for column selection, `audit_redact` and
+`audit_hash_columns` to obscure values, and `audit_max_bytes` and
+`audit_max_cell_bytes` to limit size.
 
 </details>
 
 ### Embedding and host policies
 
+Python and Node collect main output by default. For large results, choose
+one of the following interfaces.
+
+| Host | Stream output | Combine files |
+|---|---|---|
+| [Python](py/#running-pipelines) | `iter_chunks` or `run(input_file=path, on_output=writer.write, collect_output=False)` | `input_files` and `source_column` |
+| [Node.js](js/#running-pipelines) | `writeTo`, `toReadable` or `iterChunks` | `inputFiles` and `sourceColumn` |
+| [Browser](js/#browsers-and-workers) | `tf.stream` or `tranfi/wasm/worker` | Supply file chunks from the host |
+| [C](#c-api) | `tf_pipeline_set_sink`, `tf_pipeline_drain` or `tf_pipeline_pull` | `tf_pipeline_set_source_name` and `tf_pipeline_flush_input` |
+
+Python and Node decompress `.gz` paths by default. Set `compression` to
+`none` or `gzip` to override detection. Each file boundary flushes the
+last record while keeping the same transforms and output encoder. A short
+first file can establish column types. Use `csv skip_repeated_header=true`
+to ignore a repeated header at a file boundary.
+
+Python and Node deny plan file reads by default. Supplying `spill_dir` or
+`spillDir` also enables filesystem access unless you explicitly set
+`allow_fs=False` or `allowFs: false`. For trusted lookups without spill, set
+`allow_fs=True` or `allowFs: true`. Rule files additionally require
+`allow_rules_file=True` or `allowRulesFile: true`. These settings control
+paths inside a plan. The caller supplies input paths separately.
+
+Use `workspace_root` or `workspaceRoot` to restrict resolved paths to a
+directory. The resolver checks canonical paths, including symlinks. Native
+POSIX builds recheck paths when opening them. If other users can change
+the directory, keep file access in the host. For C plans requiring access
+controls, use `tf_pipeline_create_with_host_policy`.
+
+## Prepared reusable transforms
+
+Fit a transform on reference data when future batches must use the same
+means, scales or category labels. Feed typed batches to an analyzer, finalize
+the plan, then apply it to new batches. The plan can be saved and loaded
+across bindings.
+
+In 0.3.0, keep `"version": 1` in the recipe and remove `policyVersion`.
+Refit plans saved before 0.3.0. New plans use TFTR format 2.
+
+| Task | Supported methods |
+|------|-------------------|
+| Fill missing numeric values | Zero, constant, mean, exact median, or leave missing |
+| Flag missing inputs | Optional `missingIndicator` on each recipe column |
+| Scale numeric values | Standard, min-max, robust, smoothed robust, or no scaling |
+| Handle categories | Mode imputation, label encoding, one-hot encoding or signed binary encoding, discovered or fixed numeric and UTF-8 dictionaries |
+| Choose numeric or categorical handling | Optional inference from finite integer values and a category limit |
+
+Inputs are typed `float32`, `float64` or `utf8` columns. Declare categorical
+columns explicitly to use a fixed dictionary. This keeps the same output
+columns across batches or training folds even if a category is absent.
+UTF-8 inputs require an encoder. Categorical constant imputation is unsupported.
+
+Start with the [Node/WASM](js/#prepared-reusable-transforms) or
+[Python](py/#prepared-reusable-transforms) example.
+
 <details markdown="1">
-<summary>Output draining, file-access policy and low-level APIs</summary>
+<summary>Fitting, replaying data and saving plans</summary>
 
-Python, Node, and standalone WASM wrappers drain main output after each native/WASM `push()` instead of waiting until `finish()`. `run()` still returns a collected `PipelineResult` by default for small outputs.
+Analysis plus finalization corresponds to `fit`; applying a plan corresponds to
+`transform`. To transform the reference data itself (`fit_transform`), replay it
+through the finalized plan in a second pass.
 
-For large outputs, use callback or iterator modes: Python `p.run(input_file="data.csv", on_output=writer.write, collect_output=False)` or `p.iter_chunks(...)`; Node `await p.writeTo(writable, { inputFile })`, `p.toReadable({ inputFile })`, `await p.run({ inputStream, onOutput, collectOutput: false })`, or `for await (const chunk of p.iterChunks(...))`; standalone WASM `tf.run(dsl, data, { onOutput, collectOutput: false })` or `tf.iterChunks(...)`; browser hosts can use `tranfi/wasm/worker` to run the same WASM pipeline off the UI thread with transferable chunk messages.
+Plans store learned state, resolved operations and frozen schemas in the portable
+TFTR format.
+`plan.recipeSha256()` / `plan.recipe_sha256()` identify the canonical recipe and
+input schema without parsing private artifact bytes.
 
-Python and Node host file inputs auto-decompress `.gz` paths in the streaming source adapter; use `compression="none"` / `compression: "none"` to force raw bytes, or `compression="gzip"` / `compression: "gzip"` to force gzip.
-
-Native Python/Node/WASM execution now applies the same strict memory policy shape as the CLI for non-spill runs: blocking steps fail by default, `allow_blocking=True` / `allowBlocking: true` is required for known-small native blocking runs, and `memory="64MB"` / `memory: "64MB"` validates conservative key-state byte estimates for capped key-state plans.
-
-Plan-internal file access is also host-policy gated: local lookup files for `join`/set/`union`/`stack`, `validate rules_file`, and `spill_dir`/`spillDir` are rejected in Python/Node/WASM unless explicitly enabled with `allow_fs=True` / `allowFs: true`; `rules_file` additionally requires `allow_rules_file=True` / `allowRulesFile: true`, and `workspace_root` / `workspaceRoot` pins those paths to a host-approved directory.
-
-The built-in workspace resolver canonicalizes existing paths and rejects canonical paths outside the root, including symlink escapes; on POSIX native builds, resolved plan file reads are also reopened through an internal checked path that rejects a later symlink/path swap before the operator reads the file. This is still a string-path API rather than a host-supplied file-handle API, so embedders that need hostile shared-directory confinement across platforms should keep file access in the host layer.
-
-This policy does not affect `input_file` / `inputFile`, which is a host source adapter rather than a core plan read.
-
-The low-level C constructors and raw WASM exports are policy-neutral compatibility surfaces for already-prepared plans; untrusted hosts should use `tf_pipeline_create_with_host_policy()` plus host memory checks, or the Python/Node/WASM wrappers that apply those checks.
-
-Python and Node native execution support spill-backed `sort`, capped unsorted `pivot`, unsorted `unique`/`dedup`, unsorted `group-agg`, capped unsorted `join` inner/left, unsorted `semi-join`/`anti-join`, unsorted `intersect`/`setdiff`/`intersect-all`/`setdiff-all`, and duplicate-eliminating `union` with `spill_dir`/`spillDir`: Python `run(..., on_output=..., collect_output=False)` uses the C sink callback, while Python `iter_chunks()`, Node `run()`, `iterChunks()`, `toReadable()`, and `writeTo()` use `tf_pipeline_finish_step()` / N-API `finishStep()` to drain after each finish boundary for spill sort, spill pivot, spill unique/dedup, spill group-agg, spill mutating/filtering joins, spill set ops, and spill union.
-
-Standalone WASM still rejects `spillDir` because browser/WASM filesystem spill would occupy WASM memory; use Node native, CLI/direct C, or DuckDB for external spill. DuckDB engines still receive `memory` and `spill_dir`/`spillDir` as external engine settings. The C API also supports automatic per-channel sinks with `tf_pipeline_set_sink()` plus manual callback draining with `tf_pipeline_drain()`, so embedders can stream directly to files, sockets, or host stream adapters without retaining full output in Tranfi buffers.
-
-Node `writeTo()` waits for stream `drain` before more output is pulled.
-
-Multi-file host input stays a source-adapter concern. Python `run(input_files=[...], source_column="src")` and Node `run({ inputFiles: [...], sourceColumn: "src" })` stream paths sequentially through one pipeline, set the current source name before each file, call an input-boundary flush between files, and append the path through the row-local `source-name` op.
-
-The decoder flushes the final record of each file without finishing transforms or encoders. Even a short first file can establish column types. A repeated header counts as data by default and can conflict with a numeric column. Use `csv skip_repeated_header=true`, `tf.codec.csv(skip_repeated_header=True)` or `codec.csv({ skipRepeatedHeader: true })` to skip the first parsed record of a later file when it exactly matches the original header. Matching rows inside a file remain data.
-
-Browser Web Workers are a host placement detail, not an IR target. The core contract is `target=wasm`; `tranfi/wasm/worker` provides an optional client/server wrapper around the generic WASM `create/push/pull/finish/free` API. The wrapper supports `run()`, streamed `runChunks()`, browser `runFile()` over `File`/`Blob` chunks, transferable input/output buffers, progress snapshots (`bytesIn`, `bytesOut`, `chunksIn`, `chunksOut`, `phase`, `finished`), propagated stats/error side channels, and `AbortSignal` cancellation between chunk/flush boundaries. Prepared-transform worker calls additionally use a SharedArrayBuffer atomic cell for true in-call cancellation; without SharedArrayBuffer, an owned worker is terminated and recreated so its complete WASM heap is reclaimed rather than reused.
-
-The browser app uses the same streaming boundary for uploaded files: it drains WASM main output after each push/finish step into a bounded preview table (`preview_rows`, default 200) and does not retain the full output string unless the schema explicitly sets `collect_output=true` for a deliberate export/download path.
+Prepared transforms use typed tables. The ordinary byte-stream pipeline keeps
+its separate `create -> push -> finish -> pull` lifecycle.
 
 </details>
 
-## Pipe DSL
+<details markdown="1">
+<summary>Category inference, missing values and unknown categories</summary>
 
-Recipe editors can use `parseDsl` / `formatDsl` in JavaScript, or `parse_dsl` /
-`format_dsl` in Python. Parsing preserves authored steps; execution compilation
-can still optimize them. Formatting refuses settings the existing pipe grammar
-cannot represent instead of dropping them. See the binding READMEs for examples.
+**Kind inference**
 
+The `finite-integer-cardinality-v1` rule chooses between the
+two configured branches without retaining the dataset. It ignores missing/NaN
+values. With `2..maxCategories` distinct finite integers it chooses categorical;
+zero/one distinct value, a noninteger, or exceeding the limit selects numeric.
 
-Pipelines are `source | transform... | sink`. Codecs (`csv`, `jsonl`) auto-resolve by position.
+**Missing values**
 
-### Codecs
+Categorical columns support mode or no imputation. Mode ties
+choose the smallest typed value. With both `impute=none` and `encode=none`, finite
+values pass through and missing input becomes canonical qNaN. Without imputation,
+missing input to an encoder follows its unknown-value policy.
+
+| Encoding | Known categories | Unknown-value policies |
+|----------|------------------|------------------------|
+| `label` | Zero-based, sorted ordinals | Error (`108`), a noncolliding safe-integer sentinel, or an extra ordinal after known categories |
+| `onehot` | Source-ordered category blocks | Error (`108`), an all-zero block, or an appended `other` field |
+| `none` with mode imputation | Learned dictionary retained | Unseen finite values fail with code `108` |
+
+Generated fields have deterministic percent-encoded IDs, names and source/category
+metadata. Duplicate names cause an error. Lookup canonicalizes
+zero; a known, nonmissing `-0` retains its sign in pass-through float64 output.
+For a fixed UTF-8 dictionary, set `encode.categories` to an array such as
+`[{"t":"str","v":"North"},{"t":"str","v":"東京"}]`. Values must be unique and
+sorted by UTF-8 bytes. Unknown training values follow the configured policy
+and never vote for mode. The empty string is a valid category.
+
+Set `"missingIndicator": true` alongside a recipe column's `sourceId` to emit a
+float64 field immediately before that column's value or encoded block. The
+indicator is 1 for a masked cell or numeric NaN before imputation and 0 for
+other inputs, including unseen categories. Its role is `missing`, with ID
+and name formed from the escaped source ID plus `%3Amissing`. It counts toward
+the output limits in both layouts. Omitting the option or setting it to false
+keeps the original recipe hash and output schema. Plans with indicators require
+a reader supporting this field.
+
+</details>
+
+<details markdown="1">
+<summary>Memory limits, errors and cancellation</summary>
+
+Mean imputation sums the observed values exactly before rounding the mean.
+For `[1e16, 1, -1e16]` the fill value is `1/3`. Standard scaling keeps the
+part of the center lost to rounding, so population scaling of
+`[1e16, 1e16 + 2]` gives `[-1, 1]`. The analyzer counts this extra storage
+against its limits only for columns that need a mean or standard scaling.
+
+Exact median and robust scaling retain observed values during fitting and
+respect allocation and resident-state limits. For an even sample size,
+median imputation uses the same midpoint calculation as the 50th percentile.
+Finalization selects the required ranks in place. If partitioning reaches
+32 levels it falls back to heap sort. Robust scaling uses linearly interpolated
+quartiles after imputation and writes a zero center as positive zero. Inference, category
+discovery and output expansion also enforce category and output-width limits.
+Host-policy and spill settings are reserved: a non-null host policy or nonempty
+spill path fails with unsupported-runtime code `113`.
+
+Native Node, standalone WASM/Worker, raw WASM and Python share plan/schema bytes,
+output/error semantics, resource limits, deterministic disposal and numeric
+`TranfiTransformError.code` values.
+
+Runtime options reject unknown fields. Native Node uses `cancelFlag`; standalone
+WASM uses `cancelToken`. These spellings are not interchangeable.
+
+</details>
+
+## DuckDB engine
+
+Run a CSV pipeline in DuckDB or generate SQL for an existing connection.
+
+The DuckDB execution adapters accept CSV input and output. They support
+`header` and `delimiter` on both ends and `infer=false`, `skip`, and `n_max`
+on input. Headerless input uses `col1`, `col2`, and so on. DuckDB controls
+batching and type inference and disambiguates duplicate column names.
+Other codecs and unsupported CSV options fail
+before the adapter opens the input. Standalone SQL expects an existing
+`input_data` relation and leaves file handling to the caller.
+
+```bash
+pip install 'tranfi[duckdb]'
+```
+
+```python
+import tranfi as tf
+
+result = tf.pipeline('csv | filter "age > 25" | sort -age | csv', engine='duckdb').run(input_file='data.csv')
+```
+
+```bash
+npm install tranfi duckdb
+```
+
+```js
+import tranfi from 'tranfi'
+const { pipeline } = tranfi
+const result = await pipeline('csv | filter "age > 25" | sort -age | csv', { engine: 'duckdb' })
+  .run({ inputFile: 'data.csv' })
+```
+
+<!-- readme-test: browser -->
+```js
+// Browser (WASM), using an initialized DuckDB-WASM instance and CSV input.
+import createTranfi from 'tranfi/wasm'
+
+const tf = await createTranfi()
+const result = await tf.runDuckDB(duckdbInstance, 'csv | filter "age > 25" | csv', csvData)
+```
+
+DuckDB is the only supported SQL dialect.
+
+<details markdown="1">
+<summary>SQL compatibility details</summary>
+
+`infer=false` maps to DuckDB's `all_varchar=true`. For standalone SQL,
+bind `input_data` with matching types and set the connection time zone to UTC.
+
+| Task | Supported SQL forms |
+|---|---|
+| Rows and columns | `filter`, `select`, move-to-front `relocate`, `rename`, `derive`, single-expression `validate`, `trim cols`, `fill-null`, `cast`, `clip`, `replace`, `hash`, `bin` and `grep` |
+| Ordered operations | `head`, `tail`, `skip`, `sort`, `top`, `top-k`, `bottom-k`, `slice-*`, `rowid`, `rleid`, `lag`, `lead`, `shift`, `step`, `fill-down`, numeric and boolean windows, `datetime` and `date-trunc` |
+| Aggregation | `unique`, `dedup`, `group-agg` and `frequency` with named columns |
+| Combining files | `join`, `semi-join`, `anti-join`, `stack` and all-column set operations |
+| Reshaping | `explode`, `split`, `unpivot` and `pivot` |
+
+Use the native or Wasm engine for selector helpers, anchored relocation,
+sets with selected keys, side channels, audits, schema and rule suites,
+`sample`, `stats`, `scan`, JSON operations, `across`, `ewma`, `diff`,
+`anomaly`, `interpolate`, `normalize`, `acf`, category encoders, `split-data`
+and `source-name`. SQLite and PostgreSQL are unsupported.
+
+- `frequency` returns `value,count`. Composite keys use `\N` for nulls.
+- Native `hash` uses DJB2-XOR on concatenated field bytes, skipping nulls.
+  For example, `(ab,c)` and `(a,bc)` can collide. DuckDB's `hash` uses a
+  different algorithm. All-column hashing requires `*COLUMNS(*)` support.
+- Numeric windows count non-null values. Literal `grep` treats `%` and `_`
+  as ordinary characters. SQL `date_trunc` uses DuckDB's `cast_to_type`.
+
+</details>
+
+```bash
+tranfi --target sql --dialect duckdb 'csv | filter "age > 25" | sort -age | head 10 | csv'
+```
+
+Compile the same query from Python with `compile_to_sql` or from
+JavaScript with `compileToSql`.
+
+```python
+import tranfi as tf
+
+sql = tf.compile_to_sql('csv | filter "age > 25" | sort -age | head 10 | csv',
+                        dialect='duckdb')
+print(sql)
+```
+
+## Platform support
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Python package | Tested | Not tested | Not tested |
+| Node.js package | Tested | WebAssembly build only | Not tested |
+| Browser (WebAssembly) | Tested in Chromium | Not tested | Not tested |
+
+## Build
+
+```bash
+make                 # build + test
+make test-debug      # ASan/UBSan core + memory + CLI memory-policy tests
+make test-oom        # allocation-failure regression matrix
+make build-js        # sync/check js/csrc, build native Node + WASM
+make build-py        # sync/check py/csrc, build and audit Python sdist
+make check-csrc-sync # verify src/, py/csrc, and js/csrc are byte-identical
+make wasm            # WASM (single-file, embedded)
+```
+
+With CMake, create a separate build directory.
+
+```bash
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build
+./build/test_core
+```
+
+## Testing
+
+```bash
+make test-readme         # README Python/JS/C examples and CLI commands; browser fragments reported separately
+make test                # standard gate: C + memory + Python/DuckDB + properties + Node.js + packaging + fuzz smoke
+make verify              # full local hardening gate: test + ASan/UBSan split-outs + OOM + TSan
+make test-memory         # generated-input memory/output-draining regressions
+make test-debug          # ASan/UBSan core + memory spill + CLI policy checks
+make test-tsan           # ThreadSanitizer thread-local error regression via sanitizer runner
+make test-spill-sec      # ASan/UBSan spill symlink/private-dir security regressions
+make test-depth-limits   # ASan/UBSan parser depth-limit regressions
+make test-float-rt       # ASan/UBSan exact CSV/JSONL float round-trip regressions
+make test-wide-csv       # ASan/UBSan wide-column and max_columns regressions
+make test-oom            # ASan/UBSan allocator-failure fault-injection regressions
+make test-duckdb         # Python native-vs-DuckDB SQL parity, skipped if duckdb is unavailable
+make test-properties     # Hypothesis/chunk-boundary/parity properties for streaming invariants
+make fuzz                # finite native libFuzzer smoke for CSV/JSONL/DSL/expr/selector/jsonpath
+make fuzz-smoke          # CI-sized seeded native fuzz run
+make fuzz-nightly        # longer scheduled/manual seeded fuzz run
+make test-packaging      # csrc sync, artifact audits, clean install smokes
+```
+
+<details markdown="1">
+<summary>Fuzzing, temporary files and sanitizer settings</summary>
+
+- `make test` includes `fuzz-smoke`. `make fuzz` also has finite defaults;
+  `make fuzz-nightly` runs the longer profile.
+- Seeds live in `test/corpus/<target>/`; generated corpus files go to ignored
+  `corpus/<target>/`. Configure runs with `FUZZ_ARGS`, `FUZZ_SMOKE_ARGS`,
+  `FUZZ_NIGHTLY_ARGS`, `FUZZ_SEED_DIR` and `FUZZ_WORK_DIR`.
+- ASan/UBSan targets enable LeakSanitizer by default. Override `ASAN_OPTIONS`
+  only for explicit diagnostics.
+- Test/build temporary files default to ignored `build/tmp`. Override
+  `BUILD_TMPDIR`, `TEST_TMPDIR`, `PACKAGE_TMPDIR` or `FUZZ_TMPDIR` as needed.
+
+</details>
+
+## Benchmarks
+
+```bash
+make bench-smoke
+make bench BENCH_ROWS=1000000
+```
+
+Native CMake Release builds use link-time optimization when the toolchain
+supports it. To disable it, configure with
+`-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF`. On Linux,
+`python3 bench/check_csv.py BASE_CLI CANDIDATE_CLI` verifies output bytes
+and compares six alternating CPU-time samples per build and job.
+CI flags a median increase above 25% on any of the six jobs.
+
+## License
+
+Apache-2.0. See `LICENSE` and `NOTICE`. Float formatting uses a pinned
+[Ryu](https://github.com/ulfjack/ryu) implementation under Apache-2.0; its source
+and license texts are in `src/ryu/`, with provenance in `third_party/ryu.json`.
+
+## API reference
+
+The [Python](py/#api-reference) and [JavaScript](js/#api-reference) guides
+list the corresponding builders and runtime options.
+
+### CLI reference
+
+The standalone C command supports all the flags below. Build it with
+`make build-c` and run `./build/tranfi`. The pip and npm packages provide their
+own `tranfi` commands.
+
+| Option | C | pip | npm |
+|--------|---|-----|-----|
+| Pipeline/file I/O, recipes, JSON/SQL targets | yes | yes | yes |
+| `--allow-blocking`, `--fail-on-blocking`, `--memory`, `--spill-dir`, `--stats-json` | yes | yes | yes |
+| `--explain`, `--engine` planning, `--raw` | yes | no | no |
+| `-p` progress | yes | yes | no |
+
+The CLI accepts CSV, TSV, JSON Lines (one object per line), and plain text.
+It also writes Markdown tables. Supply `--from FORMAT` or `--to FORMAT` before
+the operation to choose a format. An inline codec also selects the format.
+Conflicting explicit choices produce an error. Put global options before
+a shorthand operation. Commas separate list items in `hash order,total`.
+For a column whose name contains a comma, keep the quotes inside the DSL,
+as in `tranfi -q 'hash "city,state"'`.
+
+Use distinct files for input, pipeline, output and `--stats-json`. The CLI
+rejects output aliases including hard links and symlinks. Check the exit
+status for write failures. A failed write may leave partial output.
+
+Recognized input extensions are `.csv`, `.tsv`, `.jsonl`, `.ndjson`, `.txt`,
+and `.log`. For stdin and other extensions, the CLI examines up to 64 KiB
+and replays the sampled bytes. A single column defaults to CSV with a header.
+Use `--from text` for headerless lines. The output follows the explicit
+encoder, the output filename (including `.md` for a table), or the input
+format and delimiter, in that order. The `look` recipe writes a table.
+The `schema` recipe prints column names, and reports on text default to CSV
+so every result column is visible. The converter recipes keep their explicit
+formats. In particular, `csv2json` writes JSON Lines. JSON arrays (`.json`)
+have no codec in this version. Multiline JSON is unsupported. If a CSV
+header resembles JSON, specify `--from csv`.
+
+`--to jsonl schema` emits one record such as `{"column":"city"}` per name.
+Use `sniff` for profiling. `head 0` preserves a CSV header even with no data
+rows. Streaming decoders can wait for a batch (default 1024 rows) or EOF
+before emitting rows.
+
+When stdout is a terminal, the standalone C CLI formats a final `stats` or
+`scan` with default CSV output as a report. Its row total includes missing
+values. Each column's `count` counts non-null entries. Use `--raw` to see the
+encoded output. Files, pipes and explicit CSV encoder options keep their
+requested format. For a Markdown table on any host, use `--allow-blocking --to table preview`.
+
+#### Terminal viewer
+
+`tranfi -q view [N] [vertical] [width=W]` reads a single batch of CSV, TSV,
+JSONL or text. It exits when the batch fills or input ends. The default is
+10 rows and the range is 1–100. The `(limit)` marker means the batch filled.
+There may be more rows. The viewer can read ahead in the current chunk and
+doesn't validate the rest of the stream. Each input record is limited to 1 MiB.
+CSV and TSV keep leading zeros. JSONL numbers use the same round-trip
+format as JSONL output. A null appears as `∅`.
+
+Use `view 5 width=60` for a compact table or `view 2 vertical` to print
+name/value pairs for each record. Width follows the terminal where available,
+defaults to 80 when redirected, and accepts 16–512 cells. The viewer marks
+clipped values with `…` and reports hidden columns. Vertical mode shows up
+to 256 columns. Alignment accounts for common combining marks and wide
+characters. Complex emoji and ambiguous widths can vary by terminal.
+
+`view` is a standalone CLI command. For machine-readable output, use
+`preview` or a pipeline with `head`. The viewer cannot be combined with
+`--to` or an SQL target.
+
+Use `-j`, `--target sql`, or the standalone CLI's `--explain` to inspect a
+plan without reading the data. For an executable copy, save the JSON from
+`-j` and pass it back with `-f`. With no explicit input format or recognized
+filename, these commands assume CSV. The npm CLI decompresses named gzip
+inputs such as `events.jsonl.gz`. For the C or pip CLI, decompress upstream
+and pipe the result into Tranfi. Format inference applies to CLI invocations.
+Library pipelines continue to specify their decoder and encoder.
+
+All three reject blocking plans by default. `--target sql --dialect duckdb`
+prints SQL; it does not execute a DuckDB query. Use the Python or JavaScript
+API with `engine='duckdb'` for execution through that engine.
+
+```text
+tranfi [OPTIONS] PIPELINE
+tranfi [OPTIONS] OPERATION [ARG ...]
+tranfi [OPTIONS] -f FILE
+```
+
+| Option | Effect |
+|---|---|
+| `--from FORMAT`, `--to FORMAT` | Select CSV, TSV, JSONL or text. Table is output only |
+| `-f`, `--file FILE` | Read the pipeline from a file |
+| `-i`, `--input FILE` | Read a file instead of standard input |
+| `-o`, `--output FILE` | Write a file instead of standard output |
+| `-j`, `--json` | Print the compiled JSON plan and exit |
+| `--target native`, `--target json`, `--target sql` | Execute, print a JSON plan or print SQL |
+| `--dialect duckdb` | Select the SQL dialect for `--target sql` |
+| `--explain` | Print the normalized DSL, execution plan and memory estimates (C) |
+| `--engine native`, `--engine duckdb` | Choose the engine for planning (C). The CLI cannot run DuckDB queries |
+| `--memory max:SIZE` | Check state estimates or size spill runs, for example `max:64MB` |
+| `--spill-dir DIR` | Use an existing directory for supported disk operations |
+| `--allow-blocking`, `--fail-on-blocking` | Permit full-input steps or reject them (default) |
+| `--stats-json FILE` | Write JSON Lines statistics. Use `-` for stderr |
+| `-p`, `--progress` | Report progress on stderr (C and pip) |
+| `-q`, `--quiet` | Suppress statistics on stderr |
+| `--raw` | Write CSV statistics without the terminal report (C) |
+| `-R`, `--recipes` | List built-in recipes |
+| `-v`, `--version` | Show the version |
+| `-h`, `--help` | Show help |
+
+### Pipe DSL
+
+Write `source | transform | … | sink`. Use `parseDsl` and `formatDsl`
+(`parse_dsl` and `format_dsl` in Python) to edit the original steps.
+Compiling a pipeline may combine steps for execution.
+
+#### Codecs
 
 Choose an input codec at the start and an output codec at the end. They can
 differ: `csv | ... | jsonl` converts a CSV pipeline's result to JSON Lines.
 
 | Codec | Use it for | Behavior |
 |-------|------------|----------|
-| `csv` | Tabular input and output | Detects column types from the initial batch, then freezes the schema |
+| `csv` | Tabular input and output | Infers types from the first batch. Integer columns can widen to float64 |
 | `jsonl` | One JSON object per line | Decodes one line at a time; nested objects/arrays can be processed with the JSON transforms below |
 | `text` | Logs and other line-oriented text | One string column, `_line`; no field parsing or type detection |
 | `table` | Human-readable output | Markdown table; options: `max_width=40`, `max_rows=0` |
@@ -766,7 +958,7 @@ breaks and other ASCII controls are escaped in both headers and values.
 `max_width` counts Unicode code points after escaping. Wide characters and
 combining marks may occupy a different number of terminal cells.
 
-**Choose how to handle bad records:**
+**Malformed records**
 
 | Input | Setting | Result |
 |-------|---------|--------|
@@ -785,7 +977,7 @@ Use `nulls=N/A` for known missing codes, or `infer=false` and an explicit
 
 An empty result may have **no header**: a filter/join that removes all rows, or a
 header-only input, can produce zero bytes. `csv n_max=0 | csv` explicitly
-preserves the input header; general empty-result header preservation is pending.
+preserves the input header.
 
 <details markdown="1">
 <summary>CSV options: delimiters, headers, nulls and skipped rows</summary>
@@ -839,23 +1031,25 @@ at `4096` bytes and retained schema-name bytes at `16777216`.
 | JSONL errors | Line, action, message, raw byte length, bounded raw preview |
 
 Add `audit audit_limit=N` to CSV repair to emit bounded `row_repaired` records
-on `stats` too. This is opt-in; ordinary repair writes only its error diagnostics.
+on `stats` too. Ordinary repair writes only error diagnostics.
 JSONL retains the current line and batch, not the full input, when reporting errors.
 
 </details>
 
-<details markdown="1">
-<summary>Numeric precision and CSV type discovery</summary>
+##### Literal CSV and JavaScript integer boundaries
 
-CSV and JSONL use round-trip float formatting: finite parsed `float64` values,
-including subnormals and negative zero, can be emitted and parsed back with
-identical IEEE-754 bits. Starting with 0.2.3, Ryu emits the shortest roundtrip
-significand: `0.1` stays `0.1` and the smallest positive float64 is `5e-324`.
-Decimal exponents from -4 through 15 use fixed notation; other values use
-scientific notation. Signed zero is preserved. Float-to-string casts and
-native/SQL bin labels follow this rule too. SQL numeric literals retain
-17-digit formatting.
-Markdown tables use human-readable formatting.
+Use `csv string_columns=id,code` to preserve the spelling of selected fields
+while inferring other columns. The Python and Node equivalents are
+`tf.codec.csv(string_columns=['id', 'code'])` and
+`codec.csv({ stringColumns: ['id', 'code'] })`.
+
+`csv infer=false` keeps decoded nonmissing fields as strings, including when
+`header=false` is used to inspect literal header names. Null/whitespace policies
+remain explicit (`nulls`, `quoted_nulls`, `trim_ws`).
+
+Since 0.3.0, `type_errors=error` is the default. Set `type_errors=null`
+to substitute nulls for ordinary conversion failures.
+Use `mode=strict` to reject mismatched field counts.
 
 Native and Wasm CSV infer initial types from the first batch (up to 1,024
 rows by default). A price of `12.5` after 1,500 integer prices widens that
@@ -865,18 +1059,70 @@ This works with `type_errors=error` and `type_errors=null`. The same rule
 applies to CSV lookup files. Native spill operators read earlier integer runs
 in their original type and check the values before converting to float64.
 
-An all-missing initial sample defaults to text, as does a sample of only
-integer tokens containing values outside int64. Use
-`csv infer=false | cast price=float64 on_error=fail | csv` when you know
-the price column must be numeric regardless of the initial sample.
+An all-missing first batch defaults to text. To force a numeric measurement
+regardless of the initial sample, use
+`csv infer=false | cast price=float64 on_error=fail | csv`.
+
 `infer_batches=true` infers each batch independently. It still remembers
 unsafe integer rows when checking a later decimal. Reserve it for consumers
 that reconcile types across batches, since a new sample may select text or
 return from float to integer.
 
+- Integer columns store `-0` as `0`. The IDs `9007199254740992` and
+  `9007199254740993` stay distinct when `-0` appears in the column.
+  A floating column keeps the sign of zero. The CSV encoder writes a
+  negative floating zero as `-0.0` so decoding it again preserves that sign.
+- A batch of integer tokens with at least one value outside int64 defaults
+  to text to preserve every digit. A later decimal conflicts with that
+  frozen choice. Use `infer=false` for literal identifiers.
+- A nonzero decimal or exponent can widen an integer column if all earlier
+  integers remain exact in float64. For example, `5`, `100000000000000000000`,
+  `2.5` in the same sample succeeds. Adding one to the large integer would
+  round it back to the original value, so decoding reports row 2 instead.
+  This check also applies with `type_errors=null`. If an integer prefix
+  contains values outside ±9007199254740991, later integer tokens must
+  also stay exact to prevent collisions.
+- In a decimal-first column later integers can round to float64. For
+  example, after `1.5`, the value `1152921504606847000` becomes
+  `1152921504606846976`. Use `csv safe_integers=true` to reject all integer
+  tokens outside the safe range in floating columns. Integer-only columns
+  retain the full int64 range. To accept floating-point rounding for known
+  measurements in any row order, use `csv infer=false | cast x=float64 on_error=fail`.
+
+JSONL preserves top-level integer literals through signed 64-bit limits.
+Larger finite integer literals become decimal strings. If a batch mixes an
+integer outside the JavaScript safe range with a float in the same column,
+the column becomes strings. Quote IDs to preserve their spelling.
+
+Nested objects and arrays are compact JSON strings. Their numeric tokens
+keep the input digits, including integers above 2^53 and signed zero.
+For an identifier use string extraction or `type=int` for signed 64-bit
+integer literals. A literal outside that range yields null with `type=int`.
+Use `type=float` only when binary64 rounding is acceptable.
+
+By default, keys absent from the first record are ignored in later rows.
+Use `jsonl strict_schema=true` to reject unexpected keys.
+
+`jsonl safe_integers=true` emits int64 values outside JavaScript's safe integer
+range as decimal strings. Ordinary numbers and the default JSONL wire format are
+unchanged. This prevents JSON.parse from silently rounding identifiers.
+
+<details markdown="1">
+<summary>Float formatting</summary>
+
+CSV and JSONL use round-trip float formatting: finite parsed `float64` values,
+including subnormals and negative zero, can be emitted and parsed back with
+identical IEEE-754 bits. Ryu emits the shortest round-trip
+significand. For example, `0.1` stays `0.1` and the smallest positive float64 is `5e-324`.
+Decimal exponents from -4 through 15 use fixed notation; other values use
+scientific notation. Signed zero is preserved. Float-to-string casts and
+native/SQL bin labels follow this rule too. SQL numeric literals retain
+17-digit formatting.
+Markdown tables use human-readable formatting.
+
 </details>
 
-### Transforms
+#### Transforms
 
 | Task | Start with |
 |------|------------|
@@ -906,18 +1152,18 @@ return from float to integer.
 | `unique` | `unique name,city` | `SELECT DISTINCT`; `sorted=true` and `mode=approx` are native/WASM-only |
 | `stats` | `stats` / `stats count,sum` / `stats median exact_limit=10000` / `stats count,distinct` / `stats count,missing,complete_rate` | native/WASM bounded online profile; SQL rejects until report shape is equivalent |
 | `scan` | `scan` / `scan count,missing,complete_rate` | native/WASM bounded profile |
-| `validate` | `validate "col(age) > 0" [audit audit_limit=1000] [audit_include_row=false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N] [max_failures=N] [warn_failure_rate=R] [max_failure_rate=R]`; rule sets: `validate rule=age_ok:col(age)>0 rule=adult:col(age)>=18` or `validate rules_file=quality.json` | single-expression form lowers to `SELECT *, (...) AS _valid` |
-| `assert` | `assert "col(age) > 0" action=filter name=age_positive audit audit_limit=1000 [audit_columns=a,b] [audit_redact=a,b]`; aggregate checks: `assert aggregate=count op=>= value=1` / `assert aggregate=sum:amount op=>= value=1000 tolerance=1e-12 rel=true` / `assert aggregate=missing_rate:score op=<= value=0.05` | native/WASM only |
-| `quarantine` | `quarantine "col(age) < 0" name=bad_age message=negative_age [audit_include_row=false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N]` | native/WASM side output |
-| `tee` | `tee "col(age) >= 30" channel=samples columns=name,age limit=1000 [audit_include_row=false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N]` | native/WASM side output |
+| `validate` | `validate "col(age) > 0" [audit audit_limit=1000] [audit_include_row=false] [max_failures=N] [warn_failure_rate=R] [max_failure_rate=R]`; rule sets: `validate rule=age_ok:col(age)>0 rule=adult:col(age)>=18` or `validate rules_file=quality.json` | single-expression form lowers to `SELECT *, (...) AS _valid` |
+| `assert` | `assert "col(age) > 0" action=filter name=age_positive audit audit_limit=1000`; aggregate checks: `assert aggregate=count op=>= value=1` / `assert aggregate=sum:amount op=>= value=1000 tolerance=1e-12 rel=true` / `assert aggregate=missing_rate:score op=<= value=0.05` | native/WASM only |
+| `quarantine` | `quarantine "col(age) < 0" name=bad_age message=negative_age [audit_include_row=false]` | native/WASM side output |
+| `tee` | `tee "col(age) >= 30" channel=samples columns=name,age limit=1000 [audit_include_row=false]` | native/WASM side output |
 | `schema` | `schema name:string age:int non_null=name,age max=age:120 mode=filter audit audit_limit=1000` | native/WASM only |
 | `schema infer` | `schema infer rows=10000` / `schema-infer guess_max=1000` | native/WASM bounded schema report |
 | `trim` | `trim name,city` (`trim` with no columns is native/WASM only) | `SELECT * REPLACE (TRIM(name) AS name, TRIM(city) AS city)` |
-| `fill-null` | `fill-null age=0 city=unknown [audit audit_limit=1000] [audit_columns=a,b] [audit_redact=a,b]` | `COALESCE(age, 0)` |
+| `fill-null` | `fill-null age=0 city=unknown [audit audit_limit=1000]` | `COALESCE(age, 0)` |
 | `fill-down` | `fill-down city` | `LAST_VALUE(city IGNORE NULLS) OVER (...)` |
-| `cast` | `cast age=int score=float [on_error=coerce\|fail\|null] [audit audit_limit=1000] [audit_columns=a,b] [audit_redact=a,b]` | `CAST(age AS BIGINT)` |
+| `cast` | `cast age=int score=float [on_error=coerce\|fail\|null] [audit audit_limit=1000]` | `CAST(age AS BIGINT)` |
 | `clip` | `clip score 0 100` / `clip score min=0 max=100` | `GREATEST(0, LEAST(100, score))` |
-| `replace` | `replace name Alice Alicia [audit audit_limit=1000] [audit_columns=a,b] [audit_redact=a,b]` | `REPLACE(name, 'Alice', 'Alicia')` |
+| `replace` | `replace name Alice Alicia [audit audit_limit=1000]` | `REPLACE(name, 'Alice', 'Alicia')` |
 | `hash` | `hash name,city` | - |
 | `bin` | `bin age 18,30,50 [missing=null\|ignore\|error] [on_type_error=null\|fail]` | `CASE WHEN age < 18 THEN ... END` |
 | `step` | `step price running-sum cumsum [missing=null\|ignore\|error] [on_type_error=null\|fail]` | `SUM(price) OVER (ROWS UNBOUNDED PRECEDING)` |
@@ -940,7 +1186,7 @@ return from float to integer.
 | `slice-min` / `slice-max` | `slice-min score n=10 with_ties=false` / `slice-max score 10` | `ORDER BY score ASC/DESC LIMIT 10` |
 | `sample` | `sample 100` / `sample 100 seed=123` / `sample 100 seed=random` | native/WASM deterministic reservoir; SQL rejects |
 | `group-agg` | `group-agg city sum:price:total` / `group-agg city count:*:rows count:price:n` / `group-agg city sum:price:total sorted=true` | `SELECT city, SUM(price) AS total, COUNT(*) AS rows GROUP BY city` |
-| `frequency` | `frequency city` / `frequency city mode=approx max_values=1000` / `frequency city max_values=10000 overflow=other other=REST audit audit_limit=1000 [audit_include_row=false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N]` (approx/overflow/audit native/WASM only) | explicit-column SQL emits exact native-shaped `value,count`; multi-column keys are serialized with the native separator |
+| `frequency` | `frequency city` / `frequency city mode=approx max_values=1000` / `frequency city max_values=10000 overflow=other other=REST audit audit_limit=1000 [audit_include_row=false]` (approx/overflow/audit native/WASM only) | explicit-column SQL emits exact native-shaped `value,count`; multi-column keys are serialized with the native separator |
 | `grep` | `grep error` / `grep -r "^err"` | literal `contains(CAST(col AS VARCHAR), ...)` / regex match |
 | `datetime` | `datetime date year,month,day [missing=null\|ignore\|error] [on_type_error=null\|fail]` | `EXTRACT(YEAR FROM date)`, SQL requires `missing=error` |
 | `date-trunc` | `date-trunc ts month [result=month_start] [missing=null\|ignore\|error] [on_type_error=null\|fail]` | `DATE_TRUNC('month', ts)` |
@@ -951,14 +1197,14 @@ return from float to integer.
 | `stack` | `stack other.csv` | `UNION ALL`; streams the appended file in bounded finish chunks, and missing append files fail instead of silently skipping |
 | `json-extract` | `json-extract /user/id user_id type=int` / `json-extract payload $.city city` | native/WASM only |
 | `json-filter` | `json-filter /user/age >= 30 type=float` / `json-filter payload $.city == NY` | native/WASM only |
-| `json-schema` | `json-schema required=user types=user:object mode=filter audit audit_limit=1000 [audit_include_row=false] [audit_columns=_line] [audit_redact=_line]` | native/WASM only |
-| `json-flatten` | `json-flatten fields=/user/id:user_id:int,$.user.name:name` / `json-flatten payload fields=$.city:city,$.zip:zip:int` | native/WASM only |
+| `json-schema` | `json-schema required=user types=user:object mode=filter audit audit_limit=1000 [audit_include_row=false]` | native/WASM only |
+| `flatten` | `flatten` passes rows through unchanged. Use `json-flatten` to extract fields | `SELECT *` |
 | `flatten` | `flatten` | - |
 | `ewma` | `ewma price 0.3 [missing=null\|ignore\|error] [on_type_error=null\|fail]` | - |
 | `diff` | `diff price` / `diff price 2` / `diff price order=2 result=price_d2 [missing=null\|ignore\|error] [on_type_error=null\|fail]` | - |
 | `anomaly` | `anomaly price 3.0 [missing=null\|ignore\|error] [on_type_error=null\|fail]` | - |
 | `interpolate` | `interpolate price linear [missing=null\|ignore\|error] [on_type_error=null\|fail]` | May retain pending null rows until the next value or finish; checked pending-row growth. |
-| `normalize` | `normalize price,score minmax [audit audit_limit=N] [audit_columns=a,b] [audit_redact=a,b] [missing=null\|ignore\|error] [on_type_error=null\|fail]` | Blocking/on-flush; opt-in bounded value-change audit records with privacy controls. |
+| `normalize` | `normalize price,score minmax [audit audit_limit=N] [missing=null\|ignore\|error] [on_type_error=null\|fail]` | Blocking/on-flush; opt-in bounded value-change audit records with privacy controls. |
 | `label-encode` | `label-encode city` / `label-encode city city_id categories=NY,LA unknown=other` | - |
 | `onehot` | `onehot city` / `onehot city --drop` / `onehot city categories=NY,LA unknown=null` | - |
 | `split-data` | `split-data 0.8` | - |
@@ -978,13 +1224,13 @@ For example, replacing `^|$` with `!` wraps `abc` as `!abc!`.
 <details markdown="1">
 <summary>Ranking, sorting and operations that buffer input</summary>
 
-`replace` is row-local for substring and POSIX regex forms. Replacement output is bounded by the global string-cell limit, and allocation or over-cap failures abort cleanly instead of emitting a partially changed row.
-
-`normalize` is exact and therefore blocking/on-flush: it buffers retained row copies until final min/max or z-score statistics are known. Those retained rows use the same checked schema/cell-copy paths and global cell/schema byte limits as streaming row-local ops; use host memory policy, DuckDB/SQL, or explicit known-small `allow_blocking` when normalizing large inputs.
-
-`acf` is also exact blocking/on-flush: it buffers the selected numeric values until final lag statistics are computed. Its retained numeric array uses checked capacity growth and checked array reallocation, and lag output rows are exposed only after cell writes and row-count arithmetic succeed. Use memory policy or explicit known-small `allow_blocking` for large series.
-
-`interpolate` can retain a run of pending null rows for backward/linear interpolation until a later non-null value arrives or the stream finishes, so it is treated as a blocking/full-input-risk data-prep op under native memory policy. Pending rows are stored as single-row batch copies, the pending-row array grows through checked capacity helpers, and emitted rows are exposed only after checked cell writes and row-count arithmetic succeed.
+- `replace` processes each cell independently. The string-cell size limit
+  applies to the result, including regex replacements.
+- `normalize` retains rows until it knows the minimum and maximum or the
+  mean and standard deviation. `acf` retains numeric values for lag statistics.
+- `interpolate` may retain every row in a long gap while waiting for the
+  next observed value. All three numeric operations require permission
+  to buffer input and have no DuckDB equivalent.
 
 Aliases: `reorder` (select), `dedup` (unique).
 
@@ -1029,7 +1275,7 @@ Because aggregate `fail` is a finish-time check, main output may already have be
 <details markdown="1">
 <summary>Quarantine: route matching rows to errors</summary>
 
-`quarantine "expr" [name=rule] [message=text] [audit_include_row=true|false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N]` is a first-class side-output router: rows where `expr` is true are dropped from main output and emitted as JSONL `row_quarantined` records on the `errors` side channel; rows where `expr` is false continue on main output. This differs from `assert action=quarantine`, where `expr` is a validity rule and false rows are quarantined.
+`quarantine "expr" [name=rule] [message=text] [audit_include_row=true|false]` is a first-class side-output router: rows where `expr` is true are dropped from main output and emitted as JSONL `row_quarantined` records on the `errors` side channel; rows where `expr` is false continue on main output. This differs from `assert action=quarantine`, where `expr` is a validity rule and false rows are quarantined.
 
 `quarantine` records include `type:"quarantine"`, `event:"row_quarantined"`, `reason`, source row number, expression, optional name/message, and row data governed by the shared audit privacy controls. Step stats include `checked_rows`, `kept_rows`, and `quarantined_rows`. The op is row-local and does not retain prior rows; callers still need to drain the `errors` side channel for large quarantines.
 
@@ -1038,15 +1284,19 @@ Because aggregate `fail` is a finish-time check, main output may already have be
 <details markdown="1">
 <summary>Schema contracts and recurring-delivery baselines</summary>
 
-`schema [baseline=object] [columns=]name:type,... [required=...] [non_null=...] [nullable=...] [values=col:v1,v2] [min=col:x] [max=col:y] [regex=col:pattern] [allow_extra_columns=true|false] [require_values_seen=true|false] [max_regex_pattern_bytes=N] [max_regex_cell_bytes=N] [mode=fail|warn|filter|quarantine|annotate] [result=_schema] [audit=true] [audit_limit=N] [audit_include_row=true|false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N]` validates a declared table contract without retaining the input stream. Column presence and declared types are checked once from the incoming batch schema; per-row checks cover non-null cells, allowed values, numeric min/max bounds, and POSIX string regexes.
+`schema [baseline=object] [columns=]name:type,... [required=...] [non_null=...] [nullable=...] [values=col:v1,v2] [min=col:x] [max=col:y] [regex=col:pattern] [allow_extra_columns=true|false] [require_values_seen=true|false] [max_regex_pattern_bytes=N] [max_regex_cell_bytes=N] [mode=fail|warn|filter|quarantine|annotate] [result=_schema] [audit=true] [audit_limit=N] [audit_include_row=true|false]` validates a declared table contract without retaining the input stream. Column presence and declared types are checked once from the incoming batch schema; per-row checks cover non-null cells, allowed values, numeric min/max bounds, and POSIX string regexes.
 
-Regex rules are native POSIX regexes, not a jq/JMESPath/sandboxed pattern runtime: `max_regex_pattern_bytes` defaults to `4096` and rejects oversized patterns at plan creation, while `max_regex_cell_bytes` defaults to `65536` and turns over-cap string cells into ordinary regex rule failures before calling the regex engine. Bounds keep a single huge cell from monopolizing regex matching; normal host progress/cancellation still applies at batch boundaries.
+POSIX regex rules default to `max_regex_pattern_bytes=4096` and
+`max_regex_cell_bytes=65536`. An oversized pattern fails when the plan is
+created. An oversized string fails that rule without invoking the regex engine.
 
 Column positions in `columns`, `required`, `non_null`, `nullable`, `values`, `min`, `max`, and `regex` can be exact names or Tranfi selector expressions: `starts_with(...)`, `ends_with(...)`, `contains(...)`, `matches(...)`, `where(type)`, `all_of(name,...)`, `any_of(name,...)`, schema-order ranges such as `first:last`, negation with `!`/`-`, intersections with `&`, unions with `|`, and parentheses. Examples: `required=!(id:score_read)`, `columns=starts_with(score_)&where(numeric):number`, or list-valued `['starts_with(score_)&!ends_with(raw)']` through JSON/Python/JS.
 
 Map-style schema rules still use `column:value` syntax, so range and boolean selector expressions are clearest in list-valued rules or host APIs when they contain characters that the DSL also uses as separators. `all_of` is strict about missing columns; `any_of` ignores missing names. Selectors expand once against the first incoming schema and then become ordinary exact-column rules; a selector that resolves no columns is an invalid schema contract.
 
-This is deliberately not full tidyselect: no arbitrary R predicates, lambdas, grouped evaluation, or data-dependent selector runtime; `across` is a separate row-local transform. Actions match `assert`: `fail` aborts, `warn` writes JSONL records while keeping rows, `filter` drops failures silently unless `audit=true`, `quarantine` drops failures and writes row data to `errors`, and `annotate` appends a boolean result column.
+`fail` aborts, `warn` keeps rows with diagnostics, `filter` drops failing
+rows, `quarantine` sends them to `errors` and `annotate` adds a boolean
+column. Add `audit=true` to record dropped rows in filter mode.
 
 For non-fail actions, row-local checks continue after the first failed rule so `warn`/`quarantine` error records and `step_stats` can surface every configured row-local violation for that row; row routing still happens once per row. With `mode=filter audit=true audit_limit=N`, `schema` writes bounded dropped-row audit records to the `stats` side channel with the first failed rule, column, expected/actual values, source row number, optional name/message, and row data.
 
@@ -1085,7 +1335,12 @@ result = tf.pipeline([
 <details markdown="1">
 <summary>Schema discovery</summary>
 
-`schema infer [rows=N]` emits one schema-report row per input column at `finish()` without retaining input rows. It samples at most `rows` decoded rows, defaults to `10000`, and reports `column`, inferred decoded `type`, `nullable`, `non_null`, `rows_seen`, `rows_sampled`, `missing`, `non_missing`, `observed_types`, and `warning`. `warning` includes `sample_limited` when more rows were seen than sampled and `no_non_null_sample` when a column had no non-null sampled values. The alias `schema-infer guess_max=N` is accepted for readr-style vocabulary. This is `memory_class=bounded_state`, `emit_class=on_flush`, `schema_class=parametric`, native/WASM only, and intentionally a report generator rather than automatic type mutation.
+`schema infer [rows=N]` reports one row per column at the end of the run.
+It samples up to 10,000 rows by default. Each report includes `column`,
+`type`, `nullable`, `non_null`, `rows_seen`, `rows_sampled`, `missing`,
+`non_missing`, `observed_types` and `warning`. Check for `sample_limited`
+when input exceeded the sample and `no_non_null_sample` when a column
+had no observed values. `schema-infer guess_max=N` is an alias.
 
 </details>
 
@@ -1099,39 +1354,40 @@ result = tf.pipeline([
 <details markdown="1">
 <summary>Side-channel snapshots and audit records</summary>
 
-`tee ["expr"] [channel=samples|errors|stats|audit] [columns=a,b] [limit=N] [every=N] [name=label] [include_row=true|false] [audit_include_row=true|false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N]` preserves the main stream and writes bounded JSONL row snapshots to a side channel. The optional expression controls which rows are copied; `columns=` restricts the snapshot to selected columns, `audit_columns=` further limits serialized payload fields, `every=` takes deterministic every-N sampling, and `limit=` defaults to `1000` so an undrained side channel does not become a second full-output buffer.
+`tee ["expr"] [channel=samples|errors|stats|audit] [columns=a,b] [limit=N] [every=N] [name=label] [include_row=true|false] [audit_include_row=true|false]` preserves the main stream and writes bounded JSONL row snapshots to a side channel. The optional expression controls which rows are copied; `columns=` restricts the snapshot to selected columns, `audit_columns=` further limits serialized payload fields, `every=` takes deterministic every-N sampling, and `limit=` defaults to `1000` so an undrained side channel does not become a second full-output buffer.
 
 `include_row` controls the source-row-number metadata field; `audit_include_row` controls whether the row payload itself is emitted. The default channel is `samples`; `channel=audit` currently writes to the `stats` side channel with `"type":"tee"`.
 
 Typed row payloads serialize dates/timestamps as ISO strings. Int64 values outside
-JSON's safe integer range are decimal strings, so a preview cannot silently round
+JavaScript's safe integer range are decimal strings, so a preview cannot silently round
 an identifier. Redaction and hashing still use the configured audit policy.
 
-`filter ... audit audit_limit=N`, `assert ... action=filter audit audit_limit=N`, `schema ... mode=filter audit audit_limit=N`, and `json-schema ... mode=filter audit audit_limit=N` use the same `stats`/audit path for bounded dropped-row records with `"type":"audit"`; `filter`, `assert`, `schema`, `json-schema`, `validate`, CSV repair, `tee`, `quarantine`, `fill-null`, `replace`, `cast`, `normalize`, and `frequency` records accept the shared privacy controls listed above.
-
-`quarantine ...` routes matching rows to `errors` as explicit side output; `validate ... audit audit_limit=N` uses audit records while keeping annotated main rows, `validate ... max_failures=N` adds a fail-fast count threshold, and `validate ... warn_failure_rate=R` / `max_failure_rate=R` adds finish-time rate thresholds; `csv repair audit audit_limit=N` uses it for bounded `row_repaired` records whose raw preview is controlled as pseudo-column `raw`; `fill-null ... audit audit_limit=N`, `replace ... audit audit_limit=N`, and `cast ... audit audit_limit=N` use it for bounded row-local value/coercion records; `frequency ... overflow=other audit audit_limit=N` uses it for bounded `category_overflow` records.
-
-This is `memory_class=row_local`, `emit_class=mixed`, native/WASM only, and deliberately a primitive for sampling/audit/debugging rather than a full provenance report.
+Use `audit audit_limit=N` to record dropped rows on `filter`, `assert`
+with `action=filter`, or `schema` and `json-schema` with `mode=filter`.
+See [Run statistics](#run-statistics) for channels and privacy options.
 
 </details>
 
 <details markdown="1">
 <summary>Source names</summary>
 
-`source-name [result] [default=...]` appends the current host source name as a string column, defaulting to `_source`. The C/WASM host APIs set that value with `tf_pipeline_set_source_name()` / `wasm_pipeline_set_source_name()`; Python `source_column=` and Node `sourceColumn` inject the op automatically for file-list runs. If no host source is set, the op emits the configured default. It is `memory_class=row_local`, `emit_class=per_batch`, `schema_class=parametric`, native/WASM only, and deliberately records source metadata without opening files or becoming a connector.
+`source-name [result] [default=...]` appends the current source name in a
+string column called `_source` by default. Set the name through
+`tf_pipeline_set_source_name` in C or `setSourceName` in Wasm.
+`source_column` in Python and `sourceColumn` in Node add the step
+automatically. If no name is set, the step uses the configured default.
 
 </details>
 
-### Cast targets and column names
+##### Cast targets and column names
 
 Use `csv infer=false | cast price=float64 | csv` to convert only the measurement
 and keep identifiers like `001` as text. Accepted targets are `int`/`int64`,
 `float`/`float64`, `string`/`str`, `bool`/`boolean`, `date` and
 `timestamp`/`datetime`. Names are case-sensitive.
 
-**Compatibility change.** An unsupported target such as `f64` now fails
-validation before the CLI samples stdin or opens output files. Earlier builds
-could write empty fields or generate a SQL string cast. A mapping must name
+An unsupported target such as `f64` fails validation before the CLI samples
+stdin or opens output files. A mapping must name
 at least one column, with one target per column. Specify `on_error` at most
 once. It controls malformed values for valid targets.
 
@@ -1213,7 +1469,7 @@ Invalid JSON and missing paths behave as missing values, so they drop out of pos
 <details markdown="1">
 <summary>JSON Schema validation</summary>
 
-`json-schema [column] [schema=JSON|true|false] [required=a,b] [types=a:string,b:int] [mode=annotate|filter] [result=_valid] [audit=true] [audit_limit=N] [audit_include_row=true|false] [audit_columns=a,b] [audit_redact=a,b] [audit_hash_columns=a,b] [audit_max_bytes=N] [audit_max_cell_bytes=N]` validates one JSON text cell per row. Host APIs can pass a real schema object with `ops.json_schema(schema, ...)` / `ops.jsonSchema(schema, ...)`; the DSL also has the compact `required=` and `types=` shorthand for object records. `mode=annotate` keeps every row and appends a boolean result column, while `mode=filter` keeps only valid rows.
+`json-schema [column] [schema=JSON|true|false] [required=a,b] [types=a:string,b:int] [mode=annotate|filter] [result=_valid] [audit=true] [audit_limit=N] [audit_include_row=true|false]` validates one JSON text cell per row. Host APIs can pass a real schema object with `ops.json_schema(schema, ...)` / `ops.jsonSchema(schema, ...)`; the DSL also has the compact `required=` and `types=` shorthand for object records. `mode=annotate` keeps every row and appends a boolean result column, while `mode=filter` keeps only valid rows.
 
 With `mode=filter audit=true audit_limit=N`, invalid rows are also sampled into bounded `stats` audit records with failure class, source row number, and row data governed by the shared audit privacy controls; invalid-value `actual` fields follow the same redaction/hash/truncation policy. Supported JSON Schema keywords are deliberately limited to boolean schemas, `type`, `required`, `properties`, single-schema `items`, `enum`, `const`, numeric bounds, string length, and array length.
 
@@ -1226,7 +1482,9 @@ Unsupported keywords such as `$ref`, `oneOf`/`anyOf`, `pattern`, `format`, and `
 
 `json-flatten [column] fields=path:name[:type],...` parses one JSON text cell per row and appends all declared fields as new columns while preserving the input row. The default source column is `_line`; host APIs can pass field objects such as `{ path: '/user/id', name: 'user_id', type: 'int' }`, while the DSL uses compact `path:name[:type]` field specs. Supported output types are `string`, `int`, `float`, and `bool`; string fields preserve scalar strings and stringify arrays/objects as compact JSON.
 
-Supported paths are the same JSON Pointer/simple JSONPath subset as `json-extract`. Missing paths, invalid JSON, non-string source columns, or failed type coercions emit null for that declared field. This is a bounded row-local flatten, not recursive object discovery, not a data-dependent schema operation, and not a jq/JMESPath runtime. It is native/WASM only for now.
+Paths follow the same rules as `json-extract`. A missing path, invalid
+JSON, a non-string input or a failed conversion produces null for that
+field. Declare every desired output column.
 
 </details>
 
@@ -1278,9 +1536,16 @@ SQL lowering supports only all-column forms as `INTERSECT`, `EXCEPT`, `INTERSECT
 <details markdown="1">
 <summary>Grouped aggregation</summary>
 
-`group-agg ... sorted=true` is the aggregation version of that contract. It assumes rows for each key are consecutive, keeps only the current key and aggregate accumulators, emits a completed group as soon as a new key arrives, and emits the last group on flush.
+Use `group-agg city amount:sum score:avg *:count`. You can also write the
+function first, as in `sum:amount:total`. Supported functions are `sum`,
+`avg` (`mean`), `count`, `min` and `max`. A bare `count`, an unknown column
+or an unknown function is an error. The default output name is `column_function`.
 
-Use unsorted `group-agg ... max_groups=N` for a cardinality cap, `group-agg ... max_state_bytes=N` for an exact retained-state byte cap, or native `spill_dir`/`--spill-dir` for exact external aggregation when keys are not consecutive and the cardinality is too large for RAM. When an aggregate name is omitted, native output uses `column_func` with the full source column name and fails on the global column-name cap rather than truncating; SQL lowering uses the same alias shape without fixed-buffer truncation.
+With `sorted=true` each key must occupy one consecutive run of rows. The
+operator emits a group on each key change and the final group on flush.
+For unsorted input, use `max_groups=N` to limit groups, `max_state_bytes=N`
+to limit retained state, or `--spill-dir` for disk storage. Output names
+that exceed the column-name limit cause an error.
 
 </details>
 
@@ -1362,7 +1627,7 @@ Use capped hash joins for known-small reference tables, sorted joins for pre-key
 
 </details>
 
-### Expressions
+#### Expressions
 
 Used in `filter`, `derive`, `validate`, and `assert`:
 
@@ -1399,289 +1664,43 @@ Aliases: `substr`=`slice`, `length`=`len`, `lpad`=`pad_left`, `rpad`=`pad_right`
 
 Native CSV inference, casts and date functions validate calendar dates in `YYYY-MM-DD` form. Timestamps add a space or `T`, then `HH:MM:SS`, optional fractional seconds and an optional `Z`, `±HH` or `±HH:MM` offset. Values use UTC and retain up to six fractional digits. Invalid dates stay text during inference, yield null in date expressions and follow the selected `cast on_error` policy.
 
-### Examples
+### C API
 
-```bash
-# Computed columns
-tranfi 'csv | derive total=col(price)*col(qty) | csv'
+Include [`tranfi.h`](https://github.com/tranfi/tranfi/blob/main/src/tranfi.h)
+for byte pipelines and [`transform.h`](https://github.com/tranfi/tranfi/blob/main/src/transform.h)
+for fitted transforms. The tables show argument order. See the headers for types and ownership.
 
-# Row-local date/time columns
-tranfi "csv | derive y=year(col(date)) month_start=date_trunc(col(date),'month') | csv"
+#### Pipelines
 
-# Combined pipeline
-tranfi 'csv | filter "col(age) > 25" | sort -score | head 10 | csv'
+Compile the DSL to plan JSON, create a pipeline, then push input and pull
+output. Finish the pipeline, drain any remaining bytes and free it. The
+channels are `TF_CHAN_MAIN`, `TF_CHAN_ERRORS`, `TF_CHAN_STATS` and
+`TF_CHAN_SAMPLES`. Check `tf_pipeline_error(p)` on a failed pipeline.
+For creation failures use the thread-local `tf_last_error()`.
 
-# Running sum + moving average
-tranfi 'csv | step price running-sum cumsum | rolling-mean price 3 ma3 | csv'
+| Task | Calls |
+|---|---|
+| Parse and format | `tf_parse_dsl(dsl, len, error)`, `tf_format_dsl(json, len, error)` |
+| Compile | `tf_compile_dsl(dsl, len, error)`, `tf_compile_dsl_with_host_policy(dsl, len, policy, error)`, `tf_compile_to_sql(dsl, len, error)` |
+| Release returned strings | `tf_string_free(s)` |
+| Built-in recipes | `tf_recipe_count()`, `tf_recipe_name(index)`, `tf_recipe_dsl(index)`, `tf_recipe_description(index)`, `tf_recipe_find_dsl(name)` |
+| Create from JSON | `tf_pipeline_create(plan_json, len)`, `tf_pipeline_create_with_host_policy(plan_json, len, policy)` |
+| Push input | `tf_pipeline_push(p, data, len)`, `tf_pipeline_set_source_name(p, name)`, `tf_pipeline_flush_input(p)` |
+| Read output | `tf_pipeline_pull(p, channel, buf, buf_len)`, `tf_pipeline_drain(p, channel, sink, user)`, `tf_pipeline_set_sink(p, channel, sink, user)` |
+| Batch and progress callbacks | `tf_pipeline_set_batch_sink(p, sink, user)`, `tf_pipeline_set_encode_output(p, enabled)`, `tf_pipeline_set_progress_callback(p, cb, user, interval_rows)` |
+| Finish and release | `tf_pipeline_finish(p)`, `tf_pipeline_finish_step(p)`, `tf_pipeline_free(p)` |
+| Stream a file or descriptor | `tf_pipeline_run_file(p, in, out, chunk_size)`, `tf_pipeline_run_fd(p, in_fd, out_fd, chunk_size)` |
+| Version and errors | `tf_version()`, `tf_pipeline_error(p)`, `tf_last_error()` |
+| Read and write an IR plan | `tf_ir_plan_from_json(json, len, error)`, `tf_ir_plan_to_json(plan)`, `tf_ir_plan_to_sql(plan, error)`, `tf_ir_plan_destroy(plan)` |
+| Validate an IR plan | `tf_ir_plan_validate(plan)`, `tf_ir_plan_validate_with_host_policy(plan, policy)` |
+| Infer a schema | `tf_ir_plan_infer_schema(plan)`, `tf_infer_schema(plan_json, plan_len, columns_json, columns_len, error)` |
+| Run an IR plan | `tf_pipeline_create_from_ir(plan)`, `tf_pipeline_create_from_ir_with_host_policy(plan, policy)` |
+| Inspect a batch | `tf_batch_num_rows(b)`, `tf_batch_num_cols(b)`, `tf_batch_col_name(b, col)`, `tf_batch_col_type(b, col)`, `tf_batch_col_index(b, name)` |
+| Read cells | `tf_batch_is_null(b, row, col)`, `tf_batch_get_bool(b, row, col)`, `tf_batch_get_int64(b, row, col)`, `tf_batch_get_float64(b, row, col)`, `tf_batch_get_string(b, row, col)`, `tf_batch_get_date(b, row, col)`, `tf_batch_get_timestamp(b, row, col)` |
 
-# Group by + aggregate
-tranfi 'csv | group-agg city sum:price:total avg:price:avg_price count:*:rows count:price:n_prices | csv'
+#### Output and progress callbacks
 
-# Value counts
-tranfi 'csv | frequency city | csv'
-tranfi 'csv | frequency city mode=approx max_values=1000 | csv'
-tranfi 'csv | frequency city max_values=10000 overflow=other other=REST audit audit_limit=1000 | csv'
-tranfi 'csv | frequency city max_state_bytes=33554432 | csv'
-
-# Extract date parts
-tranfi 'csv | datetime date year,month,day | csv'
-
-# String functions in derive
-tranfi 'csv | derive upper_name=upper(col(name)) initials=slice(col(name),0,1) | csv'
-
-# Conditional expressions
-tranfi "csv | derive label=if(col(age)>25,'senior','junior') | csv"
-tranfi "csv | derive band=case_when(col(age)<18,'minor',col(age)<65,'adult','senior') region=case_match(col(city),'NY','east','LA','west','other') | csv"
-tranfi 'csv | filter "if_any(col(score1)>90,col(score2)>90)" | csv'
-
-# Regex grep and replace
-tranfi 'text | grep -r "^error:.*timeout" | text' < server.log
-tranfi 'csv | replace --regex name "A.*e" X | csv'
-
-# Cross-codec
-tranfi 'csv | filter "col(age) > 25" | jsonl'
-
-# Text mode: line-oriented, no CSV parsing
-tranfi 'text | grep error | text' < server.log
-tranfi 'text | grep -v debug | head 100 | text' < app.log
-
-# Data prep: smoothing, differencing, anomaly detection
-tranfi 'csv | ewma price 0.3 | diff price | anomaly price 3.0 | csv'
-# Numeric data-prep ops fail on missing/non-numeric source columns by default; opt into nulls when desired
-tranfi 'csv | ewma price 0.3 on_type_error=null | bin score 10,20,30 missing=null | csv'
-
-# ML preprocessing: encode, normalize, split
-tranfi --allow-blocking 'csv | label-encode city city_id categories=NY,LA unknown=other | onehot color categories=red,blue,green unknown=null --drop | normalize score minmax | split-data 0.8 | csv'
-
-# Time series: interpolate nulls, autocorrelation
-tranfi --allow-blocking 'csv | interpolate price linear | csv'
-tranfi --allow-blocking 'csv | acf price 20 | csv'
-```
-
-## Benchmarks
-
-1M rows, single-threaded, best of 3. Times in ms (lower is better).
-
-### Text pipelines (1M lines, 35.7 MB)
-
-| Task | CLI | | Python | | Node.js |
-|------|----:|---------|-------:|--------|--------:|
-| | **tranfi** | **coreutils** | **tranfi** | **pure python** | **tranfi** |
-| passthrough | 149 | 43 | 164 | 117 | 204 |
-| head 1000 | 110 | 4 | 88 | 79 | 98 |
-| tail 1000 | 148 | 3 | - | - | - |
-| grep | 126 | 2 | 124 | 118 | 135 |
-| grep -v | 148 | 3 | 154 | - | 173 |
-| count lines | 92 | 8 | - | - | - |
-| sort | 865 | 487 | - | - | - |
-| unique | 158 | 489 | - | - | - |
-
-Coreutils read directly from files (seek, mmap); tranfi streams through stdin. The `text` codec skips CSV parsing entirely: just `memchr` for newlines.
-
-### CSV pipelines (1M rows, 17.9 MB)
-
-| Task | CLI | Python | | | | Node.js |
-|------|----:|-------:|-------:|-------:|-------:|--------:|
-| | **tranfi** | **tranfi** | **pandas** | **polars** | **duckdb** | **tranfi** |
-| passthrough | 351 | 415 | 647 | 60 | 115 | 214 |
-| filter 50% | 358 | 358 | 414 | 35 | 107 | 191 |
-| select 2 cols | 283 | 309 | 420 | 34 | 91 | 150 |
-| head 1000 | 143 | 134 | 147 | 17 | 19 | 64 |
-| sort | 1108 | 1233 | 698 | 67 | 150 | 575 |
-| unique | 197 | 186 | 179 | 26 | 87 | 95 |
-| stats | 573 | 623 | 162 | 29 | 81 | 254 |
-| group-agg | 194 | 202 | 195 | 31 | 114 | 132 |
-| frequency | 238 | 177 | 203 | 31 | 114 | 98 |
-
-Polars and DuckDB use multi-threaded parallel execution + SIMD. Tranfi is single-threaded streaming with bounded memory. The JS (Browser) column uses the same C core compiled to WASM.
-
-Run benchmarks with `make bench BENCH_ROWS=1000000`; use `make bench-smoke` for a quick compile/run check. The native benchmark covers CSV transforms plus text passthrough, text `grep` substring/regex filters, and text `replace` substring/regex rewrites. The text decoder is line-oriented and uses length-aware writes into batch-owned memory; it avoids temporary NUL-terminated line copies, while rows that leave the decoder still own their string bytes so downstream streaming remains lifetime-safe.
-
-## Architecture
-
-```mermaid
-graph TD
-  CLI[Tranfi CLI] --> API[Tranfi JS / Python APIs]
-  Transform[StatSim Transform schemas and adapters] --> JSEE[JSEE base / Lab / server]
-  Transform --> API
-  API --> Core[Tranfi C streaming engine]
-  API --> WASM[Tranfi WebAssembly engine]
-  Studio[StatSim Studio configuration] --> Transform
-```
-
-Tranfi owns the DSL, codecs, transforms and streaming execution. StatSim Transform
-owns its app schemas and Lab operation catalog. JSEE supplies the GUI, artifacts
-and HTTP execution. Engine builds and npm/Python packaging never build or include
-the app. Build Transform separately against a pinned Tranfi artifact.
-
-`tranfi serve` has been removed. Serve Transform's Node schema with JSEE:
-`jsee serve schema.json`. The processing CLI (`tranfi 'csv | head 10 | csv'`) and
-library APIs remain available without JSEE installed.
-
-
-- **L3**: Pipe DSL, JSON plans, Python/JS/R builder APIs
-- **L2**: Op registry, validation, schema inference, IR->SQL transpiler
-- **L1**: Streaming C11 runtime with columnar batches, side channels
-
-Data model: columnar batches with typed columns (`bool`, `int64`, `float64`, `string`, `date`, `timestamp`) and per-cell null bitmaps.
-
-Every pipeline produces `main` output plus `errors`, `stats`, and `samples` side channels.
-
-## Platform support
-
-| | Linux | Windows | macOS |
-|---|---|---|---|
-| Python package | Tested | Not tested | Not tested |
-| Node.js package | Tested | WebAssembly build only | Not tested |
-| Browser (WebAssembly) | Tested in Chromium | Not tested | Not tested |
-
-"Not tested" means no automated test covers that combination yet; it may still
-work.
-
-## Build
-
-```bash
-make                 # build + test
-make test-debug      # ASan/UBSan core + memory + CLI memory-policy tests
-make test-oom        # allocation-failure regression matrix
-make build-js        # sync/check js/csrc, build native Node + WASM
-make build-py        # sync/check py/csrc, build and audit Python sdist
-make check-csrc-sync # verify src/, py/csrc, and js/csrc are byte-identical
-make wasm            # WASM (single-file, embedded)
-```
-
-Or manually:
-
-```bash
-cd build && cmake .. -DBUILD_TESTING=ON && make && ./test_core
-```
-
-## CLI reference
-
-The standalone C CLI provides the complete reference below. Build it with
-`make build-c` and run `./build/tranfi`. The pip and npm packages provide their
-own `tranfi` commands.
-
-Native CMake Release builds use link-time optimization when the toolchain
-supports it. To disable it, configure with
-`-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF`. On Linux,
-`python3 bench/check_csv.py BASE_CLI CANDIDATE_CLI` verifies output bytes
-and compares six alternating CPU-time samples per build and job.
-CI flags a median increase above 25% on any of the six jobs.
-
-| Option | C | pip | npm |
-|--------|---|-----|-----|
-| Pipeline/file I/O, recipes, JSON/SQL targets | yes | yes | yes |
-| `--allow-blocking`, `--fail-on-blocking`, `--memory`, `--spill-dir`, `--stats-json` | yes | yes | yes |
-| `--explain`, `--engine` planning | yes | no | no |
-| `-p` progress | yes | yes | no |
-
-The CLI accepts CSV, TSV, JSON Lines (one object per line), and plain text.
-It also writes Markdown tables. Supply `--from FORMAT` or `--to FORMAT` before
-the operation to choose a format. An inline codec also selects the format.
-Conflicting explicit choices produce an error. Put global options before
-a shorthand operation. Commas separate list items in `hash order,total`.
-For a column whose name contains a comma, keep the quotes inside the DSL,
-as in `tranfi -q 'hash "city,state"'`.
-
-Use distinct files for input, pipeline, output and `--stats-json`. The CLI
-rejects output aliases including hard links and symlinks. Check the exit
-status for write failures. A failed write may leave partial output.
-
-Recognized input extensions are `.csv`, `.tsv`, `.jsonl`, `.ndjson`, `.txt`,
-and `.log`. For stdin and other extensions, the CLI examines up to 64 KiB
-and replays the sampled bytes. A single column defaults to CSV with a header.
-Use `--from text` for headerless lines. The output follows the explicit
-encoder, the output filename (including `.md` for a table), or the input
-format and delimiter, in that order. The `look` recipe writes a table.
-The `schema` recipe prints column names, and reports on text default to CSV
-so every result column is visible. The converter recipes keep their explicit
-formats. In particular, `csv2json` writes JSON Lines. JSON arrays (`.json`)
-have no codec in this version. Multiline JSON is unsupported. If a CSV
-header resembles JSON, specify `--from csv`.
-
-`--to jsonl schema` emits one record such as `{"column":"city"}` per name.
-Use `sniff` for profiling. `head 0` preserves a CSV header even with no data
-rows. Streaming decoders can wait for a batch (default 1024 rows) or EOF
-before emitting rows.
-
-When stdout is a terminal, the standalone C CLI formats a final `stats` or
-`scan` with default CSV output as a report. Its row total includes missing
-values. Each column's `count` counts non-null entries. Use `--raw` to see the
-encoded output. Files, pipes and explicit CSV encoder options keep their
-requested format. For a Markdown table on any host, use `--allow-blocking --to table preview`.
-
-#### Terminal viewer
-
-`tranfi -q view [N] [vertical] [width=W]` reads a single batch of CSV, TSV,
-JSONL or text. It exits when the batch fills or input ends. The default is
-10 rows and the range is 1–100. The `(limit)` marker means the batch filled.
-There may be more rows. The viewer can read ahead in the current chunk and
-doesn't validate the rest of the stream. Each input record is limited to 1 MiB.
-CSV and TSV keep leading zeros. JSONL numbers use the same round-trip
-format as JSONL output. A null appears as `∅`.
-
-Use `view 5 width=60` for a compact table or `view 2 vertical` to print
-name/value pairs for each record. Width follows the terminal where available,
-defaults to 80 when redirected, and accepts 16–512 cells. The viewer marks
-clipped values with `…` and reports hidden columns. Vertical mode shows up
-to 256 columns. Alignment accounts for common combining marks and wide
-characters. Complex emoji and ambiguous widths can vary by terminal.
-
-`view` is a standalone CLI command. For machine-readable output, use
-`preview` or a pipeline with `head`. The viewer cannot be combined with
-`--to` or an SQL target.
-
-Use `-j`, `--target sql`, or the standalone CLI's `--explain` to inspect a
-plan without reading the data. For an executable copy, save the JSON from
-`-j` and pass it back with `-f`. With no explicit input format or recognized
-filename, these commands assume CSV. The npm CLI decompresses named gzip
-inputs such as `events.jsonl.gz`. For the C or pip CLI, decompress upstream
-and pipe the result into Tranfi. Format inference applies to CLI invocations.
-Library pipelines continue to specify their decoder and encoder.
-
-All three reject blocking plans by default. `--target sql --dialect duckdb`
-prints SQL; it does not execute a DuckDB query. Use the Python or JavaScript
-API with `engine='duckdb'` for execution through that engine.
-
-```
-tranfi [OPTIONS] PIPELINE
-tranfi [OPTIONS] OPERATION [ARG ...]
-
-Options:
-  --from, --to FORMAT  Choose the input or output codec
-  -f, --file FILE   Read pipeline from file
-  -i, --input FILE   Read input from file instead of stdin
-  -o, --output FILE   Write output to file instead of stdout
-  -j, --json        Compile only, output JSON plan
-  --explain Explain target/memory/emit/schema/state contract and exit
-  --memory max:SIZE
-            Set memory cap policy, e.g. max:64MB
-  --spill-dir DIR
-            Request disk spill directory for spillable plans
-  --engine NAME
-            Select execution engine: native or duckdb
-  --stats-json FILE
-            Write stats side-channel NDJSON to FILE; use - for stderr
-  --allow-blocking
-            Explicitly permit full-input native blocking steps
-  --fail-on-blocking
-            Refuse native execution plans with blocking steps (default)
-  -p        Show progress on stderr
-  -q, --quiet        Quiet mode (suppress stats)
-  -v        Show version
-  -R        List built-in recipes
-```
-
-Install the binding CLI with `pip install tranfi` or `npm i -g tranfi`; build from source for the standalone C CLI.
-
-## C API
-
-The low-level API is push/pull by default: create a pipeline, call `tf_pipeline_push()` with input bytes, call `tf_pipeline_pull()` on `TF_CHAN_MAIN` whenever the host can consume output, then call `tf_pipeline_finish()` and drain remaining channels.
-
-Use `tf_pipeline_error(p)` for errors after a pipeline exists. `tf_last_error()` is reserved for object-less constructor/compile failures and is thread-local, so concurrent embedders do not share a malloc-owned global error string. cJSON parse-error state is thread-local in the vendored parser for the same reason.
-
-For embedder-owned sinks, register a callback before pushing input:
+Register a sink before pushing input. Return `TF_ERROR` if the write fails.
 
 <!-- readme-test: c-callback -->
 ```c
@@ -1695,7 +1714,10 @@ int write_sink(int channel, const uint8_t *data, size_t len, void *user) {
 tf_pipeline_set_sink(p, TF_CHAN_MAIN, write_sink, stdout);
 ```
 
-A registered sink drains that channel after each batch and flush boundary. `tf_pipeline_drain(p, channel, sink, user)` is also available when the host wants explicit callback draining instead of a registered sink. For pull-based hosts, `tf_pipeline_finish_step(p)` advances finish processing by one flush boundary and returns `TF_DONE` only when final stats have been emitted, so callers can `pull()` between finish steps instead of retaining all flush-time output.
+A sink drains its channel after each batch and flush. Use `tf_pipeline_drain`
+to choose when to invoke the callback. With pull-based I/O, alternate
+`tf_pipeline_finish_step` and `tf_pipeline_pull` until finish returns
+`TF_DONE`, then drain the last output and statistics.
 
 For native hosts that want transformed columnar batches instead of encoded bytes, register a batch sink:
 
@@ -1703,6 +1725,7 @@ For native hosts that want transformed columnar batches instead of encoded bytes
 ```c
 int batch_sink(const tf_batch *batch, void *user) {
     int age_col = tf_batch_col_index(batch, "age");
+    if (age_col < 0 || tf_batch_col_type(batch, (size_t)age_col) != TF_TYPE_INT64) return TF_ERROR;
     for (size_t r = 0; r < tf_batch_num_rows(batch); r++) {
         if (!tf_batch_is_null(batch, r, (size_t)age_col)) {
             int64_t age = tf_batch_get_int64(batch, r, (size_t)age_col);
@@ -1716,7 +1739,9 @@ tf_pipeline_set_batch_sink(p, batch_sink, user);
 tf_pipeline_set_encode_output(p, 0); /* optional: skip CSV/JSONL main output */
 ```
 
-The `tf_batch` pointer and any string pointers returned by `tf_batch_get_string()` are valid only during the callback. Use the read-only accessors (`tf_batch_num_rows()`, `tf_batch_num_cols()`, `tf_batch_col_name()`, `tf_batch_col_type()`, `tf_batch_col_index()`, and typed cell getters) and copy data that must outlive the callback. A failing batch sink returns `TF_ERROR` and stops the pipeline with `batch sink callback failed`.
+Batch and string pointers are valid only during the callback. Copy any
+data that needs to outlive it. A callback returning `TF_ERROR` stops the
+pipeline with `batch sink callback failed`.
 
 For progress UI, host cancellation, or external telemetry, register a progress callback:
 
@@ -1731,15 +1756,26 @@ int progress_cb(const tf_pipeline_progress *p, void *user) {
 tf_pipeline_set_progress_callback(p, progress_cb, user, 10000);
 ```
 
-`interval_rows=0` reports every batch/flush boundary; otherwise the callback fires when `rows_in` or `rows_out` advances by at least that interval, plus once at finish. The snapshot includes `bytes_in`, `bytes_out`, `rows_in`, `rows_out`, `batches_in`, `batches_out`, `phase`, and `finished`. Returning `TF_ERROR` stops the pipeline with `progress callback failed`.
+With `interval_rows=0` the callback runs at every batch or flush. A positive
+interval triggers it when `rows_in` or `rows_out` advances by that many rows
+and once at finish. The snapshot also includes `bytes_in`, `bytes_out`,
+`batches_in`, `batches_out`, `phase` and `finished`. Returning `TF_ERROR`
+stops the pipeline with `progress callback failed`.
+
+#### Files and descriptors
 
 For ordinary file-to-file embedding, use the bounded runner:
 
 <!-- readme-test: c-run -->
 ```c
 FILE *in = fopen("data.csv", "rb");
-FILE *out = fopen("out.csv", "wb");
-tf_pipeline_run_file(p, in, out, 64 * 1024);
+FILE *out = in ? fopen("out.csv", "wb") : NULL;
+if (!in || !out)
+    perror("opening CSV files");
+else if (tf_pipeline_run_file(p, in, out, 64 * 1024) != TF_OK)
+    fprintf(stderr, "%s\n", tf_pipeline_error(p));
+if (in) fclose(in);
+if (out) fclose(out);
 ```
 
 `tf_pipeline_run_file()` streams input in fixed-size chunks, writes main output to `out`, finishes the pipeline, and leaves side channels such as stats/errors available through `tf_pipeline_pull()`.
@@ -1751,168 +1787,22 @@ POSIX embedders that already own file descriptors can use the descriptor runner 
 tf_pipeline_run_fd(p, in_fd, out_fd, 64 * 1024);
 ```
 
-`tf_pipeline_run_fd()` uses bounded `read()`/`write()` loops and the same main-output sink path as the `FILE*` runner. It is a native/POSIX host API, not a browser/WASM placement concept.
+The POSIX runner uses bounded reads and writes. The caller owns the descriptors.
 
-## Bindings
+#### Prepared transforms
 
-- **Python**: `pip install tranfi`, [full API docs](py/)
-- **Node.js / WASM**: `npm install tranfi`, [full API docs](js/)
+Initialize limits, parse a recipe, and push reference batches to an analyzer.
+Finalize once and reuse the resulting plan. Create an apply handle for each
+input schema. Free dense or CSR results after use. Release exported bytes
+and each owned handle with its matching function.
 
-## Testing
-
-```bash
-make test-readme         # README Python/JS/C examples and CLI commands; browser fragments reported separately
-make test                # standard gate: C + memory + Python/DuckDB + properties + Node.js + packaging + fuzz smoke
-make verify              # full local hardening gate: test + ASan/UBSan split-outs + OOM + TSan
-make test-memory         # generated-input memory/output-draining regressions
-make test-debug          # ASan/UBSan core + memory spill + CLI policy checks
-make test-tsan           # ThreadSanitizer thread-local error regression via sanitizer runner
-make test-spill-sec      # ASan/UBSan spill symlink/private-dir security regressions
-make test-depth-limits   # ASan/UBSan parser depth-limit regressions
-make test-float-rt       # ASan/UBSan exact CSV/JSONL float round-trip regressions
-make test-wide-csv       # ASan/UBSan wide-column and max_columns regressions
-make test-oom            # ASan/UBSan allocator-failure fault-injection regressions
-make test-duckdb         # Python native-vs-DuckDB SQL parity, skipped if duckdb is unavailable
-make test-properties     # Hypothesis/chunk-boundary/parity properties for streaming invariants
-make fuzz                # finite native libFuzzer smoke for CSV/JSONL/DSL/expr/selector/jsonpath
-make fuzz-smoke          # CI-sized seeded native fuzz run
-make fuzz-nightly        # longer scheduled/manual seeded fuzz run
-make test-packaging      # csrc sync, artifact audits, clean install smokes
-```
-
-| Check | What it exercises |
-|-------|-------------------|
-| Core and debug suites | Operator behavior, schemas, null/type handling, ordering, checked allocation and error propagation |
-| `test-memory` | Generated large inputs, bounded state, output draining and spill runs; RSS checks use non-sanitized builds |
-| `test-properties` | Chunk-boundary invariance and independent Python oracles for codecs, expressions, selectors, joins, sets and spill output |
-| `test-oom` | Allocation failures in parsing, execution, SQL generation and side channels; checks cleanup and rejects silent output drift |
-| `test-readme` | Literal README Python/JS/C examples and CLI commands; browser fragments are explicit skips |
-| `test-packaging` | Source-copy parity, package contents/licenses and isolated npm/Python installs |
-
-CI runs native sanitizer checks, Python/DuckDB/property tests, Node/WASM tests,
-package checks and seeded fuzz smoke. A longer fuzz run is scheduled or started
-manually. Consult the run's output for current counts and skips.
-
-<details markdown="1">
-<summary>Fuzzing, temporary files and sanitizer settings</summary>
-
-- `make test` includes `fuzz-smoke`. `make fuzz` also has finite defaults;
-  `make fuzz-nightly` runs the longer profile.
-- Seeds live in `test/corpus/<target>/`; generated corpus files go to ignored
-  `corpus/<target>/`. Configure runs with `FUZZ_ARGS`, `FUZZ_SMOKE_ARGS`,
-  `FUZZ_NIGHTLY_ARGS`, `FUZZ_SEED_DIR` and `FUZZ_WORK_DIR`.
-- ASan/UBSan targets enable LeakSanitizer by default. Override `ASAN_OPTIONS`
-  only for explicit diagnostics.
-- Test/build temporary files default to ignored `build/tmp`. Override
-  `BUILD_TMPDIR`, `TEST_TMPDIR`, `PACKAGE_TMPDIR` or `FUZZ_TMPDIR` as needed.
-
-</details>
-
-<details markdown="1">
-<summary>What the safety and packaging checks protect</summary>
-
-Memory tests generate input incrementally, drain per-batch output, and exercise
-row-local, bounded, capped key-state and external spill paths. Property tests
-vary byte chunk boundaries and compare outputs, diagnostics and spill cleanup
-against independent oracles.
-
-Fault-injection tests cover constructors, row materialization, retained state,
-flush output, SQL compilation and audit/error serialization. Failed allocation
-or writes must abort cleanly rather than expose partial rows, drop output or
-emit partial diagnostics. Checked helper results are enforced with
-`-Werror=unused-result` in CMake, Node, Python-extension and native-fuzz builds.
-
-Package audits require runtime files and Apache license/notice files, verify
-Python SPDX metadata, and reject development files such as plans, tests, caches,
-lockfiles and agent instructions. Isolated installs exercise the actual npm
-archive and Python sdist, including the Python DuckDB extra.
-
-</details>
-
-Or individually:
-
-```bash
-./build/test_core        # C core tests
-./build/test_memory      # 35 native streaming memory regression tests
-python -m pytest test/   # Python tests (inc. DuckDB engine)
-node test/test_node.js   # Node.js tests (inc. SQL transpiler, DuckDB, WASM)
-```
-
-## Project structure
-
-```
-src/                 C11 core (transforms, codecs, DSL parser, IR->SQL transpiler)
-js/                  Node.js N-API + WASM bindings (full API docs)
-py/                  Python ctypes bindings (full API docs)
-bench/               Benchmarks
-test/                Tests (C, Python, Node.js)
-Makefile             Build orchestration
-```
-
-## License
-
-Apache-2.0. See `LICENSE` and `NOTICE`. Float formatting uses a pinned
-[Ryu](https://github.com/ulfjack/ryu) implementation under Apache-2.0; its source
-and license texts are in `src/ryu/`, with provenance in `third_party/ryu.json`.
-
-### Literal CSV and JavaScript integer boundaries
-
-Use `csv string_columns=id,code` to preserve the spelling of selected fields
-while inferring other columns. The Python and Node equivalents are
-`tf.codec.csv(string_columns=['id', 'code'])` and
-`codec.csv({ stringColumns: ['id', 'code'] })`.
-
-`csv infer=false` keeps decoded nonmissing fields as strings, including when
-`header=false` is used to inspect literal header names. Null/whitespace policies
-remain explicit (`nulls`, `quoted_nulls`, `trim_ws`). This uses the same C decoder.
-
-`csv type_errors=error` is the default from 0.3.0. Use `type_errors=null`
-to opt into the previous handling of ordinary conversion failures.
-The `strict` option governs CSV record structure.
-
-- Integer columns store `-0` as `0`. The two IDs in `9007199254740992`,
-  `9007199254740993`, `-0` stay distinct int64 values in every row order.
-  A floating column keeps the sign of zero. The CSV encoder writes a
-  negative floating zero as `-0.0` so decoding it again preserves that sign.
-- A batch of integer tokens with at least one value outside int64 defaults
-  to text to preserve every digit. A later decimal conflicts with that
-  frozen choice. Use `infer=false` for literal identifiers.
-- A nonzero decimal or exponent can widen an integer column if all earlier
-  integers remain exact in float64. For example, `5`, `100000000000000000000`,
-  `2.5` in the same sample succeeds. Adding one to the large integer would
-  round it back to the original value, so decoding reports row 2 instead.
-  This check also applies with `type_errors=null`. If an integer prefix
-  contains values outside ±9007199254740991, later integer tokens must
-  also stay exact to prevent collisions.
-- In a decimal-first column later integers can round to float64. For
-  example, after `1.5`, the value `1152921504606847000` becomes
-  `1152921504606846976`. Use `csv safe_integers=true` to reject all integer
-  tokens outside the safe range in floating columns. Integer-only columns
-  retain the full int64 range. To accept floating-point rounding for known
-  measurements in any row order, use `csv infer=false | cast x=float64 on_error=fail`.
-
-JSONL preserves top-level integer literals through signed 64-bit limits.
-Larger finite integer literals become decimal strings. If a batch mixes an
-integer outside the JavaScript safe range with a float in the same column,
-the column becomes strings. Quote IDs to preserve their spelling.
-
-Nested objects and arrays are compact JSON strings. Their numeric tokens
-keep the input digits, including integers above 2^53 and signed zero.
-For an identifier use string extraction or `type=int` for signed 64-bit
-integer literals. A literal outside that range yields null with `type=int`.
-Use `type=float` only when binary64 rounding is acceptable.
-
-By default, keys absent from the first record are ignored in later rows.
-Use `jsonl strict_schema=true` to reject unexpected keys.
-
-`jsonl safe_integers=true` emits int64 values outside JavaScript's safe integer
-range as decimal strings. Ordinary numbers and the default JSONL wire format are
-unchanged. This prevents JSON.parse from silently rounding identifiers.
-
-JS builders: `codec.csv({ infer: false, typeErrors: 'error' })` and
-`codec.jsonlEncode({ safeIntegers: true })`. Python: `codec.csv(infer=False,
-type_errors='error')` and `codec.jsonl_encode(safe_integers=True)`. The WASM runner
-also accepts the DSL options above. Regression: `node --test test/test_csv_semantics.js`
-and `python -m pytest test/test_csv_semantics.py` against the built native library.
-
-Group aggregation accepts `sum`, `avg` (`mean`), `count`, `min` and `max`. Unknown functions or column names are errors. In the DSL use `group-agg city amount:sum score:avg *:count`; a bare `count` is not an aggregation specification. Output names default to `column_function` in both execution and schema inspection.
+| Task | Calls |
+|---|---|
+| Limits and recipe | `tf_transform_limits_init_safe_v1(out, out_size)`, `tf_transform_recipe_from_json(json, json_len, limits, out, error)`, `tf_transform_recipe_sha256(recipe, input_schema, limits, out_hex, error)` |
+| Analyze | `tf_transform_analyzer_create(recipe, input_schema, runtime, out, error)`, `tf_transform_analyzer_push(analyzer, table, error)`, `tf_transform_analyzer_finalize(analyzer, out, error)` |
+| Inspect schemas | `tf_transform_plan_schema(plan, which, out, error)`, `tf_transform_schema_field_count(schema)`, `tf_transform_schema_field(schema, index, out, error)`, `tf_transform_plan_schema_json(plan, which, limits, out, out_len, error)` |
+| Export, import and identify | `tf_transform_plan_export(plan, limits, out, out_len, error)`, `tf_transform_plan_import(bytes, len, runtime, out, error)`, `tf_transform_plan_recipe_sha256(plan, limits, out_hex, error)` |
+| Apply | `tf_transform_apply_create(plan, runtime_schema, runtime, out, error)`, `tf_transform_apply_run(apply, table, out, error)`, `tf_transform_apply_run_csr(apply, table, out, error)` |
+| Inspect and release errors | `tf_transform_error_get_code(error)`, `tf_transform_error_message(error, len)`, `tf_transform_error_destroy(error)` |
+| Free results | `tf_transform_bytes_free(bytes, len)`, `tf_owned_dense_free(dense)`, `tf_owned_csr_free(csr)` |
+| Destroy handles | `tf_transform_recipe_destroy(recipe)`, `tf_transform_analyzer_destroy(analyzer)`, `tf_transform_plan_destroy(plan)`, `tf_transform_apply_destroy(apply)` |
